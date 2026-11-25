@@ -509,14 +509,14 @@ def test_deterministic_verify_pair_2way_sports_and_draw_trap_guards() -> None:
     sx_nba = SXBetMarket(
         event_id="sx_nba1",
         market_hash="0xsx_nba_ml",
-        market_type=52,
+        market_type=226,
         sport_label="Basketball",
         league_label="NBA",
         team_one_name="Philadelphia 76ers",
         team_two_name="Miami Heat",
         outcome_one_name="Philadelphia 76ers",
         outcome_two_name="Miami Heat",
-        outcome_void_name="",
+        outcome_void_name="NO_CONTEST",
         line=None,
         kickoff_ts=now + 3600,
     )
@@ -526,7 +526,7 @@ def test_deterministic_verify_pair_2way_sports_and_draw_trap_guards() -> None:
     assert pair.sx_target_outcome_name == "Philadelphia 76ers"
     assert pair.sx_side == 1
 
-    # 2. NBA half-point Spread (-3.5 / +3.5) auto-promoted
+    # 2. NBA half-point Spread (-3.5 / +3.5) with NO_GAME_OR_EVEN auto-promoted
     poly_sp = replace(
         poly_nba,
         market_id="pm_nba_sp",
@@ -536,9 +536,10 @@ def test_deterministic_verify_pair_2way_sports_and_draw_trap_guards() -> None:
     sx_sp = replace(
         sx_nba,
         market_hash="0xsx_nba_sp",
-        market_type=3,
+        market_type=342,
         outcome_one_name="Philadelphia 76ers -3.5",
         outcome_two_name="Miami Heat +3.5",
+        outcome_void_name="NO_GAME_OR_EVEN",
         line=-3.5,
     )
     status_sp, pair_sp, _, _ = deterministic_verify_pair(poly_sp, sx_sp, "basketball")

@@ -281,9 +281,10 @@ def deterministic_verify_pair(
     if set(_SUBPERIOD_RE.findall(poly_text_raw)) != set(_SUBPERIOD_RE.findall(sx_text_raw)):
         return "REJECTED", None, 0.99, "Quarter/half/series period mismatch"
 
-    # 3. Void/push outcome hard exclude
-    if sx.outcome_void_name.strip():
-        return "REJECTED", None, 0.99, f"SX Bet has void/push outcome ({sx.outcome_void_name})"
+    # 3. Void/push outcome hard exclude (ignore SX standard NO_CONTEST / NO_GAME_OR_EVEN cancel clauses)
+    void_up = sx.outcome_void_name.strip().upper()
+    if void_up not in {"", "NO_CONTEST", "NO_GAME_OR_EVEN", "CANCELLED", "CANCELED"}:
+        return "REJECTED", None, 0.99, f"SX Bet has draw/push void outcome ({sx.outcome_void_name})"
 
     poly_kind, poly_line = _classify_poly_kind_and_line(poly)
     sx_kind, sx_line = _classify_sx_kind_and_line(sx)
@@ -427,6 +428,7 @@ def deterministic_verify_pair(
                                 matched_at_ts=time.time(),
                             )
                             return "MATCHED", pair, 0.98, f"Deterministic half-point spread ({poly_line})"
+            return "REJECTED", None, 0.99, "Spread sides do not form opposite-sign complement"
 
     # 7. Naturally 2-Way Sports Moneyline (zero draw possibility: NBA, Tennis, MMA, Esports, NFL, MLB, etc.)
     if poly_kind == "moneyline" and sport in _NATURALLY_TWO_WAY_SPORTS:
