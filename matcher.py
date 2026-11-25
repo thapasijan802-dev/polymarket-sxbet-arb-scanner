@@ -113,13 +113,23 @@ _WHOLE_LINE_EXCL_RE = re.compile(r"(?:^|\s)[+-]?\d+\.0(?:\s|$)")
 _FUTURES_EXCL_KEYWORDS = (
     "champion", "championship", "mvp", "relegated", "top 4", "winner of",
     "finals winner", "make the playoffs", "season", "award",
+    "exact score", "halftime result", "toss match", "most sixes", "top batter",
+    "goalscorer", "anytime goal", "to score", "2+ goals", "3+ goals",
+    "both teams to score", "btts", "clean sheet", "shots on target",
+    "red card", "yellow card", "corners", "bookings",
+    "rebounds", "assists", "3-pointers", "passing yards", "rushing yards",
+    "receiving yards", "touchdown", "strikeouts", "home run", "double-double", "triple-double",
+    "exact margin", "winning margin", "margin:",
 )
+_LINE_NUM_RE = re.compile(r"(?:^|\s)([+-]?\d+(?:\.\d+)?)(?=\s|$|:)")
 
 
 def normalize_name(name: str) -> str:
     """Normalize team/player names: ASCII-fold, lowercase, strip club affixes, apply alias map."""
     folded = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
-    cleaned = _NON_ALNUM_RE.sub(" ", folded.lower())
+    # Collapse punctuated initialisms like "L.A." -> "LA" or "D.C." -> "DC" before splitting
+    compact = re.sub(r"\b([a-zA-Z])\.([a-zA-Z])\.", r"\1\2", folded)
+    cleaned = _NON_ALNUM_RE.sub(" ", compact.lower())
     tokens = [tok for tok in _MULTI_SPACE_RE.sub(" ", cleaned).strip().split(" ") if tok and tok not in _STRIP_TOKENS]
     joined = " ".join(tokens)
     return TEAM_ALIASES.get(joined, joined)
@@ -140,12 +150,39 @@ def canonicalize_sport(raw_labels: list[str]) -> str:
 
 
 def _is_half_or_binary_line(line: float | None) -> bool:
-    """Reject whole-goal lines (e.g., 2.0, -1.0) where push rules diverge from binary markets."""
+    """Allow moneyline (None) or strictly half-goal lines (.5); reject whole (.0) and quarter (.25/.75) lines."""
     if line is None:
         return True
-    # Half-goal (.5) or quarter-goal (.25/.75) lines are strictly non-pushing on standard 2-way;
-    # exclude exact integers (abs(line % 1.0) < 1e-6).
-    return abs(line - round(line)) > 1e-6
+    frac = abs(line) - int(abs(line))
+    return abs(frac - 0.5) < 1e-6
+
+
+def _classify_poly_kind_and_line(m: PolymarketMarket) -> tuple[str, float | None]:
+    """Classify Polymarket market into ('total' | 'spread' | 'moneyline', line_abs)."""
+    q_low = m.question.lower()
+    g_low = m.group_item_title.lower()
+    outcomes_low = " ".join(o.lower() for o in m.outcomes)
+
+    if ("over" in outcomes_low and "under" in outcomes_low) or "o/u" in q_low or "total" in q_low:
+        match = _LINE_NUM_RE.search(f"{g_low} {q_low}")
+        return "total", (abs(float(match.group(1))) if match else None)
+
+    if "spread" in q_low or "handicap" in q_low or re.search(r"[+-]\d+\.5\b", f"{g_low} {q_low} {outcomes_low}"):
+        match = re.search(r"([+-]?\d+\.5)\b", f"{g_low} {q_low} {outcomes_low}")
+        return "spread", (abs(float(match.group(1))) if match else None)
+
+    return "moneyline", None
+
+
+def _classify_sx_kind_and_line(m: SXBetMarket) -> tuple[str, float | None]:
+    """Classify SX Bet market into ('total' | 'spread' | 'moneyline', line_abs)."""
+    o1 = m.outcome_one_name.lower()
+    o2 = m.outcome_two_name.lower()
+    if m.line is not None:
+        if "over" in o1 or "under" in o2 or "over" in o2:
+            return "total", abs(m.line)
+        return "spread", abs(m.line)
+    return "moneyline", None
 
 
 def _is_poly_market_eligible(m: PolymarketMarket, now_ts: float) -> bool:
@@ -174,10 +211,10 @@ def _is_sx_market_eligible(m: SXBetMarket, now_ts: float) -> bool:
         return False
     if not _is_half_or_binary_line(m.line):
         return False
-    # Exclude pure "Draw" or 3-way ambiguous markets where neither side covers draw
+    # Exclude pure "Draw" or "Tie / Not tie" markets
     o1 = m.outcome_one_name.strip().lower()
     o2 = m.outcome_two_name.strip().lower()
-    if o1 == "draw" or o2 == "draw":
+    if o1 in {"draw", "tie"} or o2 in {"draw", "tie", "not tie"}:
         return False
     return True
 
@@ -195,11 +232,16 @@ def _token_overlap_score(poly: PolymarketMarket, sx: SXBetMarket) -> float:
         return 1.0
 
     poly_tokens = set(poly_text.split())
+    t1_tokens = {tok for tok in t1.split() if len(tok) > 2}
+    t2_tokens = {tok for tok in t2.split() if len(tok) > 2}
+    # Both teams must have at least one distinctive token hit (handles e.g. 'Celtics vs Wizards' <-> 'Boston Celtics vs Washington Wizards')
+    if t1_tokens and t2_tokens and (t1_tokens & poly_tokens) and (t2_tokens & poly_tokens):
+        return 0.9
+
     sx_tokens = set(t1.split()) | set(t2.split())
     if not sx_tokens:
         return 0.0
-    overlap = len(poly_tokens & sx_tokens) / len(sx_tokens)
-    return overlap
+    return len(poly_tokens & sx_tokens) / len(sx_tokens)
 
 
 async def init_sqlite_db(db_path: Path) -> None:
@@ -472,8 +514,16 @@ class HybridMatcher:
                         if b_key == b + offset and s_key != "other":
                             nearby_sx.extend(items)
 
+            poly_kind, poly_line = _classify_poly_kind_and_line(poly)
             for sx in nearby_sx:
                 if abs(poly.kickoff_ts - sx.kickoff_ts) > bucket_sec:
+                    continue
+                sx_kind, sx_line = _classify_sx_kind_and_line(sx)
+                if poly_kind != sx_kind:
+                    continue
+                if poly_kind in {"total", "spread"} and (
+                    poly_line is None or sx_line is None or abs(poly_line - sx_line) > 1e-6
+                ):
                     continue
                 if _token_overlap_score(poly, sx) >= min_overlap:
                     canon_sport = canonicalize_sport([sx.sport_label, sx.league_label])

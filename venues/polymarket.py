@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 import logging
 import time
 from typing import Any
@@ -221,29 +222,37 @@ class PolymarketClient:
         and supports both ``clobTokenIds`` and V2 ``positionIds``.
         """
         now = now_ts if now_ts is not None else time.time()
-        versions_to_query: list[str | None] = [gamma_version]
+        query_passes: list[tuple[str | None, str, int, int]] = [
+            (gamma_version, "id", max_pages, limit),
+            (gamma_version, "volume", min(4, max_pages), min(25, limit)),
+        ]
         if include_v2 and gamma_version != "v2":
-            versions_to_query.append("v2")
+            query_passes.append(("v2", "id", min(5, max_pages), limit))
 
         results: list[PolymarketMarket] = []
         seen_markets: set[tuple[str, tuple[str, ...]]] = set()
 
-        for version_tag in versions_to_query:
+        for version_tag, order_field, page_cap, page_limit in query_passes:
             offset = 0
-            for _ in range(max_pages):
+            for _ in range(page_cap):
                 params: dict[str, Any] = {
                     "active": "true",
                     "closed": "false",
                     "tag_id": self.sports_tag_id,
-                    "limit": limit,
+                    "limit": page_limit,
                     "offset": offset,
+                    "order": order_field,
+                    "ascending": "false",
                 }
                 if version_tag:
                     params["version"] = version_tag
 
                 resp = await self.http.get(f"{self.gamma_url}/events", params=params)
                 resp.raise_for_status()
-                events = orjson.loads(resp.content)
+                try:
+                    events = orjson.loads(resp.content)
+                except orjson.JSONDecodeError:
+                    events = json.loads(resp.text)
                 if not isinstance(events, list) or not events:
                     break
 
@@ -327,9 +336,9 @@ class PolymarketClient:
                             )
                         )
 
-                if len(events) < limit:
+                if len(events) < page_limit:
                     break
-                offset += limit
+                offset += page_limit
 
         return results
 
@@ -506,7 +515,12 @@ class PolymarketClient:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("Polymarket WS disconnected (%s); wiping quotes and backing off %.1fs", exc, backoff)
+                logger.warning(
+                    "Polymarket WS disconnected (%s: %s); wiping quotes and backing off %.1fs",
+                    type(exc).__name__,
+                    exc,
+                    backoff,
+                )
                 self.reset_local_books()
                 on_disconnect()
                 await asyncio.sleep(backoff)

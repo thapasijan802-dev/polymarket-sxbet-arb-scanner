@@ -415,16 +415,20 @@ class SXBetClient:
                     connect_reply = await asyncio.wait_for(ws.recv(), timeout=10.0)
                     logger.debug("SX Bet Centrifugo connect reply: %s", connect_reply)
 
+                    sub_id_to_channel: dict[int, str] = {}
                     for mh in market_hashes:
                         cmd_id += 1
-                        sub_cmd = {"id": cmd_id, "subscribe": {"channel": f"orderbook_v3:{mh}"}}
+                        channel = f"orderbook_v3:{mh}"
+                        sub_id_to_channel[cmd_id] = channel
+                        sub_cmd = {"id": cmd_id, "subscribe": {"channel": channel}}
                         await ws.send(orjson.dumps(sub_cmd).decode("utf-8"))
 
                     backoff = 1.0
                     subscribed = set(market_hashes)
 
+                    recv_timeout = max(heartbeat_timeout_sec, 35.0)
                     while not (stop_event and stop_event.is_set()):
-                        raw = await asyncio.wait_for(ws.recv(), timeout=heartbeat_timeout_sec)
+                        raw = await asyncio.wait_for(ws.recv(), timeout=recv_timeout)
                         now_ts = time.time()
                         # Centrifugo can batch multiple newline-separated JSON frames
                         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
@@ -442,6 +446,15 @@ class SXBetClient:
                                 continue
                             if not isinstance(msg, dict):
                                 continue
+                            # Handle Centrifugo subscribe reply with recovered publications
+                            sub_reply = msg.get("subscribe")
+                            reply_id = msg.get("id")
+                            if isinstance(sub_reply, dict) and isinstance(reply_id, int):
+                                ch = sub_id_to_channel.get(reply_id, "")
+                                for pub_item in sub_reply.get("publications") or []:
+                                    if isinstance(pub_item, dict) and isinstance(pub_item.get("data"), dict):
+                                        self._handle_centrifugo_pub(ch, pub_item["data"], now_ts, on_tick)
+                                continue
                             # Server-initiated push
                             push = msg.get("push") or msg
                             channel = push.get("channel")
@@ -456,8 +469,10 @@ class SXBetClient:
                             await on_resync(new_hashes)
                             for mh in new_hashes:
                                 cmd_id += 1
+                                channel = f"orderbook_v3:{mh}"
+                                sub_id_to_channel[cmd_id] = channel
                                 await ws.send(
-                                    orjson.dumps({"id": cmd_id, "subscribe": {"channel": f"orderbook_v3:{mh}"}}).decode(
+                                    orjson.dumps({"id": cmd_id, "subscribe": {"channel": channel}}).decode(
                                         "utf-8"
                                     )
                                 )
@@ -466,7 +481,12 @@ class SXBetClient:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("SX Bet WS disconnected (%s); wiping quotes and backing off %.1fs", exc, backoff)
+                logger.warning(
+                    "SX Bet WS disconnected (%s: %s); wiping quotes and backing off %.1fs",
+                    type(exc).__name__,
+                    exc,
+                    backoff,
+                )
                 self.reset_versions()
                 on_disconnect()
                 await asyncio.sleep(backoff)

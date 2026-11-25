@@ -104,7 +104,7 @@ async def run_benchmark(*, runs: int = 10, include_ws: bool = False) -> list[Lat
     settings = get_settings()
     sx_headers = {"x-sx-api-key": settings.sx_api_key} if settings.sx_api_key else None
 
-    async with httpx.AsyncClient(http2=True, timeout=httpx.Timeout(10.0, connect=5.0)) as client:
+    async with httpx.AsyncClient(http2=True, timeout=httpx.Timeout(12.0, connect=10.0)) as client:
         results = [
             await benchmark_http_endpoint(
                 client,
