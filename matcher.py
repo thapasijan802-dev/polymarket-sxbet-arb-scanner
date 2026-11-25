@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 import logging
 import re
 import sys
@@ -157,6 +158,38 @@ def _is_half_or_binary_line(line: float | None) -> bool:
     return abs(frac - 0.5) < 1e-6
 
 
+_SPREAD_TERM_RE = re.compile(r"([+-]\d+\.5)\b")
+
+
+def validate_spread_complement(poly_question: str, poly_outcome: str, sx_target_outcome: str) -> bool:
+    """Ensure spread legs back opposite teams with opposite-sign equal-magnitude lines."""
+    q_low = poly_question.lower()
+    if "spread" not in q_low and "handicap" not in q_low and not _SPREAD_TERM_RE.search(poly_outcome):
+        return True
+
+    poly_sign_match = _SPREAD_TERM_RE.search(poly_outcome) or _SPREAD_TERM_RE.search(poly_question)
+    sx_sign_match = _SPREAD_TERM_RE.search(sx_target_outcome)
+    if not poly_sign_match or not sx_sign_match:
+        return False
+
+    poly_line = float(poly_sign_match.group(1))
+    sx_line = float(sx_sign_match.group(1))
+    # If Polymarket question specifies team A (-1.5) and poly_outcome is opponent team B,
+    # flip poly_line sign to match poly_outcome's actual handicap.
+    q_team_part = normalize_name(_SPREAD_TERM_RE.sub("", poly_question.replace("Spread:", "").replace("spread:", "")))
+    out_team = normalize_name(_SPREAD_TERM_RE.sub("", poly_outcome))
+    if out_team and q_team_part and out_team not in q_team_part and out_team not in {"yes", "no"}:
+        poly_line = -poly_line
+
+    if abs(poly_line + sx_line) > 1e-6:
+        return False
+
+    sx_team = normalize_name(_SPREAD_TERM_RE.sub("", sx_target_outcome))
+    if out_team and sx_team and out_team == sx_team:
+        return False
+    return True
+
+
 def _classify_poly_kind_and_line(m: PolymarketMarket) -> tuple[str, float | None]:
     """Classify Polymarket market into ('total' | 'spread' | 'moneyline', line_abs)."""
     q_low = m.question.lower()
@@ -302,7 +335,52 @@ async def init_sqlite_db(db_path: Path) -> None:
 
 
 class _GeminiRateLimitError(Exception):
-    """Raised when Gemini returns HTTP 429 RESOURCE_EXHAUSTED."""
+    """Raised when Gemini returns HTTP 429 RESOURCE_EXHAUSTED after retries."""
+
+
+_RETRY_DELAY_RE = re.compile(r"(?:retryDelay['\":\s]+|retry\s+in\s+)(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
+
+
+def parse_retry_delay_sec(err_str: str, default_sec: float = 60.0) -> float:
+    """Extract retry delay seconds from a Gemini 429 error string."""
+    match = _RETRY_DELAY_RE.search(err_str)
+    if not match:
+        return default_sec
+    val = float(match.group(1))
+    return max(5.0, min(120.0, val)) + 1.0
+
+
+class AsyncRpmPacer:
+    """Async rate-limiter spacing consecutive Gemini API calls to stay under RPM quota."""
+
+    def __init__(
+        self,
+        rpm: int = 4,
+        *,
+        buffer_sec: float = 0.5,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        if rpm < 1:
+            raise ValueError(f"rpm must be >= 1, got {rpm}")
+        self.interval_sec = (60.0 / float(rpm)) + buffer_sec
+        self._clock = clock
+        self._sleeper = sleeper
+        self._lock = asyncio.Lock()
+        self._last_call_ts: float | None = None
+
+    async def acquire(self) -> float:
+        """Wait if needed so calls are spaced by ``interval_sec``. Returns wait duration in seconds."""
+        async with self._lock:
+            now = self._clock()
+            waited = 0.0
+            if self._last_call_ts is not None:
+                wait = (self._last_call_ts + self.interval_sec) - now
+                if wait > 0.0:
+                    await self._sleeper(wait)
+                    waited = wait
+            self._last_call_ts = self._clock()
+            return waited
 
 
 def build_genai_client(api_key: str, *, use_vertexai: bool = False) -> genai.Client | None:
@@ -328,6 +406,9 @@ class HybridMatcher:
         settings: Settings,
         poly_client: PolymarketClient,
         sx_client: SXBetClient,
+        *,
+        pacer: AsyncRpmPacer | None = None,
+        sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.settings = settings
         self.poly_client = poly_client
@@ -336,6 +417,8 @@ class HybridMatcher:
             settings.gemini_api_key,
             use_vertexai=settings.gemini_use_vertexai,
         )
+        self._pacer = pacer or AsyncRpmPacer(rpm=settings.gemini_rpm_limit)
+        self._sleeper = sleeper
 
     async def load_active_pairs(self, now_ts: float | None = None) -> list[MatchedPair]:
         """Load active pre-match pairs from SQLite (and fall back to JSON if DB empty)."""
@@ -488,33 +571,60 @@ class HybridMatcher:
                 return GeminiMatchResponse.model_validate_json(resp.text)
             return None
 
-        try:
-            return await asyncio.to_thread(_call, self.settings.gemini_model)
-        except Exception as exc:
-            err_str = str(exc)
-            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                raise _GeminiRateLimitError(err_str) from exc
-            # Automatic fallback if a configured legacy model (e.g., gemini-2.5-flash) returns 404 NOT_FOUND
-            if "404" in err_str and self.settings.gemini_model != "gemini-3-flash-preview":
-                logger.warning(
-                    "Model %s unavailable (%s); falling back to gemini-3-flash-preview",
-                    self.settings.gemini_model,
-                    exc,
-                )
-                try:
-                    return await asyncio.to_thread(_call, "gemini-3-flash-preview")
-                except Exception as fallback_exc:
-                    if "429" in str(fallback_exc) or "RESOURCE_EXHAUSTED" in str(fallback_exc):
-                        raise _GeminiRateLimitError(str(fallback_exc)) from fallback_exc
+        max_retries = 2
+        for attempt in range(max_retries + 1):
+            await self._pacer.acquire()
+            try:
+                return await asyncio.to_thread(_call, self.settings.gemini_model)
+            except Exception as exc:
+                err_str = str(exc)
+                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                    if attempt < max_retries:
+                        delay = parse_retry_delay_sec(err_str, default_sec=60.0)
+                        logger.warning(
+                            "Gemini 429 rate limit (%s vs %s); sleeping %.1fs before retry %d/%d",
+                            poly.market_id,
+                            sx.market_hash,
+                            delay,
+                            attempt + 1,
+                            max_retries,
+                        )
+                        await self._sleeper(delay)
+                        continue
+                    raise _GeminiRateLimitError(err_str) from exc
+                # Automatic fallback if a configured legacy model (e.g., gemini-2.5-flash) returns 404 NOT_FOUND
+                if "404" in err_str and self.settings.gemini_model != "gemini-3-flash-preview":
                     logger.warning(
-                        "Gemini fallback call failed (%s vs %s): %s",
-                        poly.market_id,
-                        sx.market_hash,
-                        fallback_exc,
+                        "Model %s unavailable (%s); falling back to gemini-3-flash-preview",
+                        self.settings.gemini_model,
+                        exc,
                     )
-                    return None
-            logger.warning("Gemini match call failed (%s vs %s): %s", poly.market_id, sx.market_hash, exc)
-            return None
+                    try:
+                        return await asyncio.to_thread(_call, "gemini-3-flash-preview")
+                    except Exception as fallback_exc:
+                        fb_str = str(fallback_exc)
+                        if "429" in fb_str or "RESOURCE_EXHAUSTED" in fb_str:
+                            if attempt < max_retries:
+                                delay = parse_retry_delay_sec(fb_str, default_sec=60.0)
+                                logger.warning(
+                                    "Gemini fallback 429; sleeping %.1fs before retry %d/%d",
+                                    delay,
+                                    attempt + 1,
+                                    max_retries,
+                                )
+                                await self._sleeper(delay)
+                                continue
+                            raise _GeminiRateLimitError(fb_str) from fallback_exc
+                        logger.warning(
+                            "Gemini fallback call failed (%s vs %s): %s",
+                            poly.market_id,
+                            sx.market_hash,
+                            fallback_exc,
+                        )
+                        return None
+                logger.warning("Gemini match call failed (%s vs %s): %s", poly.market_id, sx.market_hash, exc)
+                return None
+        return None
 
     def find_candidate_pairs(
         self,
@@ -570,7 +680,7 @@ class HybridMatcher:
 
         return candidates
 
-    async def run_once(self) -> list[MatchedPair]:
+    async def run_once(self, *, drain: bool = False, default_batch_cap: int = 20) -> list[MatchedPair]:
         """Execute one full discovery + matching cycle and return all active verified pairs."""
         now_ts = time.time()
         await init_sqlite_db(self.settings.sqlite_db_path)
@@ -592,19 +702,32 @@ class HybridMatcher:
         new_candidates = [
             (p, s, sp) for (p, s, sp) in candidates if f"{p.market_id}:{s.market_hash}" not in decided_ids
         ]
-        logger.info(
-            "Matcher candidate pairs: %d total in bucket, %d newly discovered (unseen)",
-            len(candidates),
-            len(new_candidates),
-        )
+        total_unseen = len(new_candidates)
+        if not drain and total_unseen > default_batch_cap:
+            logger.info(
+                "Matcher candidate pairs: %d total in bucket, %d unseen (capping cycle to %d; pass --drain for all)",
+                len(candidates),
+                total_unseen,
+                default_batch_cap,
+            )
+            batch_candidates = new_candidates[:default_batch_cap]
+        else:
+            logger.info(
+                "Matcher candidate pairs: %d total in bucket, %d newly discovered (unseen%s)",
+                len(candidates),
+                total_unseen,
+                ", drain=True" if drain else "",
+            )
+            batch_candidates = new_candidates
 
-        if new_candidates and self._genai_client is None:
-            logger.warning("GEMINI_API_KEY not configured; skipping %d new candidates", len(new_candidates))
+        if batch_candidates and self._genai_client is None:
+            logger.warning("GEMINI_API_KEY not configured; skipping %d new candidates", len(batch_candidates))
 
-        # Rate-limit concurrent Gemini verification requests politely & stop batch on 429 quota exhaustion
-        sem = asyncio.Semaphore(2)
+        # Strictly pace Gemini verification requests (1 at a time via AsyncRpmPacer)
+        sem = asyncio.Semaphore(1)
         quota_exhausted = asyncio.Event()
         stats = {"queried": 0, "promoted": 0, "rejected": 0}
+        batch_total = len(batch_candidates)
 
         async def _process(poly: PolymarketMarket, sx: SXBetMarket, sport: str) -> None:
             if quota_exhausted.is_set():
@@ -618,13 +741,22 @@ class HybridMatcher:
                     verdict = await self._verify_with_gemini_raise_429(poly, sx)
                 except _GeminiRateLimitError:
                     if not quota_exhausted.is_set():
-                        logger.warning("Gemini 429 quota reached; pausing remaining %d candidates until next cycle", len(new_candidates))
+                        logger.warning(
+                            "Gemini 429 quota persisted after retries; pausing remaining %d candidates",
+                            batch_total - stats["queried"],
+                        )
                         quota_exhausted.set()
                     return
                 if verdict is None:
                     return
 
                 valid_token = verdict.poly_token_id in poly.clob_token_ids
+                spread_ok = True
+                if valid_token and verdict.sx_side in (1, 2):
+                    idx_chk = poly.clob_token_ids.index(verdict.poly_token_id)
+                    sx_target_chk = sx.outcome_one_name if verdict.sx_side == 1 else sx.outcome_two_name
+                    spread_ok = validate_spread_complement(poly.question, poly.outcomes[idx_chk], sx_target_chk)
+
                 is_promoted = (
                     verdict.is_same_fixture
                     and verdict.settlement_rules_match
@@ -633,6 +765,7 @@ class HybridMatcher:
                     and valid_token
                     and verdict.sx_market_hash == sx.market_hash
                     and verdict.sx_side in (1, 2)
+                    and spread_ok
                 )
 
                 matched_pair: MatchedPair | None = None
@@ -687,9 +820,20 @@ class HybridMatcher:
                     matched_pair=matched_pair,
                     now_ts=time.time(),
                 )
+                if stats["queried"] % 10 == 0 or stats["queried"] == batch_total:
+                    logger.info(
+                        "Matcher progress: %d/%d queried (promoted=%d, rejected=%d)",
+                        stats["queried"],
+                        batch_total,
+                        stats["promoted"],
+                        stats["rejected"],
+                    )
 
-        if self._genai_client is not None and new_candidates:
-            await asyncio.gather(*(_process(p, s, sp) for p, s, sp in new_candidates))
+        if self._genai_client is not None and batch_candidates:
+            for p, s, sp in batch_candidates:
+                if quota_exhausted.is_set():
+                    break
+                await _process(p, s, sp)
 
         active_pairs = await self.load_active_pairs(now_ts=time.time())
         self._export_matched_pairs_json(active_pairs)
@@ -704,7 +848,7 @@ class HybridMatcher:
 
 
 async def _run_gemini_smoke_test(settings: Settings) -> int:
-    client = build_genai_client(settings.gemini_api_key)
+    client = build_genai_client(settings.gemini_api_key, use_vertexai=settings.gemini_use_vertexai)
     if client is None:
         print("ERROR: GEMINI_API_KEY is missing in .env", file=sys.stderr)
         return 1
@@ -748,7 +892,7 @@ async def _run_gemini_smoke_test(settings: Settings) -> int:
     return 0
 
 
-async def _run_matcher_once_cli(settings: Settings) -> int:
+async def _run_matcher_once_cli(settings: Settings, *, drain: bool = False) -> int:
     poly = PolymarketClient(
         gamma_url=settings.poly_gamma_api_url,
         clob_url=settings.poly_clob_api_url,
@@ -762,9 +906,9 @@ async def _run_matcher_once_cli(settings: Settings) -> int:
     )
     try:
         matcher = HybridMatcher(settings, poly, sx)
-        pairs = await matcher.run_once()
+        pairs = await matcher.run_once(drain=drain)
         print(f"\nActive verified matched pairs: {len(pairs)}")
-        for idx, p in enumerate(pairs[:3], start=1):
+        for idx, p in enumerate(pairs[:5], start=1):
             print(
                 f"  [{idx}] {p.event_title} | kickoff={int(p.kickoff_ts)} | "
                 f"Poly('{p.poly_question}' -> '{p.poly_outcome}') <-> "
@@ -780,6 +924,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Hybrid Matcher CLI (Gemini smoke test & single discovery pass).")
     parser.add_argument("--test-gemini", action="store_true", help="Run a 1-call GeminiMatchResponse smoke test.")
     parser.add_argument("--once", action="store_true", help="Run a single live discovery + matching pass.")
+    parser.add_argument("--drain", action="store_true", help="Process all uncached candidate pairs without batch cap.")
     args = parser.parse_args()
 
     settings = get_settings()
@@ -791,7 +936,7 @@ def main() -> None:
     if args.test_gemini:
         raise SystemExit(asyncio.run(_run_gemini_smoke_test(settings)))
     if args.once:
-        raise SystemExit(asyncio.run(_run_matcher_once_cli(settings)))
+        raise SystemExit(asyncio.run(_run_matcher_once_cli(settings, drain=args.drain)))
     parser.print_help()
 
 
