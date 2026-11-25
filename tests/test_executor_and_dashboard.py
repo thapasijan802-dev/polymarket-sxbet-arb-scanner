@@ -616,3 +616,39 @@ def test_deterministic_verify_pair_2way_sports_and_draw_trap_guards() -> None:
     st_tt, pair_tt, _, reason_tt = deterministic_verify_pair(poly_tt, sx_gt, "soccer")
     assert st_tt == "REJECTED" and pair_tt is None
     assert "team total" in reason_tt.lower()
+
+
+def test_dashboard_http_basic_auth_and_wss_support(tmp_path: Path) -> None:
+    import base64
+
+    settings = Settings(
+        dashboard_user="admin",
+        dashboard_password="super_secret_pw",
+        sqlite_db_path=tmp_path / "auth_dash.db",
+        trades_csv_path=tmp_path / "trades.csv",
+        arbs_csv_path=tmp_path / "arbs.csv",
+    )
+    poly = PolymarketClient()
+    sx = SXBetClient()
+    executor = ArbExecutor(settings)
+    scanner = ArbScanner(settings, poly, sx, executor=executor)
+    state = DashboardState(settings, scanner, executor)
+    state._last_balance_refresh = time.time()
+    app = create_dashboard_app(state)
+
+    good_hdr = {"Authorization": "Basic " + base64.b64encode(b"admin:super_secret_pw").decode("ascii")}
+    bad_hdr = {"Authorization": "Basic " + base64.b64encode(b"admin:wrong").decode("ascii")}
+
+    with TestClient(app) as client:
+        assert client.get("/").status_code == 401
+        assert client.get("/api/snapshot").status_code == 401
+        assert client.post("/api/kill-switch", json={"engaged": True}, headers=bad_hdr).status_code == 401
+
+        r_ok = client.get("/", headers=good_hdr)
+        assert r_ok.status_code == 200
+        assert "location.protocol === 'https:' ? 'wss:' : 'ws:'" in r_ok.text
+        assert client.get("/api/snapshot", headers=good_hdr).status_code == 200
+        assert client.post("/api/kill-switch", json={"engaged": True}, headers=good_hdr).status_code == 200
+        assert executor.kill_switch_engaged is True
+
+    asyncio.run(executor.close())

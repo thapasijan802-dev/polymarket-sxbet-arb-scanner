@@ -85,6 +85,8 @@ class Settings(BaseModel):
     trades_csv_path: Path = Field(default=BASE_DIR / "logs" / "trades.csv")
     dashboard_host: str = Field(default="127.0.0.1")
     dashboard_port: int = Field(default=8000, ge=1, le=65535)
+    dashboard_user: str = Field(default="admin")
+    dashboard_password: str = Field(default="")
     log_level: str = Field(default="INFO")
 
 
@@ -152,5 +154,7 @@ def get_settings() -> Settings:
         trades_csv_path=_resolve_path(os.getenv("TRADES_CSV_PATH"), BASE_DIR / "logs" / "trades.csv"),
         dashboard_host=os.getenv("DASHBOARD_HOST", "127.0.0.1").strip() or "127.0.0.1",
         dashboard_port=_parse_int(os.getenv("DASHBOARD_PORT"), 8000),
+        dashboard_user=os.getenv("DASHBOARD_USER", "admin").strip() or "admin",
+        dashboard_password=os.getenv("DASHBOARD_PASSWORD", "").strip(),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
     )

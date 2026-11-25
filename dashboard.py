@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import csv
 import logging
+import secrets
 import sqlite3
 import time
 from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 import httpx
 from pydantic import BaseModel
@@ -566,11 +568,12 @@ function render(s) {
 function renderLast() { if (lastSnap) render(lastSnap); }
 
 function connectWs() {
-  const ws = new WebSocket(`ws://${location.host}/ws/live`);
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${wsProto}//${location.host}/ws/live`);
   ws.onmessage = ev => render(JSON.parse(ev.data));
   ws.onclose = () => setTimeout(connectWs, 1500);
 }
-fetch('/api/snapshot').then(r => r.json()).then(render);
+fetch('/api/snapshot', {credentials: 'same-origin'}).then(r => r.json()).then(render);
 connectWs();
 </script>
 </body>
@@ -578,26 +581,53 @@ connectWs();
 """
 
 
-def create_dashboard_app(state: DashboardState) -> FastAPI:
-    """Create the local FastAPI dashboard app bound to ``state``."""
-    app = FastAPI(title="Polymarket x SX Bet Arbitrage Dashboard")
+def is_basic_auth_valid(settings: Settings, auth_header: str | None) -> bool:
+    """Verify HTTP Basic Auth against ``settings.dashboard_user`` / ``settings.dashboard_password``."""
+    if not settings.dashboard_password:
+        return True
+    if not auth_header or not auth_header.startswith("Basic "):
+        return False
+    try:
+        decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
+        user, pwd = decoded.split(":", 1)
+    except Exception:
+        return False
+    return secrets.compare_digest(user, settings.dashboard_user) and secrets.compare_digest(
+        pwd, settings.dashboard_password
+    )
 
-    @app.get("/", response_class=HTMLResponse)
+
+def create_dashboard_app(state: DashboardState) -> FastAPI:
+    """Create the FastAPI dashboard app bound to ``state`` with optional HTTP Basic Auth."""
+    app = FastAPI(title="TickHedge Arbitrage Console")
+
+    def _require_auth(request: Request) -> None:
+        if not is_basic_auth_valid(state.settings, request.headers.get("authorization")):
+            raise HTTPException(
+                status_code=401,
+                detail="Unauthorized",
+                headers={"WWW-Authenticate": 'Basic realm="TickHedge Arb Console"'},
+            )
+
+    @app.get("/", response_class=HTMLResponse, dependencies=[Depends(_require_auth)])
     async def index() -> HTMLResponse:
         return HTMLResponse(DASHBOARD_HTML)
 
-    @app.get("/api/snapshot")
+    @app.get("/api/snapshot", dependencies=[Depends(_require_auth)])
     async def api_snapshot() -> JSONResponse:
         await state.refresh_balances()
         return JSONResponse(state.build_snapshot())
 
-    @app.post("/api/kill-switch")
+    @app.post("/api/kill-switch", dependencies=[Depends(_require_auth)])
     async def api_kill_switch(req: KillSwitchRequest) -> JSONResponse:
         state.executor.set_kill_switch(req.engaged, reason="dashboard_toggle")
         return JSONResponse({"kill_switch_engaged": state.executor.kill_switch_engaged})
 
     @app.websocket("/ws/live")
     async def ws_live(websocket: WebSocket) -> None:
+        if not is_basic_auth_valid(state.settings, websocket.headers.get("authorization")):
+            await websocket.close(code=1008)
+            return
         await websocket.accept()
         try:
             while True:
