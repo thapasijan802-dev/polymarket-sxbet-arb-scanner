@@ -356,7 +356,16 @@ def deterministic_verify_pair(
     if not within_30m or len(poly.outcomes) != 2 or len(poly.clob_token_ids) != 2:
         return "AMBIGUOUS", None, 0.0, ""
 
-    # 5. Half-point Totals (Over/Under .5) across all sports
+    # 5. Half-point Totals (Over/Under .5) across all sports (strictly Game Total, NEVER Team Total)
+    if poly_kind == "total":
+        q_suffix = poly.question.split(":", 1)[1] if ":" in poly.question else poly.question
+        suffix_toks = set(normalize_name(q_suffix).split())
+        grp_toks = set(normalize_name(poly.group_item_title).split())
+        has_t1_sfx, has_t2_sfx = bool(t1_toks & suffix_toks), bool(t2_toks & suffix_toks)
+        has_t1_grp, has_t2_grp = bool(t1_toks & grp_toks), bool(t2_toks & grp_toks)
+        if ((has_t1_sfx ^ has_t2_sfx) and "vs" not in q_suffix.lower()) or (has_t1_grp ^ has_t2_grp):
+            return "REJECTED", None, 0.99, "Polymarket Team Total cannot pair against SX Bet Game Total"
+
     if poly_kind == "total" and poly_line is not None and sx_line is not None:
         if abs(poly_line - sx_line) < 1e-6 and abs((poly_line % 1.0) - 0.5) < 1e-6:
             poly_lows = [o.strip().lower() for o in poly.outcomes]

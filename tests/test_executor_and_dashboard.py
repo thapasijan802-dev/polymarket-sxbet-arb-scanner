@@ -595,3 +595,24 @@ def test_deterministic_verify_pair_2way_sports_and_draw_trap_guards() -> None:
     )
     st_1h, pair_1h, _, _ = deterministic_verify_pair(poly_1h, sx_fg, "soccer")
     assert st_1h == "REJECTED" and pair_1h is None
+
+    # 5. Polymarket Team Total ("Sabah FK vs. FC Barcelona: Sabah FK O/U 3.5") MUST be rejected vs Game Total
+    poly_tt = replace(
+        poly_soc,
+        event_title="Sabah FK vs. FC Barcelona",
+        question="Sabah FK vs. FC Barcelona: Sabah FK O/U 3.5",
+        group_item_title="Sabah FK O/U 3.5",
+        outcomes=["Over", "Under"],
+    )
+    sx_gt = replace(
+        sx_dnb,
+        team_one_name="Sabah Baku FK",
+        team_two_name="FC Barcelona",
+        market_type=2,
+        outcome_one_name="Over 3.5",
+        outcome_two_name="Under 3.5",
+        line=3.5,
+    )
+    st_tt, pair_tt, _, reason_tt = deterministic_verify_pair(poly_tt, sx_gt, "soccer")
+    assert st_tt == "REJECTED" and pair_tt is None
+    assert "team total" in reason_tt.lower()
