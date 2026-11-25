@@ -332,6 +332,23 @@ class ArbExecutor:
         self._clob_client = client
         return client
 
+    async def refresh_poly_collateral_allowance(self) -> dict[str, Any]:
+        """Call ``update_balance_allowance`` at startup and query CLOB / on-chain ``pUSD`` fallback."""
+        if not self.settings.poly_private_key:
+            return {"balance_usd": 0.0, "source": "no_poly_key"}
+        from venues.polymarket import fetch_clob_collateral_balance
+
+        def _refresh() -> dict[str, Any]:
+            client = self._ensure_clob_client()
+            return fetch_clob_collateral_balance(
+                client,
+                signature_type=self.settings.poly_signature_type,
+                funder_address=self.settings.poly_funder_address,
+                refresh_allowance=True,
+            )
+
+        return await asyncio.to_thread(_refresh)
+
     async def _fetch_sx_metadata(self) -> dict[str, Any]:
         if self._sx_metadata is not None:
             return self._sx_metadata

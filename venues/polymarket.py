@@ -179,6 +179,130 @@ class _LocalTokenBook:
 TickCallback = Callable[[str, float, float, float], None]
 ResyncCallback = Callable[[list[str]], Awaitable[None]]
 
+PUSD_CONTRACT_ADDRESS = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
+POLYGON_PUBLIC_RPCS: tuple[str, ...] = (
+    "https://polygon-bor-rpc.publicnode.com",
+    "https://polygon.drpc.org",
+    "https://1rpc.io/matic",
+)
+
+
+def fetch_pusd_onchain_balance(
+    address: str,
+    *,
+    rpc_urls: tuple[str, ...] = POLYGON_PUBLIC_RPCS,
+    timeout: float = 8.0,
+) -> float | None:
+    """Query Polygon ``pUSD`` (6 decimals) ``balanceOf(address)`` across public RPC fallbacks."""
+    clean = address.strip()
+    if not clean.startswith("0x") or len(clean) != 42:
+        return None
+    call_data = "0x70a08231" + ("0" * 24) + clean[2:].lower()
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_call",
+        "params": [{"to": PUSD_CONTRACT_ADDRESS, "data": call_data}, "latest"],
+    }
+    for rpc_url in rpc_urls:
+        try:
+            with httpx.Client(timeout=timeout) as http:
+                resp = http.post(rpc_url, json=payload)
+                resp.raise_for_status()
+                body = resp.json()
+            raw_hex = body.get("result")
+            if isinstance(raw_hex, str) and raw_hex.startswith("0x"):
+                return int(raw_hex, 16) / 1e6
+        except Exception:
+            continue
+    return None
+
+
+def resolve_poly_proxy_wallet(
+    eoa_address: str,
+    *,
+    gamma_url: str = "https://gamma-api.polymarket.com",
+    proxy_url: str = "",
+    timeout: float = 10.0,
+) -> str | None:
+    """Resolve the active Polymarket ``proxyWallet`` linked to signer ``eoa_address`` via Gamma."""
+    if not eoa_address:
+        return None
+    try:
+        with httpx.Client(proxy=proxy_url or None, timeout=timeout) as http:
+            resp = http.get(f"{gamma_url.rstrip('/')}/public-profile", params={"address": eoa_address})
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+        proxy_wallet = str((data or {}).get("proxyWallet") or "").strip()
+        return proxy_wallet or None
+    except Exception:
+        return None
+
+
+def fetch_clob_collateral_balance(
+    client: Any,
+    *,
+    signature_type: int,
+    funder_address: str = "",
+    refresh_allowance: bool = True,
+) -> dict[str, Any]:
+    """Refresh CLOB collateral cache and fall back to ``sig_type=3`` / on-chain ``pUSD`` if CLOB reads ``0``."""
+    try:
+        from py_clob_client_v2.clob_types import AssetType, BalanceAllowanceParams
+    except ImportError:
+        from py_clob_client.clob_types import AssetType, BalanceAllowanceParams  # type: ignore[no-redef]
+
+    if refresh_allowance:
+        try:
+            client.update_balance_allowance(
+                BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=signature_type)
+            )
+        except Exception:
+            pass
+
+    bal_resp: Any = client.get_balance_allowance(
+        BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=signature_type)
+    )
+    raw_bal = float((bal_resp or {}).get("balance") or 0.0)
+    clob_usd = raw_bal / 1e6 if raw_bal > 100 or "." not in str((bal_resp or {}).get("balance") or "0") else raw_bal
+    allowances_cnt = len(bal_resp.get("allowances") or {}) if isinstance(bal_resp, dict) else 0
+    source = f"clob_sig_{signature_type}"
+    effective_usd = clob_usd
+
+    if effective_usd <= 0.0 and signature_type == 1:
+        try:
+            if refresh_allowance:
+                client.update_balance_allowance(
+                    BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=3)
+                )
+            alt_resp: Any = client.get_balance_allowance(
+                BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=3)
+            )
+            alt_raw = float((alt_resp or {}).get("balance") or 0.0)
+            alt_usd = alt_raw / 1e6
+            if alt_usd > 0.0:
+                effective_usd = alt_usd
+                clob_usd = alt_usd
+                source = "clob_sig_3_fallback"
+        except Exception:
+            pass
+
+    pusd_usd: float | None = None
+    if effective_usd <= 0.0 and funder_address:
+        pusd_usd = fetch_pusd_onchain_balance(funder_address)
+        if pusd_usd is not None and pusd_usd > 0.0:
+            effective_usd = pusd_usd
+            source = "polygon_pusd_rpc"
+
+    return {
+        "balance_usd": effective_usd,
+        "clob_balance_usd": clob_usd,
+        "pusd_onchain_usd": pusd_usd,
+        "allowances_count": allowances_cnt,
+        "source": source,
+    }
+
 
 def configure_clob_http_proxy(proxy_url: str) -> None:
     """Route ``py-clob-client-v2`` / ``py-clob-client`` REST calls through ``proxy_url`` without global env proxies."""

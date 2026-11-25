@@ -55,7 +55,7 @@ class Settings(BaseModel):
     kickoff_bucket_sec: int = Field(default=3600, ge=300)
 
     poly_private_key: str = Field(default="")
-    poly_signature_type: int = Field(default=1, ge=0, le=2)
+    poly_signature_type: int = Field(default=1, ge=0, le=3)
     poly_funder_address: str = Field(default="")
     poly_api_key: str = Field(default="")
     poly_api_secret: str = Field(default="")

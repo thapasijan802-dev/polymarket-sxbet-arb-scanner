@@ -141,6 +141,13 @@ async def run_engine(
         logger.critical("GEOBLOCKED_ABORT | Polymarket geoblock active; forcing DRY_RUN=True")
         settings.dry_run = True
 
+    if settings.poly_private_key:
+        try:
+            poly_col = await executor.refresh_poly_collateral_allowance()
+            logger.info("Polymarket collateral check: %s", poly_col)
+        except Exception as exc:
+            logger.warning("Polymarket startup allowance refresh failed: %s", exc)
+
     logger.info(
         "Starting 2-Way Sports Arb Engine | MODE=%s | max_stake_per_leg=$%.2f | min_margin=%.4f | dashboard=%s",
         "LIVE" if executor.is_live_active else "DRY_RUN",

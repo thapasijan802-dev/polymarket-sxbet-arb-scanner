@@ -389,3 +389,37 @@ def test_split_routed_proxy_and_sx_safe_config() -> None:
         clob_helpers._http_client = orig_client
         asyncio.run(poly.close())
         asyncio.run(executor.close())
+
+
+def test_clob_collateral_falls_back_to_sig3_and_pusd_rpc() -> None:
+    from unittest.mock import MagicMock
+    from venues.polymarket import fetch_clob_collateral_balance
+
+    # Case 1: sig_type=1 returns 0 while sig_type=3 returns 1586593 ($1.586593)
+    client = MagicMock()
+    client.get_balance_allowance.side_effect = [
+        {"balance": "0", "allowances": {"0x1": "999"}},
+        {"balance": "1586593", "allowances": {"0x1": "999"}},
+    ]
+    res1 = fetch_clob_collateral_balance(
+        client,
+        signature_type=1,
+        funder_address="0x6c12e1de9a63687a4528ea3b0f115a4d55494ae2",
+        refresh_allowance=True,
+    )
+    assert client.update_balance_allowance.call_count == 2
+    assert res1["balance_usd"] == pytest.approx(1.586593)
+    assert res1["source"] == "clob_sig_3_fallback"
+
+    # Case 2: Both sig_type=1 and sig_type=3 return 0 -> falls back to Polygon pUSD RPC
+    client2 = MagicMock()
+    client2.get_balance_allowance.return_value = {"balance": "0", "allowances": {}}
+    with patch("venues.polymarket.fetch_pusd_onchain_balance", return_value=1.59):
+        res2 = fetch_clob_collateral_balance(
+            client2,
+            signature_type=1,
+            funder_address="0xAA77cAA8d7Bd2c68c22abb00e2a96f664f754e89",
+            refresh_allowance=True,
+        )
+    assert res2["balance_usd"] == pytest.approx(1.59)
+    assert res2["source"] == "polygon_pusd_rpc"

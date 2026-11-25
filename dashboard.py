@@ -84,22 +84,19 @@ class DashboardState:
             except Exception:
                 pass
 
-        if self.settings.poly_private_key and self.settings.poly_api_key:
+        if self.settings.poly_private_key:
             try:
+                from venues.polymarket import fetch_clob_collateral_balance
+
                 def _get_poly_bal() -> float:
                     client = self.executor._ensure_clob_client()
-                    try:
-                        from py_clob_client_v2.clob_types import AssetType, BalanceAllowanceParams
-                    except ImportError:
-                        from py_clob_client.clob_types import AssetType, BalanceAllowanceParams  # type: ignore[no-redef]
-                    res = client.get_balance_allowance(
-                        BalanceAllowanceParams(
-                            asset_type=AssetType.COLLATERAL,
-                            signature_type=self.settings.poly_signature_type,
-                        )
+                    info = fetch_clob_collateral_balance(
+                        client,
+                        signature_type=self.settings.poly_signature_type,
+                        funder_address=self.settings.poly_funder_address,
+                        refresh_allowance=True,
                     )
-                    raw = float((res or {}).get("balance") or 0.0)
-                    return raw / 1e6 if raw > 100 else raw
+                    return float(info.get("balance_usd") or 0.0)
 
                 self.balances["poly_usdc"] = await asyncio.to_thread(_get_poly_bal)
             except Exception:
