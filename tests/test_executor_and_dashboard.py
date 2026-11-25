@@ -483,3 +483,114 @@ def test_erc20_transfer_history_and_dashboard_panel(tmp_path: Path) -> None:
         assert events[0]["ts"] == pytest.approx(1_795_600_000.0)
 
     asyncio.run(_check())
+
+
+def test_deterministic_verify_pair_2way_sports_and_draw_trap_guards() -> None:
+    from dataclasses import replace
+    from matcher import deterministic_verify_pair
+
+    now = 1_800_000_000.0
+    # 1. NBA 2-way Moneyline auto-promoted with 0 Gemini calls
+    poly_nba = PolymarketMarket(
+        event_id="nba1",
+        event_title="Heat vs. 76ers",
+        event_slug="nba-mia-phi",
+        sport_tags=["Basketball", "NBA"],
+        market_id="pm_nba_ml",
+        condition_id="0xnba",
+        question="Heat vs. 76ers",
+        group_item_title="",
+        outcomes=["Heat", "76ers"],
+        clob_token_ids=["tok_heat", "tok_76ers"],
+        outcome_prices=[0.45, 0.55],
+        kickoff_ts=now + 3600,
+        neg_risk=False,
+    )
+    sx_nba = SXBetMarket(
+        event_id="sx_nba1",
+        market_hash="0xsx_nba_ml",
+        market_type=52,
+        sport_label="Basketball",
+        league_label="NBA",
+        team_one_name="Philadelphia 76ers",
+        team_two_name="Miami Heat",
+        outcome_one_name="Philadelphia 76ers",
+        outcome_two_name="Miami Heat",
+        outcome_void_name="",
+        line=None,
+        kickoff_ts=now + 3600,
+    )
+    status, pair, conf, _ = deterministic_verify_pair(poly_nba, sx_nba, "basketball")
+    assert status == "MATCHED" and pair is not None and conf >= 0.95
+    assert pair.poly_outcome == "Heat"
+    assert pair.sx_target_outcome_name == "Philadelphia 76ers"
+    assert pair.sx_side == 1
+
+    # 2. NBA half-point Spread (-3.5 / +3.5) auto-promoted
+    poly_sp = replace(
+        poly_nba,
+        market_id="pm_nba_sp",
+        question="Spread: 76ers (-3.5)",
+        outcomes=["76ers", "Heat"],
+    )
+    sx_sp = replace(
+        sx_nba,
+        market_hash="0xsx_nba_sp",
+        market_type=3,
+        outcome_one_name="Philadelphia 76ers -3.5",
+        outcome_two_name="Miami Heat +3.5",
+        line=-3.5,
+    )
+    status_sp, pair_sp, _, _ = deterministic_verify_pair(poly_sp, sx_sp, "basketball")
+    assert status_sp == "MATCHED" and pair_sp is not None
+    assert pair_sp.poly_outcome == "76ers" and pair_sp.sx_target_outcome_name == "Miami Heat +3.5"
+
+    # 3. Soccer DNB draw trap ("Will Lille win?" Yes/No vs SX Team A vs Team B without "Not") MUST be rejected
+    poly_soc = PolymarketMarket(
+        event_id="soc1",
+        event_title="Lille vs. FC Bayern Munich",
+        event_slug="ucl-lille-bayern",
+        sport_tags=["Soccer", "UCL"],
+        market_id="pm_soc",
+        condition_id="0xsoc",
+        question="Will Lille OSC win on 2026-11-25?",
+        group_item_title="",
+        outcomes=["Yes", "No"],
+        clob_token_ids=["tok_y", "tok_n"],
+        outcome_prices=[0.25, 0.75],
+        kickoff_ts=now + 3600,
+        neg_risk=False,
+    )
+    sx_dnb = SXBetMarket(
+        event_id="sx_soc1",
+        market_hash="0xsx_dnb",
+        market_type=52,
+        sport_label="Soccer",
+        league_label="Champions League",
+        team_one_name="Lille",
+        team_two_name="FC Bayern Munich",
+        outcome_one_name="Lille",
+        outcome_two_name="FC Bayern Munich",
+        outcome_void_name="",
+        line=None,
+        kickoff_ts=now + 3600,
+    )
+    st_soc, pair_soc, _, reason_soc = deterministic_verify_pair(poly_soc, sx_dnb, "soccer")
+    assert st_soc == "REJECTED" and pair_soc is None
+    assert "draw trap" in reason_soc.lower()
+
+    # 4. 1st Half vs Full Game O/U mismatch MUST be rejected
+    poly_1h = replace(
+        poly_soc,
+        question="Lille vs. Bayern: 1st Half O/U 1.5",
+        outcomes=["Over", "Under"],
+    )
+    sx_fg = replace(
+        sx_dnb,
+        market_type=2,
+        outcome_one_name="Over 1.5",
+        outcome_two_name="Under 1.5",
+        line=1.5,
+    )
+    st_1h, pair_1h, _, _ = deterministic_verify_pair(poly_1h, sx_fg, "soccer")
+    assert st_1h == "REJECTED" and pair_1h is None

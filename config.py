@@ -48,7 +48,7 @@ class Settings(BaseModel):
     max_concurrent_live_trades: int = Field(default=1, ge=1)
     max_slippage_bps: float = Field(default=0.0, ge=0.0)
 
-    matcher_interval_sec: int = Field(default=1800, ge=60)
+    matcher_interval_sec: int = Field(default=180, ge=30)
     stale_tick_max_diff_sec: float = Field(default=2.0, gt=0.0)
     heartbeat_timeout_sec: float = Field(default=15.0, gt=1.0)
     min_match_confidence: float = Field(default=0.95, ge=0.0, le=1.0)
@@ -118,7 +118,7 @@ def get_settings() -> Settings:
         max_stake_per_leg_usd=_parse_float(os.getenv("MAX_STAKE_PER_LEG_USD"), 1.50),
         max_concurrent_live_trades=_parse_int(os.getenv("MAX_CONCURRENT_LIVE_TRADES"), 1),
         max_slippage_bps=_parse_float(os.getenv("MAX_SLIPPAGE_BPS"), 0.0),
-        matcher_interval_sec=_parse_int(os.getenv("MATCHER_INTERVAL_SEC"), 1800),
+        matcher_interval_sec=_parse_int(os.getenv("MATCHER_INTERVAL_SEC"), 180),
         stale_tick_max_diff_sec=_parse_float(os.getenv("STALE_TICK_MAX_DIFF_SEC"), 2.0),
         heartbeat_timeout_sec=_parse_float(os.getenv("HEARTBEAT_TIMEOUT_SEC"), 15.0),
         min_match_confidence=_parse_float(os.getenv("MIN_MATCH_CONFIDENCE"), 0.95),

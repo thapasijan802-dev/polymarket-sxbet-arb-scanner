@@ -185,9 +185,294 @@ def validate_spread_complement(poly_question: str, poly_outcome: str, sx_target_
         return False
 
     sx_team = normalize_name(_SPREAD_TERM_RE.sub("", sx_target_outcome))
-    if out_team and sx_team and out_team == sx_team:
-        return False
+    if out_team and sx_team:
+        if out_team == sx_team:
+            return False
+        out_toks = {t for t in out_team.split() if len(t) >= 3}
+        sx_toks = {t for t in sx_team.split() if len(t) >= 3}
+        if out_toks and sx_toks and (out_toks <= sx_toks or sx_toks <= out_toks):
+            return False
     return True
+
+
+_NATURALLY_TWO_WAY_SPORTS = frozenset(
+    {
+        "basketball",
+        "tennis",
+        "mma",
+        "esports",
+        "american_football",
+        "baseball",
+        "volleyball",
+        "table_tennis",
+    }
+)
+_SUBPERIOD_TERMS = (
+    "1st half",
+    "first half",
+    "2nd half",
+    "second half",
+    "half time",
+    "halftime",
+    "1st quarter",
+    "2nd quarter",
+    "3rd quarter",
+    "4th quarter",
+    "1st period",
+    "2nd period",
+    "3rd period",
+    "map 1",
+    "map 2",
+    "map 3",
+    "set 1",
+    "set 2",
+    "1st set",
+    "2nd set",
+    "team total",
+    "to advance",
+    "qualify",
+    "both teams to score",
+    "btts",
+    "clean sheet",
+    "overtime only",
+)
+_SUBPERIOD_RE = re.compile(r"\b(1h|2h|1q|2q|3q|4q|q1|q2|q3|q4|bo1|bo3|bo5)\b", re.IGNORECASE)
+_SUBGROUP_RE = re.compile(r"\b(women|women's|wnba|u21|u20|u19|u18|u23|reserves|b team)\b|\(w\)", re.IGNORECASE)
+_GENERIC_TEAM_TOKENS = frozenset({"fc", "cf", "sc", "ac", "fk", "sk", "osc", "club", "team", "city", "united", "real"})
+
+
+def _distinctive_tokens(name: str) -> set[str]:
+    return {t for t in normalize_name(name).split() if len(t) >= 3 and t not in _GENERIC_TEAM_TOKENS}
+
+
+def _team_match_score(outcome_name: str, team_name: str) -> float:
+    o_norm = normalize_name(_SPREAD_TERM_RE.sub("", outcome_name))
+    t_norm = normalize_name(team_name)
+    if not o_norm or not t_norm:
+        return 0.0
+    if o_norm == t_norm or o_norm in t_norm or t_norm in o_norm:
+        return 1.0
+    o_toks = _distinctive_tokens(o_norm)
+    t_toks = _distinctive_tokens(t_norm)
+    if not o_toks or not t_toks:
+        return 0.0
+    return len(o_toks & t_toks) / max(1, min(len(o_toks), len(t_toks)))
+
+
+def deterministic_verify_pair(
+    poly: PolymarketMarket,
+    sx: SXBetMarket,
+    sport: str,
+) -> tuple[str, MatchedPair | None, float, str]:
+    """Deterministically verify unambiguous 2-way pairs or reject draw/period traps before Gemini."""
+    poly_text_raw = f"{poly.question} {poly.group_item_title} {poly.event_title}".lower()
+    sx_text_raw = f"{sx.outcome_one_name} {sx.outcome_two_name}".lower()
+
+    # 1. Subgroup / gender / youth mismatch guard
+    poly_sub = set(_SUBGROUP_RE.findall(poly_text_raw))
+    sx_sub = set(_SUBGROUP_RE.findall(f"{sx.team_one_name} {sx.team_two_name} {sx.league_label}".lower()))
+    if poly_sub != sx_sub:
+        return "REJECTED", None, 0.99, "Gender/youth/reserve subgroup mismatch"
+
+    # 2. Sub-period / map / quarter / props mismatch guard
+    for term in _SUBPERIOD_TERMS:
+        if (term in poly_text_raw) != (term in sx_text_raw):
+            return "REJECTED", None, 0.99, f"Settlement scope mismatch on '{term}'"
+    if set(_SUBPERIOD_RE.findall(poly_text_raw)) != set(_SUBPERIOD_RE.findall(sx_text_raw)):
+        return "REJECTED", None, 0.99, "Quarter/half/series period mismatch"
+
+    # 3. Void/push outcome hard exclude
+    if sx.outcome_void_name.strip():
+        return "REJECTED", None, 0.99, f"SX Bet has void/push outcome ({sx.outcome_void_name})"
+
+    poly_kind, poly_line = _classify_poly_kind_and_line(poly)
+    sx_kind, sx_line = _classify_sx_kind_and_line(sx)
+    if poly_kind != sx_kind:
+        return "REJECTED", None, 0.99, f"Market kind mismatch ({poly_kind} vs {sx_kind})"
+
+    o1_low = sx.outcome_one_name.strip().lower()
+    o2_low = sx.outcome_two_name.strip().lower()
+    t1_norm = normalize_name(sx.team_one_name)
+    t2_norm = normalize_name(sx.team_two_name)
+    poly_norm_all = normalize_name(f"{poly.event_title} {poly.question}")
+
+    # Require distinctive tokens for BOTH teams/players to appear in Polymarket event/question
+    t1_toks = _distinctive_tokens(sx.team_one_name)
+    t2_toks = _distinctive_tokens(sx.team_two_name)
+    poly_toks = set(poly_norm_all.split())
+    if not t1_toks or not t2_toks or t1_norm == t2_norm:
+        return "AMBIGUOUS", None, 0.0, ""
+    if not (t1_toks & poly_toks) or not (t2_toks & poly_toks):
+        return "AMBIGUOUS", None, 0.0, ""
+
+    # Tight kickoff window required for deterministic promotion (30 min)
+    within_30m = abs(poly.kickoff_ts - sx.kickoff_ts) <= 1800
+
+    # 4. Pre-reject Soccer 3-way / DNB draw traps deterministically
+    if sport == "soccer" and poly_kind == "moneyline":
+        is_sx_not_dc = o2_low.startswith("not ") or o1_low.startswith("not ")
+        if not is_sx_not_dc:
+            return "REJECTED", None, 0.99, "Soccer moneyline SX market lacks explicit 'Not Team' 2-way coverage (DNB draw trap)"
+        # Ensure Poly "Will X win" asks about the SAME team as SX's Double Chance base team
+        poly_outs_low = [o.strip().lower() for o in poly.outcomes]
+        if poly_outs_low == ["yes", "no"] and sx.market_type == 1 and o2_low.startswith("not "):
+            target_team = sx.outcome_one_name
+            other_team = sx.team_two_name if normalize_name(sx.team_one_name) == normalize_name(target_team) else sx.team_one_name
+            q_norm = normalize_name(poly.question)
+            target_score = _team_match_score(target_team, q_norm)
+            other_score = _team_match_score(other_team, q_norm)
+            if target_score < 0.8 or other_score >= target_score:
+                return "REJECTED", None, 0.98, "Soccer 2-way split teams do not align (draw double-loss/win trap)"
+            if within_30m:
+                yes_idx = 0
+                pair = MatchedPair(
+                    match_key=f"{poly.clob_token_ids[yes_idx]}:{sx.market_hash}:2",
+                    sport=sport,
+                    league=sx.league_label,
+                    event_title=f"{sx.team_one_name} vs {sx.team_two_name}",
+                    kickoff_ts=min(poly.kickoff_ts, sx.kickoff_ts),
+                    poly_event_id=poly.event_id,
+                    poly_market_id=poly.market_id,
+                    poly_condition_id=poly.condition_id,
+                    poly_question=poly.question,
+                    poly_outcome=poly.outcomes[yes_idx],
+                    poly_token_id=poly.clob_token_ids[yes_idx],
+                    sx_event_id=sx.event_id,
+                    sx_market_hash=sx.market_hash,
+                    sx_market_type=sx.market_type,
+                    sx_outcome_one=sx.outcome_one_name,
+                    sx_outcome_two=sx.outcome_two_name,
+                    sx_side=2,
+                    sx_target_outcome_name=sx.outcome_two_name,
+                    sx_line=sx.line,
+                    settlement_rule="90min_reg_time_team_vs_not_team_auto",
+                    confidence=0.98,
+                    matched_at_ts=time.time(),
+                )
+                return "MATCHED", pair, 0.98, "Deterministic 2-way soccer Team vs Not Team match"
+        return "AMBIGUOUS", None, 0.0, ""
+
+    if not within_30m or len(poly.outcomes) != 2 or len(poly.clob_token_ids) != 2:
+        return "AMBIGUOUS", None, 0.0, ""
+
+    # 5. Half-point Totals (Over/Under .5) across all sports
+    if poly_kind == "total" and poly_line is not None and sx_line is not None:
+        if abs(poly_line - sx_line) < 1e-6 and abs((poly_line % 1.0) - 0.5) < 1e-6:
+            poly_lows = [o.strip().lower() for o in poly.outcomes]
+            if "over" in poly_lows and "under" in poly_lows:
+                p_idx = poly_lows.index("over")
+                sx_side: int | None = 2 if "under" in o2_low else (1 if "under" in o1_low else None)
+                if sx_side in (1, 2):
+                    sx_target = sx.outcome_one_name if sx_side == 1 else sx.outcome_two_name
+                    pair = MatchedPair(
+                        match_key=f"{poly.clob_token_ids[p_idx]}:{sx.market_hash}:{sx_side}",
+                        sport=sport,
+                        league=sx.league_label,
+                        event_title=f"{sx.team_one_name} vs {sx.team_two_name}",
+                        kickoff_ts=min(poly.kickoff_ts, sx.kickoff_ts),
+                        poly_event_id=poly.event_id,
+                        poly_market_id=poly.market_id,
+                        poly_condition_id=poly.condition_id,
+                        poly_question=poly.question,
+                        poly_outcome=poly.outcomes[p_idx],
+                        poly_token_id=poly.clob_token_ids[p_idx],
+                        sx_event_id=sx.event_id,
+                        sx_market_hash=sx.market_hash,
+                        sx_market_type=sx.market_type,
+                        sx_outcome_one=sx.outcome_one_name,
+                        sx_outcome_two=sx.outcome_two_name,
+                        sx_side=sx_side,  # type: ignore[arg-type]
+                        sx_target_outcome_name=sx_target,
+                        sx_line=sx.line,
+                        settlement_rule=f"half_point_total_{poly_line}_auto",
+                        confidence=0.98,
+                        matched_at_ts=time.time(),
+                    )
+                    return "MATCHED", pair, 0.98, f"Deterministic half-point total ({poly_line})"
+
+    # 6. Half-point Spreads / Asian Handicaps across all sports
+    if poly_kind == "spread" and poly_line is not None and sx_line is not None:
+        if abs(poly_line - sx_line) < 1e-6 and abs((poly_line % 1.0) - 0.5) < 1e-6:
+            for p_idx in (0, 1):
+                for sx_side_cand in (1, 2):
+                    sx_target = sx.outcome_one_name if sx_side_cand == 1 else sx.outcome_two_name
+                    if validate_spread_complement(poly.question, poly.outcomes[p_idx], sx_target):
+                        # Confirm Poly outcome and SX target actually refer to opposite fixture teams
+                        s_same = _team_match_score(poly.outcomes[p_idx], sx_target)
+                        other_sx = sx.outcome_two_name if sx_side_cand == 1 else sx.outcome_one_name
+                        s_opp = _team_match_score(poly.outcomes[p_idx], other_sx)
+                        if s_opp >= 0.8 and s_same < 0.3:
+                            pair = MatchedPair(
+                                match_key=f"{poly.clob_token_ids[p_idx]}:{sx.market_hash}:{sx_side_cand}",
+                                sport=sport,
+                                league=sx.league_label,
+                                event_title=f"{sx.team_one_name} vs {sx.team_two_name}",
+                                kickoff_ts=min(poly.kickoff_ts, sx.kickoff_ts),
+                                poly_event_id=poly.event_id,
+                                poly_market_id=poly.market_id,
+                                poly_condition_id=poly.condition_id,
+                                poly_question=poly.question,
+                                poly_outcome=poly.outcomes[p_idx],
+                                poly_token_id=poly.clob_token_ids[p_idx],
+                                sx_event_id=sx.event_id,
+                                sx_market_hash=sx.market_hash,
+                                sx_market_type=sx.market_type,
+                                sx_outcome_one=sx.outcome_one_name,
+                                sx_outcome_two=sx.outcome_two_name,
+                                sx_side=sx_side_cand,  # type: ignore[arg-type]
+                                sx_target_outcome_name=sx_target,
+                                sx_line=sx.line,
+                                settlement_rule=f"half_point_spread_{poly_line}_auto",
+                                confidence=0.98,
+                                matched_at_ts=time.time(),
+                            )
+                            return "MATCHED", pair, 0.98, f"Deterministic half-point spread ({poly_line})"
+
+    # 7. Naturally 2-Way Sports Moneyline (zero draw possibility: NBA, Tennis, MMA, Esports, NFL, MLB, etc.)
+    if poly_kind == "moneyline" and sport in _NATURALLY_TWO_WAY_SPORTS:
+        p0, p1 = poly.outcomes[0], poly.outcomes[1]
+        if p0.strip().lower() not in {"yes", "no"} and p1.strip().lower() not in {"yes", "no"}:
+            m01 = _team_match_score(p0, sx.outcome_one_name)
+            m02 = _team_match_score(p0, sx.outcome_two_name)
+            m11 = _team_match_score(p1, sx.outcome_one_name)
+            m12 = _team_match_score(p1, sx.outcome_two_name)
+            if m01 >= 0.8 and m12 >= 0.8 and m02 < 0.3 and m11 < 0.3:
+                sx_side_ml = 2
+                sx_target = sx.outcome_two_name
+            elif m02 >= 0.8 and m11 >= 0.8 and m01 < 0.3 and m12 < 0.3:
+                sx_side_ml = 1
+                sx_target = sx.outcome_one_name
+            else:
+                sx_side_ml = 0
+                sx_target = ""
+            if sx_side_ml in (1, 2):
+                pair = MatchedPair(
+                    match_key=f"{poly.clob_token_ids[0]}:{sx.market_hash}:{sx_side_ml}",
+                    sport=sport,
+                    league=sx.league_label,
+                    event_title=f"{sx.team_one_name} vs {sx.team_two_name}",
+                    kickoff_ts=min(poly.kickoff_ts, sx.kickoff_ts),
+                    poly_event_id=poly.event_id,
+                    poly_market_id=poly.market_id,
+                    poly_condition_id=poly.condition_id,
+                    poly_question=poly.question,
+                    poly_outcome=p0,
+                    poly_token_id=poly.clob_token_ids[0],
+                    sx_event_id=sx.event_id,
+                    sx_market_hash=sx.market_hash,
+                    sx_market_type=sx.market_type,
+                    sx_outcome_one=sx.outcome_one_name,
+                    sx_outcome_two=sx.outcome_two_name,
+                    sx_side=sx_side_ml,  # type: ignore[arg-type]
+                    sx_target_outcome_name=sx_target,
+                    sx_line=sx.line,
+                    settlement_rule="natural_2way_full_game_incl_ot_auto",
+                    confidence=0.98,
+                    matched_at_ts=time.time(),
+                )
+                return "MATCHED", pair, 0.98, f"Deterministic 2-way {sport} moneyline"
+
+    return "AMBIGUOUS", None, 0.0, ""
 
 
 def _classify_poly_kind_and_line(m: PolymarketMarket) -> tuple[str, float | None]:
@@ -758,32 +1043,73 @@ class HybridMatcher:
             1 for (p, s, _) in new_candidates if min(p.kickoff_ts, s.kickoff_ts) <= now_ts + 86400.0
         )
         total_unseen = len(new_candidates)
-        if not drain and total_unseen > default_batch_cap:
+        stats = {"queried": 0, "auto_matched": 0, "auto_rejected": 0, "promoted": 0, "rejected": 0}
+        ambiguous_candidates: list[tuple[PolymarketMarket, SXBetMarket, str]] = []
+
+        # Fast deterministic pass across ALL unseen candidates (promotes clear 2-way NBA/Tennis/Spread/Total
+        # markets and rejects obvious draw/period traps in <0.1s without burning Gemini quota)
+        for p, s, sp in new_candidates:
+            verdict_kind, auto_pair, auto_conf, auto_reason = deterministic_verify_pair(p, s, sp)
+            if verdict_kind == "MATCHED" and auto_pair is not None:
+                stats["auto_matched"] += 1
+                stats["promoted"] += 1
+                await self._save_decision_and_pair(
+                    pair_id=f"{p.market_id}:{s.market_hash}",
+                    poly_market_id=p.market_id,
+                    sx_market_hash=s.market_hash,
+                    status="MATCHED",
+                    confidence=auto_conf,
+                    reason=auto_reason,
+                    matched_pair=auto_pair,
+                    now_ts=time.time(),
+                )
+            elif verdict_kind == "REJECTED":
+                stats["auto_rejected"] += 1
+                stats["rejected"] += 1
+                await self._save_decision_and_pair(
+                    pair_id=f"{p.market_id}:{s.market_hash}",
+                    poly_market_id=p.market_id,
+                    sx_market_hash=s.market_hash,
+                    status="REJECTED",
+                    confidence=auto_conf,
+                    reason=auto_reason,
+                    matched_pair=None,
+                    now_ts=time.time(),
+                )
+            else:
+                ambiguous_candidates.append((p, s, sp))
+
+        if not drain and len(ambiguous_candidates) > default_batch_cap:
             logger.info(
-                "Matcher candidate pairs: %d total in bucket, %d unseen (%d in next 24h; capping cycle to %d)",
+                "Matcher candidate pairs: %d total, %d unseen (%d in next 24h) | auto=(+%d/-%d) | Gemini queue capped %d/%d",
                 len(candidates),
                 total_unseen,
                 next_24h_count,
+                stats["auto_matched"],
+                stats["auto_rejected"],
                 default_batch_cap,
+                len(ambiguous_candidates),
             )
-            batch_candidates = new_candidates[:default_batch_cap]
+            batch_candidates = ambiguous_candidates[:default_batch_cap]
         else:
             logger.info(
-                "Matcher candidate pairs: %d total in bucket, %d newly discovered (%d in next 24h%s)",
+                "Matcher candidate pairs: %d total, %d unseen (%d in next 24h%s) | auto=(+%d/-%d) | Gemini queue=%d",
                 len(candidates),
                 total_unseen,
                 next_24h_count,
                 ", drain=True" if drain else "",
+                stats["auto_matched"],
+                stats["auto_rejected"],
+                len(ambiguous_candidates),
             )
-            batch_candidates = new_candidates
+            batch_candidates = ambiguous_candidates
 
         if batch_candidates and self._genai_client is None:
-            logger.warning("GEMINI_API_KEY not configured; skipping %d new candidates", len(batch_candidates))
+            logger.warning("GEMINI_API_KEY not configured; skipping %d ambiguous candidates", len(batch_candidates))
 
         # Strictly pace Gemini verification requests (1 at a time via AsyncRpmPacer)
         sem = asyncio.Semaphore(1)
         quota_exhausted = asyncio.Event()
-        stats = {"queried": 0, "promoted": 0, "rejected": 0}
         batch_total = len(batch_candidates)
 
         async def _process(poly: PolymarketMarket, sx: SXBetMarket, sport: str) -> None:
