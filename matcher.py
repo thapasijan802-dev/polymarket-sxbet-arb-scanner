@@ -301,13 +301,21 @@ async def init_sqlite_db(db_path: Path) -> None:
         await db.commit()
 
 
-def build_genai_client(api_key: str) -> genai.Client | None:
-    """Initialize Google GenAI client, auto-detecting Vertex Express (``AQ.``) vs AI Studio keys."""
+class _GeminiRateLimitError(Exception):
+    """Raised when Gemini returns HTTP 429 RESOURCE_EXHAUSTED."""
+
+
+def build_genai_client(api_key: str, *, use_vertexai: bool = False) -> genai.Client | None:
+    """Initialize Google GenAI client.
+
+    Modern ``AQ.`` and ``AIza...`` keys authenticate directly with ``genai.Client(api_key=...)``
+    unless ``GEMINI_USE_VERTEXAI=True`` is explicitly requested for a Vertex AI GCP project.
+    """
     key = api_key.strip()
     if not key or key == "your_gemini_api_key_here":
         return None
-    if key.startswith("AQ."):
-        logger.info("Initializing Gemini client in Vertex AI Express Mode (AQ. key detected)")
+    if use_vertexai:
+        logger.info("Initializing Gemini client in Vertex AI mode")
         return genai.Client(vertexai=True, api_key=key)
     return genai.Client(api_key=key)
 
@@ -324,7 +332,10 @@ class HybridMatcher:
         self.settings = settings
         self.poly_client = poly_client
         self.sx_client = sx_client
-        self._genai_client = build_genai_client(settings.gemini_api_key)
+        self._genai_client = build_genai_client(
+            settings.gemini_api_key,
+            use_vertexai=settings.gemini_use_vertexai,
+        )
 
     async def load_active_pairs(self, now_ts: float | None = None) -> list[MatchedPair]:
         """Load active pre-match pairs from SQLite (and fall back to JSON if DB empty)."""
@@ -450,14 +461,20 @@ class HybridMatcher:
         )
 
     async def _verify_with_gemini(self, poly: PolymarketMarket, sx: SXBetMarket) -> GeminiMatchResponse | None:
+        try:
+            return await self._verify_with_gemini_raise_429(poly, sx)
+        except _GeminiRateLimitError:
+            return None
+
+    async def _verify_with_gemini_raise_429(self, poly: PolymarketMarket, sx: SXBetMarket) -> GeminiMatchResponse | None:
         if self._genai_client is None:
             return None
 
         prompt = self._build_gemini_prompt(poly, sx)
 
-        def _call() -> GeminiMatchResponse | None:
+        def _call(model_name: str) -> GeminiMatchResponse | None:
             resp = self._genai_client.models.generate_content(
-                model=self.settings.gemini_model,
+                model=model_name,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -472,8 +489,30 @@ class HybridMatcher:
             return None
 
         try:
-            return await asyncio.to_thread(_call)
+            return await asyncio.to_thread(_call, self.settings.gemini_model)
         except Exception as exc:
+            err_str = str(exc)
+            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                raise _GeminiRateLimitError(err_str) from exc
+            # Automatic fallback if a configured legacy model (e.g., gemini-2.5-flash) returns 404 NOT_FOUND
+            if "404" in err_str and self.settings.gemini_model != "gemini-3-flash-preview":
+                logger.warning(
+                    "Model %s unavailable (%s); falling back to gemini-3-flash-preview",
+                    self.settings.gemini_model,
+                    exc,
+                )
+                try:
+                    return await asyncio.to_thread(_call, "gemini-3-flash-preview")
+                except Exception as fallback_exc:
+                    if "429" in str(fallback_exc) or "RESOURCE_EXHAUSTED" in str(fallback_exc):
+                        raise _GeminiRateLimitError(str(fallback_exc)) from fallback_exc
+                    logger.warning(
+                        "Gemini fallback call failed (%s vs %s): %s",
+                        poly.market_id,
+                        sx.market_hash,
+                        fallback_exc,
+                    )
+                    return None
             logger.warning("Gemini match call failed (%s vs %s): %s", poly.market_id, sx.market_hash, exc)
             return None
 
@@ -562,15 +601,26 @@ class HybridMatcher:
         if new_candidates and self._genai_client is None:
             logger.warning("GEMINI_API_KEY not configured; skipping %d new candidates", len(new_candidates))
 
-        # Rate-limit concurrent Gemini verification requests politely
-        sem = asyncio.Semaphore(4)
+        # Rate-limit concurrent Gemini verification requests politely & stop batch on 429 quota exhaustion
+        sem = asyncio.Semaphore(2)
+        quota_exhausted = asyncio.Event()
         stats = {"queried": 0, "promoted": 0, "rejected": 0}
 
         async def _process(poly: PolymarketMarket, sx: SXBetMarket, sport: str) -> None:
+            if quota_exhausted.is_set():
+                return
             pair_id = f"{poly.market_id}:{sx.market_hash}"
             async with sem:
+                if quota_exhausted.is_set():
+                    return
                 stats["queried"] += 1
-                verdict = await self._verify_with_gemini(poly, sx)
+                try:
+                    verdict = await self._verify_with_gemini_raise_429(poly, sx)
+                except _GeminiRateLimitError:
+                    if not quota_exhausted.is_set():
+                        logger.warning("Gemini 429 quota reached; pausing remaining %d candidates until next cycle", len(new_candidates))
+                        quota_exhausted.set()
+                    return
                 if verdict is None:
                     return
 
@@ -582,6 +632,7 @@ class HybridMatcher:
                     and verdict.confidence >= self.settings.min_match_confidence
                     and valid_token
                     and verdict.sx_market_hash == sx.market_hash
+                    and verdict.sx_side in (1, 2)
                 )
 
                 matched_pair: MatchedPair | None = None

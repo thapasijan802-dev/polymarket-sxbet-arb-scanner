@@ -100,21 +100,23 @@ async def run_engine(settings: Settings) -> None:
         try:
             loop.add_signal_handler(sig, _signal_handler)
         except NotImplementedError:
-            # Windows ProactorEventLoop does not support add_signal_handler
-            pass
+            # Windows ProactorEventLoop does not support add_signal_handler; use signal.signal
+            signal.signal(sig, lambda *_args: loop.call_soon_threadsafe(_signal_handler))
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, lambda *_args: loop.call_soon_threadsafe(_signal_handler))
 
     try:
-        # Seed from SQLite/JSON first, then run an initial discovery cycle
+        # Seed from SQLite/JSON immediately so scanner starts without delay; run matcher if cache empty
         cached_pairs = await matcher.load_active_pairs()
         if cached_pairs:
             scanner.update_pairs(cached_pairs)
-            logger.info("Loaded %d cached verified pairs from storage", len(cached_pairs))
-
-        try:
-            initial_pairs = await matcher.run_once()
-            scanner.update_pairs(initial_pairs)
-        except Exception as exc:
-            logger.warning("Initial matcher discovery failed (continuing with cached pairs): %s", exc)
+            logger.info("Loaded %d cached verified pairs from storage; starting scanner immediately", len(cached_pairs))
+        else:
+            try:
+                initial_pairs = await matcher.run_once()
+                scanner.update_pairs(initial_pairs)
+            except Exception as exc:
+                logger.warning("Initial matcher discovery failed: %s", exc)
 
         await asyncio.gather(
             scanner.run(stop_event),

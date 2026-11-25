@@ -35,7 +35,8 @@ class Settings(BaseModel):
 
     dry_run: bool = Field(default=True)
     gemini_api_key: str = Field(default="")
-    gemini_model: str = Field(default="gemini-2.5-flash")
+    gemini_model: str = Field(default="gemini-3-flash-preview")
+    gemini_use_vertexai: bool = Field(default=False)
 
     poly_fee_rate: float = Field(default=0.05, ge=0.0, le=0.5)
     sx_win_fee: float = Field(default=0.01, ge=0.0, le=0.5)
@@ -87,7 +88,8 @@ def get_settings() -> Settings:
     return Settings(
         dry_run=_parse_bool(os.getenv("DRY_RUN"), True),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3-flash-preview").strip() or "gemini-3-flash-preview",
+        gemini_use_vertexai=_parse_bool(os.getenv("GEMINI_USE_VERTEXAI"), False),
         poly_fee_rate=_parse_float(os.getenv("POLY_FEE_RATE"), 0.05),
         sx_win_fee=_parse_float(os.getenv("SX_WIN_FEE"), 0.01),
         min_net_margin=_parse_float(os.getenv("MIN_NET_MARGIN"), 0.005),

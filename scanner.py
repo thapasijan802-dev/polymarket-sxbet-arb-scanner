@@ -86,6 +86,10 @@ class ArbScanner:
         # Active arb windows for deduplication & lifespan measurement
         self._active_arbs: dict[str, ActiveArbWindow] = {}
 
+        # Hot-path telemetry counters (read & reset every 30s off the hot path)
+        self._ticks_evaluated: int = 0
+        self._ticks_stale_skipped: int = 0
+
         # Non-blocking background persistence queue (never write I/O on hot tick path)
         self._event_queue: asyncio.Queue[ArbEvent] = asyncio.Queue(maxsize=10_000)
         self._alert_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=1_000)
@@ -238,13 +242,16 @@ class ArbScanner:
 
         # Stale-data guard: reject skewed or timed-out venue feeds
         if abs(poly_ts - sx_ts) > self.settings.stale_tick_max_diff_sec:
+            self._ticks_stale_skipped += 1
             self._close_arb_window(match_key, ts)
             return False
         hb_timeout = self.settings.heartbeat_timeout_sec
         if (ts - poly_ts) > hb_timeout or (ts - sx_ts) > hb_timeout:
+            self._ticks_stale_skipped += 1
             self._close_arb_window(match_key, ts)
             return False
 
+        self._ticks_evaluated += 1
         p_poly = entry["poly_ask"]
         poly_size = entry["poly_size"]
         o_sx = entry["sx_odds"]
@@ -444,6 +451,126 @@ class ArbScanner:
                 finally:
                     self._alert_queue.task_done()
 
+    def build_telemetry_snapshot(self, now_ts: float | None = None) -> dict[str, object]:
+        """Compute 30-second live book & closest-spread telemetry completely off the hot tick path."""
+        ts = now_ts if now_ts is not None else time.time()
+        ticks_eval = self._ticks_evaluated
+        ticks_stale = self._ticks_stale_skipped
+        self._ticks_evaluated = 0
+        self._ticks_stale_skipped = 0
+
+        stale_diff_limit = self.settings.stale_tick_max_diff_sec
+        hb_timeout = self.settings.heartbeat_timeout_sec
+        live_rows: list[tuple[float, dict[str, object]]] = []
+        quoted_rows: list[tuple[float, dict[str, object]]] = []
+
+        for mk, entry in list(self.LIVE_BOOK.items()):
+            pair = self._pairs.get(mk)
+            if pair is None or pair.kickoff_ts <= ts:
+                continue
+            poly_ts = entry["poly_ts"]
+            sx_ts = entry["sx_ts"]
+            p_poly = entry["poly_ask"]
+            poly_size = entry["poly_size"]
+            o_sx = entry["sx_odds"]
+            sx_size = entry["sx_size"]
+            if poly_ts <= 0.0 or sx_ts <= 0.0 or p_poly <= 0.0 or o_sx <= 1.0:
+                continue
+
+            is_non_stale = (
+                abs(poly_ts - sx_ts) <= stale_diff_limit
+                and (ts - poly_ts) <= hb_timeout
+                and (ts - sx_ts) <= hb_timeout
+            )
+            res = evaluate_arb_fast(
+                p_poly=p_poly,
+                poly_size_shares=poly_size,
+                o_sx=o_sx,
+                sx_size_usd=sx_size,
+                poly_fee_rate=self.settings.poly_fee_rate,
+                sx_win_fee=self.settings.sx_win_fee,
+                min_net_margin=self.settings.min_net_margin,
+                max_cap_usd=self.settings.max_cap_usd,
+            )
+            row = (
+                res.p_total,
+                {
+                    "match_key": mk,
+                    "event_title": pair.event_title,
+                    "poly_ask": p_poly,
+                    "sx_odds": o_sx,
+                    "effective_total_cost": res.p_total,
+                    "net_margin_pct": res.net_margin * 100.0,
+                    "max_executable_usd": res.max_exec_usd,
+                    "skew_sec": abs(poly_ts - sx_ts),
+                    "is_non_stale": is_non_stale,
+                },
+            )
+            quoted_rows.append(row)
+            if is_non_stale:
+                live_rows.append(row)
+
+        source_rows = live_rows if live_rows else quoted_rows
+        source_rows.sort(key=lambda item: item[0])
+        top3 = [row for _, row in source_rows[:3]]
+        return {
+            "total_pairs": len(self._pairs),
+            "live_two_sided_pairs": len(live_rows),
+            "two_sided_quoted_pairs": len(quoted_rows),
+            "ticks_evaluated": ticks_eval,
+            "ticks_stale_skipped": ticks_stale,
+            "top_spreads": top3,
+        }
+
+    def log_telemetry_snapshot(self, now_ts: float | None = None) -> dict[str, object]:
+        """Log concise 30-second scanner health & top-3 closest spreads."""
+        snap = self.build_telemetry_snapshot(now_ts=now_ts)
+        top_spreads: list[dict[str, object]] = snap["top_spreads"]  # type: ignore[assignment]
+        lines = [
+            (
+                "TELEMETRY (30s) | pairs=%d | two_sided_quoted=%d | fresh_sync=%d | "
+                "ticks_eval=%d | stale_skipped=%d | venue_ready=(poly:%s, sx:%s)"
+            )
+            % (
+                snap["total_pairs"],
+                snap["two_sided_quoted_pairs"],
+                snap["live_two_sided_pairs"],
+                snap["ticks_evaluated"],
+                snap["ticks_stale_skipped"],
+                self._venue_ready["polymarket"],
+                self._venue_ready["sxbet"],
+            )
+        ]
+        if not top_spreads:
+            lines.append("  Top-3 Tightest Spreads: (no two-sided quotes in LIVE_BOOK yet)")
+        else:
+            for idx, row in enumerate(top_spreads, start=1):
+                tag = "SYNC" if row["is_non_stale"] else f"SKEW {row['skew_sec']:.1f}s"
+                lines.append(
+                    "  #%d [%s] %s | poly_ask=%.4f | sx_odds=%.4f | eff_cost=%.4f | net_margin=%+.2f%% | max_exec=$%.2f"
+                    % (
+                        idx,
+                        tag,
+                        row["match_key"],
+                        row["poly_ask"],
+                        row["sx_odds"],
+                        row["effective_total_cost"],
+                        row["net_margin_pct"],
+                        row["max_executable_usd"],
+                    )
+                )
+        logger.info("\n".join(lines))
+        return snap
+
+    async def _telemetry_loop(self, stop_event: asyncio.Event, interval_sec: float = 30.0) -> None:
+        """Background 30-second status logger off the hot tick path."""
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
+                break
+            except asyncio.TimeoutError:
+                self.log_telemetry_snapshot()
+
     async def run(self, stop_event: asyncio.Event) -> None:
         """Run both venue WebSocket streams and background persistence workers concurrently."""
         poly_task = asyncio.create_task(
@@ -471,8 +598,9 @@ class ArbScanner:
         )
         persist_task = asyncio.create_task(self._persistence_worker(stop_event), name="arb_persist_worker")
         tg_task = asyncio.create_task(self._telegram_worker(stop_event), name="telegram_worker")
+        telemetry_task = asyncio.create_task(self._telemetry_loop(stop_event), name="telemetry_worker")
 
         try:
-            await asyncio.gather(poly_task, sx_task, persist_task, tg_task)
+            await asyncio.gather(poly_task, sx_task, persist_task, tg_task, telemetry_task)
         finally:
             self.flush_open_arbs()

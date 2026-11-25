@@ -181,8 +181,12 @@ def test_executor_strictly_disabled_in_phase_1() -> None:
 def test_build_genai_client_detects_vertex_aq_prefix() -> None:
     assert build_genai_client("") is None
     with patch("matcher.genai.Client") as mock_client:
-        build_genai_client("AQ.Ab8RN6TestVertexExpressKey")
-        mock_client.assert_called_once_with(vertexai=True, api_key="AQ.Ab8RN6TestVertexExpressKey")
+        build_genai_client("AQ.Ab8RN6TestKey")
+        mock_client.assert_called_once_with(api_key="AQ.Ab8RN6TestKey")
+
+    with patch("matcher.genai.Client") as mock_client:
+        build_genai_client("AQ.Ab8RN6TestVertexKey", use_vertexai=True)
+        mock_client.assert_called_once_with(vertexai=True, api_key="AQ.Ab8RN6TestVertexKey")
 
     with patch("matcher.genai.Client") as mock_client:
         build_genai_client("AIzaSyTestStandardKey")
@@ -258,3 +262,56 @@ def test_polymarket_v2_position_ids_and_sx_snapshot_market_path() -> None:
         assert tok == "jwt_tok_123"
 
     asyncio.run(_check())
+
+
+def test_scanner_telemetry_top3_tightest_spreads_and_stale_counters(tmp_path: Path) -> None:
+    settings = Settings(
+        sqlite_db_path=tmp_path / "tel.db",
+        arbs_csv_path=tmp_path / "tel.csv",
+        stale_tick_max_diff_sec=2.0,
+        heartbeat_timeout_sec=15.0,
+    )
+    scanner = ArbScanner(settings, PolymarketClient(), SXBetClient())
+    pairs = []
+    for idx in range(4):
+        p = _sample_pair(kickoff_offset_sec=3600.0)
+        p = p.model_copy(
+            update={
+                "match_key": f"tok_{idx}:0xhash_{idx}:2",
+                "poly_token_id": f"tok_{idx}",
+                "sx_market_hash": f"0xhash_{idx}",
+            }
+        )
+        pairs.append(p)
+
+    scanner.update_pairs(pairs)
+    scanner._venue_ready["polymarket"] = True
+    scanner._venue_ready["sxbet"] = True
+
+    t0 = time.time()
+    # Pair 0: stale skew -> skipped counter increments, excluded from live_two_sided_pairs
+    scanner.on_poly_tick("tok_0", 0.40, 100.0, t0 - 5.0)
+    scanner.on_sx_tick("0xhash_0", 2, 2.00, 100.0, t0)
+
+    # Pairs 1..3: live non-stale quotes with decreasing tightness
+    scanner.on_poly_tick("tok_1", 0.50, 100.0, t0)
+    scanner.on_sx_tick("0xhash_1", 2, 1.95, 100.0, t0)
+    scanner.on_poly_tick("tok_2", 0.42, 100.0, t0)
+    scanner.on_sx_tick("0xhash_2", 2, 1.90, 100.0, t0)  # Tightest (arb)
+    scanner.on_poly_tick("tok_3", 0.55, 100.0, t0)
+    scanner.on_sx_tick("0xhash_3", 2, 1.80, 100.0, t0)
+
+    snap = scanner.log_telemetry_snapshot(now_ts=t0 + 0.1)
+    assert snap["total_pairs"] == 4
+    assert snap["live_two_sided_pairs"] == 3
+    assert snap["ticks_stale_skipped"] == 1
+    assert snap["ticks_evaluated"] == 3
+    top3 = snap["top_spreads"]
+    assert len(top3) == 3
+    assert top3[0]["match_key"] == "tok_2:0xhash_2:2"
+    assert top3[0]["effective_total_cost"] < top3[1]["effective_total_cost"] < top3[2]["effective_total_cost"]
+
+    # Counters reset after telemetry snapshot
+    snap2 = scanner.build_telemetry_snapshot(now_ts=t0 + 0.2)
+    assert snap2["ticks_evaluated"] == 0
+    assert snap2["ticks_stale_skipped"] == 0

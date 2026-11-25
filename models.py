@@ -112,8 +112,10 @@ class GeminiMatchResponse(BaseModel):
     poly_token_id: str = Field(description="Selected Polymarket CLOB token ID for the Polymarket leg.")
     poly_outcome_name: str = Field(description="Name of the selected Polymarket outcome.")
     sx_market_hash: str = Field(description="Matched SX Bet marketHash.")
-    sx_side: Literal[1, 2] = Field(
-        description="1 if SX Bet outcomeOneName is the exact complement of poly_outcome_name; 2 if outcomeTwoName is the exact complement."
+    sx_side: int = Field(
+        ge=1,
+        le=2,
+        description="1 if SX Bet outcomeOneName is the exact complement of poly_outcome_name; 2 if outcomeTwoName is the exact complement.",
     )
     confidence: float = Field(
         ge=0.0,
