@@ -1,0 +1,478 @@
+"""Fast-loop scanner: RAM orderbook, stale-data guard, reconnect resync, and arb lifespan logger."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import defaultdict
+import csv
+from dataclasses import dataclass
+import logging
+import time
+
+import aiosqlite
+import httpx
+
+from config import Settings
+from executor import TradeExecutor
+from math_engine import evaluate_arb_fast
+from models import ArbEvent, MatchedPair
+from venues.polymarket import PolymarketClient
+from venues.sxbet import SXBetClient
+
+logger = logging.getLogger(__name__)
+
+CSV_HEADERS = [
+    "match_key",
+    "sport",
+    "event_title",
+    "poly_outcome",
+    "sx_target_outcome_name",
+    "arb_start_ts",
+    "arb_end_ts",
+    "duration_ms",
+    "peak_net_roi",
+    "peak_net_margin",
+    "max_exec_usd",
+    "poly_ask",
+    "sx_odds",
+    "stake_poly_usd",
+    "stake_sx_usd",
+    "expected_profit_usd",
+]
+
+
+@dataclass(slots=True)
+class ActiveArbWindow:
+    """Tracks an open arbitrage window until it closes or becomes stale."""
+
+    pair: MatchedPair
+    arb_start_ts: float
+    peak_net_roi: float
+    peak_net_margin: float
+    max_exec_usd: float
+    poly_ask: float
+    sx_odds: float
+    stake_poly_usd: float
+    stake_sx_usd: float
+    expected_profit_usd: float
+
+
+class ArbScanner:
+    """Loop B: Event-driven RAM orderbook & sub-millisecond arbitrage evaluator."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        poly_client: PolymarketClient,
+        sx_client: SXBetClient,
+        executor: TradeExecutor | None = None,
+    ) -> None:
+        self.settings = settings
+        self.poly_client = poly_client
+        self.sx_client = sx_client
+        self.executor = executor
+
+        # Hot-path plain Python dict: LIVE_BOOK[match_key] -> dict of primitive floats
+        self.LIVE_BOOK: dict[str, dict[str, float]] = {}
+
+        # Pair lookup maps
+        self._pairs: dict[str, MatchedPair] = {}
+        self._poly_index: dict[str, list[str]] = defaultdict(list)
+        self._sx_index: dict[tuple[str, int], list[str]] = defaultdict(list)
+
+        # Venue sync flags (cleared on disconnect, restored after REST resync)
+        self._venue_ready: dict[str, bool] = {"polymarket": False, "sxbet": False}
+
+        # Active arb windows for deduplication & lifespan measurement
+        self._active_arbs: dict[str, ActiveArbWindow] = {}
+
+        # Non-blocking background persistence queue (never write I/O on hot tick path)
+        self._event_queue: asyncio.Queue[ArbEvent] = asyncio.Queue(maxsize=10_000)
+        self._alert_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=1_000)
+        self._http_alert_client: httpx.AsyncClient | None = None
+
+    def update_pairs(self, pairs: list[MatchedPair]) -> None:
+        """Hot-swap active matched pairs without dropping running WebSocket streams."""
+        new_pairs = {p.match_key: p for p in pairs}
+        new_poly_idx: dict[str, list[str]] = defaultdict(list)
+        new_sx_idx: dict[tuple[str, int], list[str]] = defaultdict(list)
+
+        for mk, pair in new_pairs.items():
+            new_poly_idx[pair.poly_token_id].append(mk)
+            new_sx_idx[(pair.sx_market_hash, pair.sx_side)].append(mk)
+            if mk not in self.LIVE_BOOK:
+                self.LIVE_BOOK[mk] = {
+                    "poly_ask": 0.0,
+                    "poly_size": 0.0,
+                    "poly_ts": 0.0,
+                    "sx_odds": 0.0,
+                    "sx_size": 0.0,
+                    "sx_ts": 0.0,
+                }
+
+        # Remove expired/dropped keys
+        for stale_mk in list(self.LIVE_BOOK):
+            if stale_mk not in new_pairs:
+                self._close_arb_window(stale_mk, time.time())
+                self.LIVE_BOOK.pop(stale_mk, None)
+
+        self._pairs = new_pairs
+        self._poly_index = new_poly_idx
+        self._sx_index = new_sx_idx
+
+    def get_poly_token_ids(self) -> list[str]:
+        return list(self._poly_index.keys())
+
+    def get_sx_market_hashes(self) -> list[str]:
+        return list({mh for (mh, _) in self._sx_index.keys()})
+
+    def wipe_venue(self, venue: str) -> None:
+        """Ghost-odds prevention: immediately zero out a venue's RAM quotes on disconnect."""
+        self._venue_ready[venue] = False
+        now_ts = time.time()
+        for mk, entry in self.LIVE_BOOK.items():
+            self._close_arb_window(mk, now_ts)
+            if venue == "polymarket":
+                entry["poly_ask"] = 0.0
+                entry["poly_size"] = 0.0
+                entry["poly_ts"] = 0.0
+            elif venue == "sxbet":
+                entry["sx_odds"] = 0.0
+                entry["sx_size"] = 0.0
+                entry["sx_ts"] = 0.0
+
+    async def resync_polymarket(self, token_ids: list[str]) -> None:
+        """Fetch fresh Polymarket CLOB batch snapshot into RAM before enabling WS ticks."""
+        if not token_ids:
+            self._venue_ready["polymarket"] = True
+            return
+        quotes = await self.poly_client.fetch_books_snapshot(token_ids)
+        now_ts = time.time()
+        for tid, (ask, size) in quotes.items():
+            for mk in self._poly_index.get(tid, ()):
+                entry = self.LIVE_BOOK.get(mk)
+                if entry is not None:
+                    entry["poly_ask"] = ask
+                    entry["poly_size"] = size
+                    entry["poly_ts"] = now_ts
+        self._venue_ready["polymarket"] = True
+        for tid in quotes:
+            for mk in self._poly_index.get(tid, ()):
+                self.evaluate_arb(mk, now_ts)
+
+    async def resync_sxbet(self, market_hashes: list[str]) -> None:
+        """Fetch fresh SX Bet orderbook-v3 snapshots into RAM before enabling WS ticks."""
+        if not market_hashes:
+            self._venue_ready["sxbet"] = True
+            return
+        snapshots = await self.sx_client.fetch_orderbooks_snapshots(market_hashes)
+        now_ts = time.time()
+        for mh, (side1, side2) in snapshots.items():
+            if side1 is not None:
+                for mk in self._sx_index.get((mh, 1), ()):
+                    entry = self.LIVE_BOOK.get(mk)
+                    if entry is not None:
+                        entry["sx_odds"] = side1[0]
+                        entry["sx_size"] = side1[1]
+                        entry["sx_ts"] = now_ts
+            if side2 is not None:
+                for mk in self._sx_index.get((mh, 2), ()):
+                    entry = self.LIVE_BOOK.get(mk)
+                    if entry is not None:
+                        entry["sx_odds"] = side2[0]
+                        entry["sx_size"] = side2[1]
+                        entry["sx_ts"] = now_ts
+        self._venue_ready["sxbet"] = True
+        for mh in snapshots:
+            for side in (1, 2):
+                for mk in self._sx_index.get((mh, side), ()):
+                    self.evaluate_arb(mk, now_ts)
+
+    def on_poly_tick(self, token_id: str, ask_price: float, ask_size: float, now_ts: float) -> None:
+        """Hot-path Polymarket tick handler."""
+        for mk in self._poly_index.get(token_id, ()):
+            entry = self.LIVE_BOOK.get(mk)
+            if entry is None:
+                continue
+            entry["poly_ask"] = ask_price
+            entry["poly_size"] = ask_size
+            entry["poly_ts"] = now_ts
+            self.evaluate_arb(mk, now_ts)
+
+    def on_sx_tick(
+        self, market_hash: str, sx_side: int, taker_odds: float, taker_size_usd: float, now_ts: float
+    ) -> None:
+        """Hot-path SX Bet tick handler."""
+        for mk in self._sx_index.get((market_hash, sx_side), ()):
+            entry = self.LIVE_BOOK.get(mk)
+            if entry is None:
+                continue
+            entry["sx_odds"] = taker_odds
+            entry["sx_size"] = taker_size_usd
+            entry["sx_ts"] = now_ts
+            self.evaluate_arb(mk, now_ts)
+
+    def evaluate_arb(self, match_key: str, now_ts: float | None = None) -> bool:
+        """Pure in-memory hot-path evaluation with stale-data, pre-match, and lifespan tracking."""
+        ts = now_ts if now_ts is not None else time.time()
+        entry = self.LIVE_BOOK.get(match_key)
+        pair = self._pairs.get(match_key)
+        if entry is None or pair is None:
+            return False
+
+        # Pre-match hard guardrail (never evaluate live/started events)
+        if pair.kickoff_ts <= ts:
+            self._close_arb_window(match_key, ts)
+            return False
+
+        # Both sockets must be synced
+        if not (self._venue_ready["polymarket"] and self._venue_ready["sxbet"]):
+            self._close_arb_window(match_key, ts)
+            return False
+
+        poly_ts = entry["poly_ts"]
+        sx_ts = entry["sx_ts"]
+        if poly_ts <= 0.0 or sx_ts <= 0.0:
+            self._close_arb_window(match_key, ts)
+            return False
+
+        # Stale-data guard: reject skewed or timed-out venue feeds
+        if abs(poly_ts - sx_ts) > self.settings.stale_tick_max_diff_sec:
+            self._close_arb_window(match_key, ts)
+            return False
+        hb_timeout = self.settings.heartbeat_timeout_sec
+        if (ts - poly_ts) > hb_timeout or (ts - sx_ts) > hb_timeout:
+            self._close_arb_window(match_key, ts)
+            return False
+
+        p_poly = entry["poly_ask"]
+        poly_size = entry["poly_size"]
+        o_sx = entry["sx_odds"]
+        sx_size = entry["sx_size"]
+
+        res = evaluate_arb_fast(
+            p_poly=p_poly,
+            poly_size_shares=poly_size,
+            o_sx=o_sx,
+            sx_size_usd=sx_size,
+            poly_fee_rate=self.settings.poly_fee_rate,
+            sx_win_fee=self.settings.sx_win_fee,
+            min_net_margin=self.settings.min_net_margin,
+            max_cap_usd=self.settings.max_cap_usd,
+        )
+
+        if not res.is_arb:
+            self._close_arb_window(match_key, ts)
+            return False
+
+        win = self._active_arbs.get(match_key)
+        if win is None:
+            self._active_arbs[match_key] = ActiveArbWindow(
+                pair=pair,
+                arb_start_ts=ts,
+                peak_net_roi=res.net_roi,
+                peak_net_margin=res.net_margin,
+                max_exec_usd=res.max_exec_usd,
+                poly_ask=p_poly,
+                sx_odds=o_sx,
+                stake_poly_usd=res.stake_poly_usd,
+                stake_sx_usd=res.stake_sx_usd,
+                expected_profit_usd=res.expected_profit_usd,
+            )
+            msg = (
+                f"ARB OPEN | {pair.event_title} ({pair.sport}) | "
+                f"Poly '{pair.poly_outcome}' @{p_poly:.4f} ({poly_size:.1f}sh) + "
+                f"SX '{pair.sx_target_outcome_name}' @{o_sx:.4f} (${sx_size:.1f}) | "
+                f"ROI={res.net_roi*100:.2f}% MaxUSD=${res.max_exec_usd:.2f} "
+                f"(S_poly=${res.stake_poly_usd:.2f}, S_sx=${res.stake_sx_usd:.2f})"
+            )
+            logger.info(msg)
+            self._enqueue_alert(msg)
+
+            if self.executor is not None and not self.settings.dry_run:
+                # Phase 2 hook (strictly skipped in Phase 1 DRY_RUN=True)
+                asyncio.create_task(self.executor.on_arb_signal(pair, res))
+        else:
+            if res.net_roi > win.peak_net_roi:
+                win.peak_net_roi = res.net_roi
+                win.peak_net_margin = res.net_margin
+                win.max_exec_usd = res.max_exec_usd
+                win.poly_ask = p_poly
+                win.sx_odds = o_sx
+                win.stake_poly_usd = res.stake_poly_usd
+                win.stake_sx_usd = res.stake_sx_usd
+                win.expected_profit_usd = res.expected_profit_usd
+
+        return True
+
+    def _close_arb_window(self, match_key: str, end_ts: float) -> None:
+        win = self._active_arbs.pop(match_key, None)
+        if win is None:
+            return
+        duration_ms = max(0.0, (end_ts - win.arb_start_ts) * 1000.0)
+        event = ArbEvent(
+            match_key=match_key,
+            sport=win.pair.sport,
+            event_title=win.pair.event_title,
+            poly_outcome=win.pair.poly_outcome,
+            sx_target_outcome_name=win.pair.sx_target_outcome_name,
+            arb_start_ts=win.arb_start_ts,
+            arb_end_ts=end_ts,
+            duration_ms=duration_ms,
+            peak_net_roi=win.peak_net_roi,
+            peak_net_margin=win.peak_net_margin,
+            max_exec_usd=win.max_exec_usd,
+            poly_ask=win.poly_ask,
+            sx_odds=win.sx_odds,
+            stake_poly_usd=win.stake_poly_usd,
+            stake_sx_usd=win.stake_sx_usd,
+            expected_profit_usd=win.expected_profit_usd,
+        )
+        logger.info(
+            "ARB CLOSED | %s | lifespan=%.1fms | peak_roi=%.2f%% | max_usd=$%.2f",
+            event.event_title,
+            event.duration_ms,
+            event.peak_net_roi * 100.0,
+            event.max_exec_usd,
+        )
+        try:
+            self._event_queue.put_nowait(event)
+        except asyncio.QueueFull:
+            logger.warning("Arb event queue full; dropping closed arb telemetry for %s", match_key)
+
+    def _enqueue_alert(self, text: str) -> None:
+        if not (self.settings.telegram_bot_token and self.settings.telegram_chat_id):
+            return
+        try:
+            self._alert_queue.put_nowait(text)
+        except asyncio.QueueFull:
+            pass
+
+    def flush_open_arbs(self) -> None:
+        """Close all currently open arb windows (e.g., on graceful shutdown)."""
+        now_ts = time.time()
+        for mk in list(self._active_arbs):
+            self._close_arb_window(mk, now_ts)
+
+    def _append_csv_sync(self, event: ArbEvent) -> None:
+        csv_path = self.settings.arbs_csv_path
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+        with csv_path.open("a", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            if write_header:
+                writer.writerow(CSV_HEADERS)
+            writer.writerow([
+                event.match_key,
+                event.sport,
+                event.event_title,
+                event.poly_outcome,
+                event.sx_target_outcome_name,
+                f"{event.arb_start_ts:.6f}",
+                f"{event.arb_end_ts:.6f}",
+                f"{event.duration_ms:.2f}",
+                f"{event.peak_net_roi:.6f}",
+                f"{event.peak_net_margin:.6f}",
+                f"{event.max_exec_usd:.2f}",
+                f"{event.poly_ask:.6f}",
+                f"{event.sx_odds:.6f}",
+                f"{event.stake_poly_usd:.2f}",
+                f"{event.stake_sx_usd:.2f}",
+                f"{event.expected_profit_usd:.4f}",
+            ])
+
+    async def _persistence_worker(self, stop_event: asyncio.Event) -> None:
+        """Background writer draining closed ArbEvents to CSV & SQLite off the hot path."""
+        self.settings.sqlite_db_path.parent.mkdir(parents=True, exist_ok=True)
+        async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
+            while not (stop_event.is_set() and self._event_queue.empty()):
+                try:
+                    event = await asyncio.wait_for(self._event_queue.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
+                try:
+                    await asyncio.to_thread(self._append_csv_sync, event)
+                    await db.execute(
+                        """
+                        INSERT INTO arb_events (
+                            match_key, sport, event_title, poly_outcome, sx_target_outcome_name,
+                            arb_start_ts, arb_end_ts, duration_ms, peak_net_roi, peak_net_margin,
+                            max_exec_usd, poly_ask, sx_odds, stake_poly_usd, stake_sx_usd, expected_profit_usd
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            event.match_key,
+                            event.sport,
+                            event.event_title,
+                            event.poly_outcome,
+                            event.sx_target_outcome_name,
+                            event.arb_start_ts,
+                            event.arb_end_ts,
+                            event.duration_ms,
+                            event.peak_net_roi,
+                            event.peak_net_margin,
+                            event.max_exec_usd,
+                            event.poly_ask,
+                            event.sx_odds,
+                            event.stake_poly_usd,
+                            event.stake_sx_usd,
+                            event.expected_profit_usd,
+                        ),
+                    )
+                    await db.commit()
+                except Exception as exc:
+                    logger.error("Failed to persist arb event: %s", exc)
+                finally:
+                    self._event_queue.task_done()
+
+    async def _telegram_worker(self, stop_event: asyncio.Event) -> None:
+        if not (self.settings.telegram_bot_token and self.settings.telegram_chat_id):
+            await stop_event.wait()
+            return
+
+        url = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/sendMessage"
+        async with httpx.AsyncClient(http2=True, timeout=5.0) as client:
+            while not (stop_event.is_set() and self._alert_queue.empty()):
+                try:
+                    msg = await asyncio.wait_for(self._alert_queue.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
+                try:
+                    await client.post(url, json={"chat_id": self.settings.telegram_chat_id, "text": msg})
+                except Exception as exc:
+                    logger.debug("Telegram alert failed: %s", exc)
+                finally:
+                    self._alert_queue.task_done()
+
+    async def run(self, stop_event: asyncio.Event) -> None:
+        """Run both venue WebSocket streams and background persistence workers concurrently."""
+        poly_task = asyncio.create_task(
+            self.poly_client.stream_orderbooks(
+                get_token_ids=self.get_poly_token_ids,
+                on_tick=self.on_poly_tick,
+                on_disconnect=lambda: self.wipe_venue("polymarket"),
+                on_resync=self.resync_polymarket,
+                heartbeat_timeout_sec=self.settings.heartbeat_timeout_sec,
+                stop_event=stop_event,
+            ),
+            name="poly_ws_stream",
+        )
+        sx_task = asyncio.create_task(
+            self.sx_client.stream_orderbooks(
+                get_market_hashes=self.get_sx_market_hashes,
+                on_tick=self.on_sx_tick,
+                on_disconnect=lambda: self.wipe_venue("sxbet"),
+                on_resync=self.resync_sxbet,
+                heartbeat_timeout_sec=self.settings.heartbeat_timeout_sec,
+                poll_interval_sec=self.settings.sx_rest_poll_interval_sec,
+                stop_event=stop_event,
+            ),
+            name="sx_ws_stream",
+        )
+        persist_task = asyncio.create_task(self._persistence_worker(stop_event), name="arb_persist_worker")
+        tg_task = asyncio.create_task(self._telegram_worker(stop_event), name="telegram_worker")
+
+        try:
+            await asyncio.gather(poly_task, sx_task, persist_task, tg_task)
+        finally:
+            self.flush_open_arbs()

@@ -1,0 +1,513 @@
+"""Polymarket Gamma REST discovery, CLOB batch snapshots, and CLOB WebSocket stream."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import logging
+import time
+from typing import Any
+
+import httpx
+import orjson
+import websockets
+
+logger = logging.getLogger(__name__)
+
+# Polymarket CLOB batch limit per POST /books request
+POLY_BOOKS_BATCH_SIZE = 500
+POLY_HEARTBEAT_INTERVAL_SEC = 10.0
+
+
+@dataclass(slots=True)
+class PolymarketMarket:
+    """Normalized pre-match 2-way Polymarket market candidate."""
+
+    event_id: str
+    event_title: str
+    event_slug: str
+    sport_tags: list[str]
+    market_id: str
+    condition_id: str
+    question: str
+    group_item_title: str
+    outcomes: list[str]
+    clob_token_ids: list[str]
+    outcome_prices: list[float]
+    kickoff_ts: float
+    neg_risk: bool
+
+
+def _parse_json_list(raw: Any) -> list[Any]:
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, (str, bytes)):
+        stripped = raw.strip() if isinstance(raw, str) else raw.strip()
+        if not stripped:
+            return []
+        try:
+            parsed = orjson.loads(stripped)
+            return parsed if isinstance(parsed, list) else []
+        except orjson.JSONDecodeError:
+            return []
+    return []
+
+
+def _parse_iso_timestamp(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val / 1000.0 if val > 1e12 else val
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.isdigit():
+        val = float(text)
+        return val / 1000.0 if val > 1e12 else val
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _extract_best_ask_from_levels(asks: list[dict[str, Any]]) -> tuple[float, float] | None:
+    """Extract best ask ``(price, size)`` from Polymarket CLOB ask levels.
+
+    Polymarket sorts asks descending (best/lowest ask is the LAST element),
+    but we inspect endpoints and scan valid positive levels defensively.
+    """
+    if not asks:
+        return None
+
+    # Fast check when asks are cleanly sorted descending (documented CLOB behavior)
+    if len(asks) >= 2:
+        try:
+            p_first = float(asks[0]["price"])
+            p_last = float(asks[-1]["price"])
+            s_last = float(asks[-1]["size"])
+            if p_last <= p_first and s_last > 0.0 and 0.0 < p_last < 1.0:
+                # Verify neighbor isn't strictly lower just in case
+                p_prev = float(asks[-2]["price"])
+                if p_last <= p_prev:
+                    return p_last, s_last
+        except (KeyError, TypeError, ValueError):
+            pass
+
+    best_price = 2.0
+    best_size = 0.0
+    for lvl in asks:
+        try:
+            price = float(lvl["price"])
+            size = float(lvl["size"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0.0 < price < 1.0 and size > 0.0 and price < best_price:
+            best_price = price
+            best_size = size
+    return (best_price, best_size) if best_price < 1.0 and best_size > 0.0 else None
+
+
+class _LocalTokenBook:
+    """In-memory ask ladder for a single Polymarket CLOB token."""
+
+    __slots__ = ("asks", "best_price", "best_size")
+
+    def __init__(self) -> None:
+        self.asks: dict[float, float] = {}
+        self.best_price: float = 0.0
+        self.best_size: float = 0.0
+
+    def replace_asks(self, raw_asks: list[dict[str, Any]]) -> tuple[float, float] | None:
+        asks: dict[float, float] = {}
+        best_p = 2.0
+        best_s = 0.0
+        for lvl in raw_asks:
+            try:
+                p = float(lvl["price"])
+                s = float(lvl["size"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if 0.0 < p < 1.0 and s > 0.0:
+                asks[p] = s
+                if p < best_p:
+                    best_p = p
+                    best_s = s
+        self.asks = asks
+        if best_p < 1.0 and best_s > 0.0:
+            self.best_price = best_p
+            self.best_size = best_s
+            return best_p, best_s
+        self.best_price = 0.0
+        self.best_size = 0.0
+        return None
+
+    def apply_ask_delta(self, price: float, size: float) -> tuple[float, float] | None:
+        if not (0.0 < price < 1.0):
+            return (self.best_price, self.best_size) if self.best_price > 0.0 else None
+        if size <= 0.0:
+            self.asks.pop(price, None)
+            if price == self.best_price or self.best_price == 0.0:
+                self._recompute_best()
+        else:
+            self.asks[price] = size
+            if self.best_price == 0.0 or price < self.best_price:
+                self.best_price = price
+                self.best_size = size
+            elif price == self.best_price:
+                self.best_size = size
+        return (self.best_price, self.best_size) if self.best_price > 0.0 else None
+
+    def _recompute_best(self) -> None:
+        if not self.asks:
+            self.best_price = 0.0
+            self.best_size = 0.0
+            return
+        best_p = min(self.asks)
+        self.best_price = best_p
+        self.best_size = self.asks[best_p]
+
+
+TickCallback = Callable[[str, float, float, float], None]
+ResyncCallback = Callable[[list[str]], Awaitable[None]]
+
+
+class PolymarketClient:
+    """Async Polymarket Gamma + CLOB REST/WebSocket client."""
+
+    def __init__(
+        self,
+        gamma_url: str = "https://gamma-api.polymarket.com",
+        clob_url: str = "https://clob.polymarket.com",
+        ws_url: str = "wss://ws-subscriptions-clob.polymarket.com/ws/market",
+        sports_tag_id: int = 100639,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.gamma_url = gamma_url.rstrip("/")
+        self.clob_url = clob_url.rstrip("/")
+        self.ws_url = ws_url
+        self.sports_tag_id = sports_tag_id
+        self._owns_client = http_client is None
+        self.http = http_client or httpx.AsyncClient(
+            http2=True,
+            timeout=httpx.Timeout(10.0, connect=5.0),
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+        )
+        self._books: dict[str, _LocalTokenBook] = {}
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self.http.aclose()
+
+    async def fetch_prematch_binary_markets(
+        self,
+        *,
+        now_ts: float | None = None,
+        limit: int = 100,
+        max_pages: int = 20,
+        gamma_version: str | None = None,
+        include_v2: bool = True,
+    ) -> list[PolymarketMarket]:
+        """Fetch active, pre-match, strictly 2-outcome Polymarket sports markets.
+
+        Queries standard Gamma events plus ``version=v2`` (when ``include_v2=True``)
+        and supports both ``clobTokenIds`` and V2 ``positionIds``.
+        """
+        now = now_ts if now_ts is not None else time.time()
+        versions_to_query: list[str | None] = [gamma_version]
+        if include_v2 and gamma_version != "v2":
+            versions_to_query.append("v2")
+
+        results: list[PolymarketMarket] = []
+        seen_markets: set[tuple[str, tuple[str, ...]]] = set()
+
+        for version_tag in versions_to_query:
+            offset = 0
+            for _ in range(max_pages):
+                params: dict[str, Any] = {
+                    "active": "true",
+                    "closed": "false",
+                    "tag_id": self.sports_tag_id,
+                    "limit": limit,
+                    "offset": offset,
+                }
+                if version_tag:
+                    params["version"] = version_tag
+
+                resp = await self.http.get(f"{self.gamma_url}/events", params=params)
+                resp.raise_for_status()
+                events = orjson.loads(resp.content)
+                if not isinstance(events, list) or not events:
+                    break
+
+                for ev in events:
+                    if not isinstance(ev, dict):
+                        continue
+                    if ev.get("closed") or ev.get("archived") or ev.get("live") is True:
+                        continue
+
+                    ev_kickoff = (
+                        _parse_iso_timestamp(ev.get("startTime"))
+                        or _parse_iso_timestamp(ev.get("eventStartTime"))
+                        or _parse_iso_timestamp(ev.get("startDate"))
+                    )
+                    tags = [
+                        str(t.get("label") or t.get("slug") or "")
+                        for t in (ev.get("tags") or [])
+                        if isinstance(t, dict)
+                    ]
+                    ev_id = str(ev.get("id") or "")
+                    ev_title = str(ev.get("title") or "").strip()
+                    ev_slug = str(ev.get("slug") or "").strip()
+
+                    for m in ev.get("markets") or []:
+                        if not isinstance(m, dict):
+                            continue
+                        if m.get("closed") or not m.get("active", True):
+                            continue
+                        if m.get("acceptingOrders") is False or m.get("enableOrderBook") is False:
+                            continue
+
+                        kickoff = (
+                            _parse_iso_timestamp(m.get("gameStartTime"))
+                            or _parse_iso_timestamp(m.get("eventStartTime"))
+                            or _parse_iso_timestamp(m.get("startTime"))
+                            or ev_kickoff
+                        )
+                        # Strictly pre-match only (ignore live/started games or missing start time)
+                        if kickoff is None or kickoff <= now:
+                            continue
+
+                        outcomes = [str(o).strip() for o in _parse_json_list(m.get("outcomes"))]
+                        raw_token_ids = _parse_json_list(m.get("clobTokenIds")) or _parse_json_list(m.get("positionIds"))
+                        token_ids = [str(t).strip() for t in raw_token_ids]
+                        raw_prices = _parse_json_list(m.get("outcomePrices"))
+
+                        # Strictly 2-way binary markets only
+                        if len(outcomes) != 2 or len(token_ids) != 2:
+                            continue
+                        if any(not tid for tid in token_ids):
+                            continue
+
+                        market_id = str(m.get("id") or "")
+                        dedupe_key = (market_id, tuple(token_ids))
+                        if dedupe_key in seen_markets:
+                            continue
+                        seen_markets.add(dedupe_key)
+
+                        prices: list[float] = []
+                        for p in raw_prices:
+                            try:
+                                prices.append(float(p))
+                            except (TypeError, ValueError):
+                                prices.append(0.0)
+
+                        results.append(
+                            PolymarketMarket(
+                                event_id=ev_id,
+                                event_title=ev_title,
+                                event_slug=ev_slug,
+                                sport_tags=[t for t in tags if t],
+                                market_id=market_id,
+                                condition_id=str(m.get("conditionId") or ""),
+                                question=str(m.get("question") or ev_title).strip(),
+                                group_item_title=str(m.get("groupItemTitle") or "").strip(),
+                                outcomes=outcomes,
+                                clob_token_ids=token_ids,
+                                outcome_prices=prices,
+                                kickoff_ts=kickoff,
+                                neg_risk=bool(m.get("negRisk", False)),
+                            )
+                        )
+
+                if len(events) < limit:
+                    break
+                offset += limit
+
+        return results
+
+    async def fetch_books_snapshot(self, token_ids: list[str]) -> dict[str, tuple[float, float]]:
+        """Batch-fetch CLOB orderbooks via ``POST /books`` and update local ladders.
+
+        Returns ``{token_id: (best_ask_price, best_ask_size)}`` for tokens with ask liquidity.
+        """
+        unique_ids = list(dict.fromkeys(tid for tid in token_ids if tid))
+        best_quotes: dict[str, tuple[float, float]] = {}
+
+        for i in range(0, len(unique_ids), POLY_BOOKS_BATCH_SIZE):
+            chunk = unique_ids[i : i + POLY_BOOKS_BATCH_SIZE]
+            payload = [{"token_id": tid} for tid in chunk]
+            resp = await self.http.post(
+                f"{self.clob_url}/books",
+                content=orjson.dumps(payload),
+                headers={"Content-Type": "application/json"},
+            )
+            resp.raise_for_status()
+            books = orjson.loads(resp.content)
+            if not isinstance(books, list):
+                continue
+
+            for book in books:
+                if not isinstance(book, dict):
+                    continue
+                asset_id = str(book.get("asset_id") or "")
+                if not asset_id:
+                    continue
+                asks = book.get("asks") or []
+                ladder = self._books.setdefault(asset_id, _LocalTokenBook())
+                best = ladder.replace_asks(asks)
+                if best is None:
+                    best = _extract_best_ask_from_levels(asks)
+                if best is not None:
+                    best_quotes[asset_id] = best
+
+        return best_quotes
+
+    def reset_local_books(self) -> None:
+        self._books.clear()
+
+    def _handle_ws_payload(self, payload: Any, now_ts: float, on_tick: TickCallback) -> None:
+        if isinstance(payload, list):
+            for item in payload:
+                self._handle_ws_payload(item, now_ts, on_tick)
+            return
+        if not isinstance(payload, dict):
+            return
+
+        event_type = payload.get("event_type") or payload.get("type")
+
+        if event_type == "book":
+            asset_id = str(payload.get("asset_id") or "")
+            if not asset_id:
+                return
+            asks = payload.get("asks") or []
+            ladder = self._books.setdefault(asset_id, _LocalTokenBook())
+            best = ladder.replace_asks(asks)
+            if best is not None:
+                on_tick(asset_id, best[0], best[1], now_ts)
+            else:
+                on_tick(asset_id, 0.0, 0.0, now_ts)
+
+        elif event_type == "price_change":
+            changes = payload.get("price_changes") or payload.get("changes") or []
+            for ch in changes:
+                if not isinstance(ch, dict):
+                    continue
+                asset_id = str(ch.get("asset_id") or payload.get("asset_id") or "")
+                side = str(ch.get("side") or "").upper()
+                if not asset_id or side not in {"SELL", "ASK"}:
+                    continue
+                try:
+                    price = float(ch["price"])
+                    size = float(ch["size"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                ladder = self._books.setdefault(asset_id, _LocalTokenBook())
+                best = ladder.apply_ask_delta(price, size)
+                if best is not None:
+                    on_tick(asset_id, best[0], best[1], now_ts)
+                else:
+                    on_tick(asset_id, 0.0, 0.0, now_ts)
+
+        elif event_type == "best_bid_ask":
+            asset_id = str(payload.get("asset_id") or "")
+            if not asset_id:
+                return
+            try:
+                best_ask = float(payload.get("best_ask") or 0.0)
+                best_size = float(payload.get("best_ask_size") or 0.0)
+            except (TypeError, ValueError):
+                return
+            if 0.0 < best_ask < 1.0 and best_size > 0.0:
+                ladder = self._books.setdefault(asset_id, _LocalTokenBook())
+                ladder.asks[best_ask] = best_size
+                ladder.best_price = best_ask
+                ladder.best_size = best_size
+                on_tick(asset_id, best_ask, best_size, now_ts)
+
+    async def stream_orderbooks(
+        self,
+        get_token_ids: Callable[[], list[str]],
+        on_tick: TickCallback,
+        on_disconnect: Callable[[], None],
+        on_resync: ResyncCallback,
+        *,
+        heartbeat_timeout_sec: float = 15.0,
+        stop_event: asyncio.Event | None = None,
+    ) -> None:
+        """Persistent WebSocket loop with 10s heartbeat, exponential backoff, and snapshot resync."""
+        backoff = 1.0
+        while not (stop_event and stop_event.is_set()):
+            token_ids = list(dict.fromkeys(tid for tid in get_token_ids() if tid))
+            if not token_ids:
+                await asyncio.sleep(2.0)
+                continue
+
+            try:
+                async with websockets.connect(
+                    self.ws_url,
+                    ping_interval=None,
+                    close_timeout=5.0,
+                    max_size=16 * 1024 * 1024,
+                ) as ws:
+                    logger.info("Polymarket WS connected; resyncing %d tokens", len(token_ids))
+                    self.reset_local_books()
+                    await on_resync(token_ids)
+
+                    # Subscribe after fresh snapshot is loaded
+                    sub_msg = orjson.dumps(
+                        {
+                            "assets_ids": token_ids,
+                            "type": "market",
+                            "custom_feature_enabled": True,
+                        }
+                    ).decode("utf-8")
+                    await ws.send(sub_msg)
+                    backoff = 1.0
+
+                    async def _heartbeat_loop() -> None:
+                        while True:
+                            await asyncio.sleep(POLY_HEARTBEAT_INTERVAL_SEC)
+                            await ws.send("PING")
+
+                    hb_task = asyncio.create_task(_heartbeat_loop())
+                    try:
+                        while not (stop_event and stop_event.is_set()):
+                            raw = await asyncio.wait_for(ws.recv(), timeout=heartbeat_timeout_sec)
+                            now_ts = time.time()
+                            if not raw or raw in {"PONG", "PING", "{}"}:
+                                continue
+                            try:
+                                parsed = orjson.loads(raw)
+                            except orjson.JSONDecodeError:
+                                continue
+                            self._handle_ws_payload(parsed, now_ts, on_tick)
+
+                            # Detect if matcher added new token_ids requiring subscription refresh
+                            current_ids = set(get_token_ids())
+                            if not current_ids.issubset(set(token_ids)):
+                                new_ids = sorted(current_ids - set(token_ids))
+                                await on_resync(new_ids)
+                                await ws.send(
+                                    orjson.dumps({"operation": "subscribe", "assets_ids": new_ids}).decode("utf-8")
+                                )
+                                token_ids.extend(new_ids)
+                    finally:
+                        hb_task.cancel()
+                        await asyncio.gather(hb_task, return_exceptions=True)
+
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Polymarket WS disconnected (%s); wiping quotes and backing off %.1fs", exc, backoff)
+                self.reset_local_books()
+                on_disconnect()
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 30.0)

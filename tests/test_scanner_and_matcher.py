@@ -1,0 +1,260 @@
+"""Unit tests for Polymarket/SX Bet parsing, matcher bucketing, scanner stale/ghost guards, and executor."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from config import Settings
+from executor import TradeExecutor
+from matcher import HybridMatcher, build_genai_client, canonicalize_sport, normalize_name
+from math_engine import evaluate_arb_fast
+from models import MatchedPair
+from scanner import ArbScanner
+from venues.polymarket import PolymarketClient, PolymarketMarket, _extract_best_ask_from_levels
+from venues.sxbet import SXBetClient, SXBetMarket, extract_sx_taker_best_sides
+
+
+def _sample_pair(kickoff_offset_sec: float = 3600.0) -> MatchedPair:
+    return MatchedPair(
+        match_key="tok_yes:0xabc:2",
+        sport="soccer",
+        league="EPL",
+        event_title="Arsenal vs Chelsea",
+        kickoff_ts=time.time() + kickoff_offset_sec,
+        poly_event_id="ev1",
+        poly_market_id="m1",
+        poly_condition_id="0xcond",
+        poly_question="Will Arsenal win?",
+        poly_outcome="Yes",
+        poly_token_id="tok_yes",
+        sx_event_id="sx_ev1",
+        sx_market_hash="0xabc",
+        sx_market_type=1,
+        sx_outcome_one="Arsenal",
+        sx_outcome_two="Not Arsenal (Draw or Chelsea)",
+        sx_side=2,
+        sx_target_outcome_name="Not Arsenal (Draw or Chelsea)",
+        sx_line=None,
+        settlement_rule="90min_reg_time",
+        confidence=0.98,
+        matched_at_ts=time.time(),
+    )
+
+
+def test_polymarket_descending_asks_best_ask_is_last() -> None:
+    asks = [
+        {"price": "0.65", "size": "100"},
+        {"price": "0.55", "size": "80"},
+        {"price": "0.42", "size": "50"},
+    ]
+    best = _extract_best_ask_from_levels(asks)
+    assert best == (0.42, 50.0)
+
+
+def test_sx_maker_frame_side_inversion() -> None:
+    # Makers in outcomeOne are backing Outcome 1 at p_maker=0.50 (stake 20 USDC)
+    # -> Taker betting Outcome 2 (sx_side=2) gets odds 2.00 for 20 USDC taker stake.
+    # Makers in outcomeTwo are backing Outcome 2 at p_maker=0.40 (stake 40 USDC)
+    # -> Taker betting Outcome 1 (sx_side=1) gets p_taker=0.60 -> odds 1.6667 for 40*(0.6/0.4)=60 USDC.
+    payload = {
+        "outcomeOne": [{"percentageOdds": "50000000000000000000", "size": "20000000"}],
+        "outcomeTwo": [{"percentageOdds": "40000000000000000000", "size": "40000000"}],
+    }
+    side1, side2 = extract_sx_taker_best_sides(payload)
+    assert side1 is not None and side2 is not None
+    assert side1[0] == pytest.approx(1.0 / 0.60, rel=1e-6)
+    assert side1[1] == pytest.approx(60.0, rel=1e-6)
+    assert side2[0] == pytest.approx(2.0, rel=1e-6)
+    assert side2[1] == pytest.approx(20.0, rel=1e-6)
+
+
+def test_matcher_normalization_and_bucketing() -> None:
+    assert normalize_name("Manchester United FC") == "manchester united"
+    assert normalize_name("Man Utd") == "manchester united"
+    assert normalize_name("Paris SG") == "paris saint germain"
+    assert canonicalize_sport(["Premier League"]) == "soccer"
+
+    now = 1_800_000_000.0
+    poly_ok = PolymarketMarket(
+        event_id="e1",
+        event_title="Man Utd vs Chelsea",
+        event_slug="epl-man-utd-chelsea",
+        sport_tags=["Soccer", "EPL"],
+        market_id="pm1",
+        condition_id="0x1",
+        question="Will Manchester United FC win?",
+        group_item_title="Manchester United",
+        outcomes=["Yes", "No"],
+        clob_token_ids=["tok1", "tok2"],
+        outcome_prices=[0.45, 0.55],
+        kickoff_ts=now + 3600,
+        neg_risk=False,
+    )
+    sx_ok = SXBetMarket(
+        event_id="se1",
+        market_hash="0xhash1",
+        market_type=1,
+        sport_label="Football",
+        league_label="EPL",
+        team_one_name="Manchester United",
+        team_two_name="Chelsea FC",
+        outcome_one_name="Manchester United",
+        outcome_two_name="Not Manchester United",
+        outcome_void_name="",
+        line=None,
+        kickoff_ts=now + 3900,
+    )
+    sx_whole_line = SXBetMarket(
+        event_id="se1",
+        market_hash="0xhash_whole",
+        market_type=3,
+        sport_label="Football",
+        league_label="EPL",
+        team_one_name="Manchester United",
+        team_two_name="Chelsea FC",
+        outcome_one_name="Over 2.0",
+        outcome_two_name="Under 2.0",
+        outcome_void_name="Exact 2 goals",
+        line=2.0,
+        kickoff_ts=now + 3900,
+    )
+
+    settings = Settings()
+    matcher = HybridMatcher(settings, PolymarketClient(), SXBetClient())
+    candidates = matcher.find_candidate_pairs([poly_ok], [sx_ok, sx_whole_line], now_ts=now)
+    assert len(candidates) == 1
+    assert candidates[0][1].market_hash == "0xhash1"
+
+
+def test_scanner_stale_guard_ghost_wipe_and_lifespan(tmp_path: Path) -> None:
+    settings = Settings(
+        sqlite_db_path=tmp_path / "test.db",
+        arbs_csv_path=tmp_path / "arbs.csv",
+        stale_tick_max_diff_sec=2.0,
+        heartbeat_timeout_sec=15.0,
+    )
+    scanner = ArbScanner(settings, PolymarketClient(), SXBetClient())
+    pair = _sample_pair(kickoff_offset_sec=3600.0)
+    scanner.update_pairs([pair])
+    scanner._venue_ready["polymarket"] = True
+    scanner._venue_ready["sxbet"] = True
+
+    t0 = time.time()
+    # Stale skew (> 2.0s difference) must NOT trigger arb
+    scanner.on_poly_tick("tok_yes", 0.40, 200.0, t0 - 3.0)
+    scanner.on_sx_tick("0xabc", 2, 1.95, 200.0, t0)
+    assert pair.match_key not in scanner._active_arbs
+
+    # Fresh synchronized ticks open an arb window
+    scanner.on_poly_tick("tok_yes", 0.40, 200.0, t0 + 0.1)
+    assert pair.match_key in scanner._active_arbs
+
+    # Reconnect wipe immediately closes the arb window and zeroes Poly fields
+    scanner.wipe_venue("polymarket")
+    assert pair.match_key not in scanner._active_arbs
+    assert scanner.LIVE_BOOK[pair.match_key]["poly_ask"] == 0.0
+    assert scanner._event_queue.qsize() == 1
+    closed = scanner._event_queue.get_nowait()
+    assert closed.duration_ms >= 0.0
+
+
+def test_executor_strictly_disabled_in_phase_1() -> None:
+    settings = Settings(dry_run=True)
+    executor = TradeExecutor(settings)
+    pair = _sample_pair()
+    res = evaluate_arb_fast(0.40, 100.0, 1.95, 100.0)
+    with pytest.raises(RuntimeError, match="DRY_RUN=True"):
+        asyncio.run(executor.execute_fok_pair(pair, res))
+    with pytest.raises(RuntimeError, match="DRY_RUN=True"):
+        executor.sign_polymarket_eip712("tok_yes", 0.40, 50.0)
+
+
+def test_build_genai_client_detects_vertex_aq_prefix() -> None:
+    assert build_genai_client("") is None
+    with patch("matcher.genai.Client") as mock_client:
+        build_genai_client("AQ.Ab8RN6TestVertexExpressKey")
+        mock_client.assert_called_once_with(vertexai=True, api_key="AQ.Ab8RN6TestVertexExpressKey")
+
+    with patch("matcher.genai.Client") as mock_client:
+        build_genai_client("AIzaSyTestStandardKey")
+        mock_client.assert_called_once_with(api_key="AIzaSyTestStandardKey")
+
+
+def test_polymarket_v2_position_ids_and_sx_snapshot_market_path() -> None:
+    now = 1_800_000_000.0
+
+    def _poly_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("version") == "v2":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "ev2",
+                        "title": "Team A vs Team B",
+                        "slug": "team-a-b",
+                        "startTime": str(int(now + 3600)),
+                        "tags": [{"label": "Tennis"}],
+                        "markets": [
+                            {
+                                "id": "m_v2",
+                                "question": "Team A vs Team B",
+                                "outcomes": '["Team A", "Team B"]',
+                                "positionIds": ["pos_1", "pos_2"],
+                                "outcomePrices": '["0.5", "0.5"]',
+                                "active": True,
+                                "closed": False,
+                            }
+                        ],
+                    }
+                ],
+            )
+        return httpx.Response(200, json=[])
+
+    async def _check() -> None:
+        poly_http = httpx.AsyncClient(transport=httpx.MockTransport(_poly_handler))
+        poly = PolymarketClient(http_client=poly_http)
+        markets = await poly.fetch_prematch_binary_markets(now_ts=now, include_v2=True)
+        await poly_http.aclose()
+        assert len(markets) == 1
+        assert markets[0].clob_token_ids == ["pos_1", "pos_2"]
+
+        seen_paths: list[str] = []
+
+        def _sx_handler(request: httpx.Request) -> httpx.Response:
+            seen_paths.append(request.url.path)
+            if request.url.path == "/orderbook-v3/snapshot/market":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": {
+                            "version": "10",
+                            "outcomeOne": [{"percentageOdds": "50000000000000000000", "size": "10000000"}],
+                            "outcomeTwo": [],
+                        },
+                    },
+                )
+            if request.url.path == "/user/realtime-token-v3/api-key":
+                return httpx.Response(200, json={"status": {"code": 200}, "data": {"token": "jwt_tok_123"}})
+            return httpx.Response(404)
+
+        sx_http = httpx.AsyncClient(transport=httpx.MockTransport(_sx_handler))
+        sx = SXBetClient(api_key="test_sx_key", http_client=sx_http)
+        s1, s2, ver = await sx.fetch_orderbook_snapshot("0xhash")
+        tok = await sx._fetch_realtime_token()
+        await sx_http.aclose()
+        assert "/orderbook-v3/snapshot/market" in seen_paths
+        assert s1 is None and s2 == pytest.approx((2.0, 10.0), rel=1e-6)
+        assert ver == "10"
+        assert tok == "jwt_tok_123"
+
+    asyncio.run(_check())

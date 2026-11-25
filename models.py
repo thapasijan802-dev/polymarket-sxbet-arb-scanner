@@ -1,0 +1,123 @@
+"""Pydantic models for markets, matched pairs, order book ticks, Gemini responses, and arb events."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class MatchedPair(BaseModel):
+    """A verified 2-way complementary market pair across Polymarket and SX Bet."""
+
+    match_key: str = Field(description="Unique deterministic identifier: '{poly_token_id}:{sx_market_hash}:{sx_side}'")
+    sport: str
+    league: str = ""
+    event_title: str
+    kickoff_ts: float = Field(description="Scheduled start time as Unix epoch seconds (UTC)")
+
+    # Polymarket leg
+    poly_event_id: str
+    poly_market_id: str
+    poly_condition_id: str = ""
+    poly_question: str
+    poly_outcome: str
+    poly_token_id: str
+
+    # SX Bet leg (complementary outcome to poly_outcome)
+    sx_event_id: str
+    sx_market_hash: str
+    sx_market_type: int
+    sx_outcome_one: str
+    sx_outcome_two: str
+    sx_side: Literal[1, 2] = Field(
+        description="SX Bet outcome index (1 or 2) that a taker backs as the exact complement to poly_outcome"
+    )
+    sx_target_outcome_name: str
+    sx_line: float | None = None
+
+    settlement_rule: str = Field(description="Verified matching settlement rule, e.g. 'full_match_incl_ot' or '90min_reg_time'")
+    confidence: float = Field(ge=0.0, le=1.0)
+    matched_at_ts: float
+
+
+class OrderBookTick(BaseModel):
+    """Normalized top-of-book quote from either venue."""
+
+    venue: Literal["polymarket", "sxbet"]
+    instrument_id: str  # poly_token_id or sx_market_hash
+    price: float  # poly implied probability ask (0..1) OR sx taker decimal odds (>1)
+    size_usd: float  # poly share count OR sx taker max stake in USDC
+    ts: float  # local monotonic/epoch receipt timestamp in seconds
+
+
+class ArbEvaluation(BaseModel):
+    """Result of evaluating a single MatchedPair's current top-of-book prices."""
+
+    match_key: str
+    is_arb: bool
+    poly_ask: float
+    poly_size_shares: float
+    poly_fee: float
+    c_poly: float
+    sx_odds: float
+    sx_size_usd: float
+    sx_eff_odds: float
+    c_sx: float
+    p_total: float
+    net_margin: float
+    net_roi: float
+    max_exec_usd: float
+    stake_poly_usd: float
+    stake_sx_usd: float
+    expected_profit_usd: float
+
+
+class ArbEvent(BaseModel):
+    """Closed (or logged) arbitrage window with full lifespan telemetry."""
+
+    match_key: str
+    sport: str
+    event_title: str
+    poly_outcome: str
+    sx_target_outcome_name: str
+    arb_start_ts: float
+    arb_end_ts: float
+    duration_ms: float
+    peak_net_roi: float
+    peak_net_margin: float
+    max_exec_usd: float
+    poly_ask: float
+    sx_odds: float
+    stake_poly_usd: float
+    stake_sx_usd: float
+    expected_profit_usd: float
+
+
+class GeminiMatchResponse(BaseModel):
+    """Structured output schema enforced on Gemini 2.5 Flash candidate matching."""
+
+    is_same_fixture: bool = Field(
+        description="True ONLY if both markets refer to the exact same sporting event, teams/players, gender, and age/reserve level."
+    )
+    settlement_rules_match: bool = Field(
+        description="True ONLY if settlement rules are identical (e.g., both 90-min regular time, or both full game incl. OT/penalties; both 2-way with no draw loss trap)."
+    )
+    settlement_rule_summary: str = Field(
+        description="Concise description of the common settlement rule, or mismatch reason if false."
+    )
+    is_strictly_two_way: bool = Field(
+        description="True ONLY if the combined pair covers 100% of possible outcomes with zero draw/push/void mismatch risk."
+    )
+    poly_token_id: str = Field(description="Selected Polymarket CLOB token ID for the Polymarket leg.")
+    poly_outcome_name: str = Field(description="Name of the selected Polymarket outcome.")
+    sx_market_hash: str = Field(description="Matched SX Bet marketHash.")
+    sx_side: Literal[1, 2] = Field(
+        description="1 if SX Bet outcomeOneName is the exact complement of poly_outcome_name; 2 if outcomeTwoName is the exact complement."
+    )
+    confidence: float = Field(
+        ge=0.0,
+        le=1.0,
+        description="Match confidence from 0.0 to 1.0. Must be >= 0.95 only when teams, start time, line, gender, and settlement rules unambiguously align.",
+    )
+    reasoning: str = Field(description="Brief justification for the decision.")

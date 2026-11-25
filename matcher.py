@@ -1,0 +1,698 @@
+"""Slow-loop hybrid matcher: deterministic pre-filter + Gemini 2.5 Flash verification + SQLite persistence."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from collections import defaultdict
+import logging
+import re
+import sys
+import time
+import unicodedata
+from pathlib import Path
+
+import aiosqlite
+from google import genai
+from google.genai import types
+import orjson
+
+from config import Settings, get_settings
+from models import GeminiMatchResponse, MatchedPair
+from venues.polymarket import PolymarketClient, PolymarketMarket
+from venues.sxbet import SXBetClient, SXBetMarket
+
+logger = logging.getLogger(__name__)
+
+# Common team prefixes/suffixes stripped during deterministic name normalization
+_STRIP_TOKENS = frozenset({
+    "fc", "cf", "sc", "ac", "afc", "fk", "sk", "bk", "if", "cd", "ud", "sd",
+    "rc", "sv", "tsv", "vfb", "vfl", "as", "ss", "us", "ca", "club", "de",
+    "la", "el", "the", "team", "esports", "gaming", "gg",
+})
+
+# Canonical team/franchise alias map (keys and values must be lowercase normalized)
+TEAM_ALIASES: dict[str, str] = {
+    "man utd": "manchester united",
+    "man united": "manchester united",
+    "man city": "manchester city",
+    "spurs": "tottenham hotspur",
+    "tottenham": "tottenham hotspur",
+    "wolves": "wolverhampton wanderers",
+    "wolverhampton": "wolverhampton wanderers",
+    "psg": "paris saint germain",
+    "paris sg": "paris saint germain",
+    "inter": "inter milan",
+    "internazionale": "inter milan",
+    "atletico": "atletico madrid",
+    "atleti": "atletico madrid",
+    "bayern": "bayern munich",
+    "bayern munchen": "bayern munich",
+    "dortmund": "borussia dortmund",
+    "bvb": "borussia dortmund",
+    "la lakers": "los angeles lakers",
+    "lakers": "los angeles lakers",
+    "la clippers": "los angeles clippers",
+    "clippers": "los angeles clippers",
+    "okc": "oklahoma city thunder",
+    "okc thunder": "oklahoma city thunder",
+    "gsw": "golden state warriors",
+    "warriors": "golden state warriors",
+    "ny knicks": "new york knicks",
+    "knicks": "new york knicks",
+    "sixers": "philadelphia 76ers",
+    "76ers": "philadelphia 76ers",
+    "nuggets": "denver nuggets",
+    "celtics": "boston celtics",
+    "mavs": "dallas mavericks",
+    "mavericks": "dallas mavericks",
+}
+
+_SPORT_CANONICAL: dict[str, str] = {
+    "football": "soccer",
+    "soccer": "soccer",
+    "epl": "soccer",
+    "premier league": "soccer",
+    "champions league": "soccer",
+    "ucl": "soccer",
+    "la liga": "soccer",
+    "bundesliga": "soccer",
+    "serie a": "soccer",
+    "ligue 1": "soccer",
+    "mls": "soccer",
+    "nba": "basketball",
+    "ncaa basketball": "basketball",
+    "basketball": "basketball",
+    "euroleague": "basketball",
+    "atp": "tennis",
+    "wta": "tennis",
+    "tennis": "tennis",
+    "ufc": "mma",
+    "mma": "mma",
+    "esports": "esports",
+    "cs2": "esports",
+    "csgo": "esports",
+    "counter-strike": "esports",
+    "lol": "esports",
+    "league of legends": "esports",
+    "dota": "esports",
+    "dota 2": "esports",
+    "valorant": "esports",
+    "nhl": "hockey",
+    "hockey": "hockey",
+    "ice hockey": "hockey",
+    "nfl": "american_football",
+    "american football": "american_football",
+    "mlb": "baseball",
+    "baseball": "baseball",
+}
+
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
+_MULTI_SPACE_RE = re.compile(r"\s+")
+_WHOLE_LINE_EXCL_RE = re.compile(r"(?:^|\s)[+-]?\d+\.0(?:\s|$)")
+_FUTURES_EXCL_KEYWORDS = (
+    "champion", "championship", "mvp", "relegated", "top 4", "winner of",
+    "finals winner", "make the playoffs", "season", "award",
+)
+
+
+def normalize_name(name: str) -> str:
+    """Normalize team/player names: ASCII-fold, lowercase, strip club affixes, apply alias map."""
+    folded = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+    cleaned = _NON_ALNUM_RE.sub(" ", folded.lower())
+    tokens = [tok for tok in _MULTI_SPACE_RE.sub(" ", cleaned).strip().split(" ") if tok and tok not in _STRIP_TOKENS]
+    joined = " ".join(tokens)
+    return TEAM_ALIASES.get(joined, joined)
+
+
+def canonicalize_sport(raw_labels: list[str]) -> str:
+    """Map venue sport/league labels into a canonical sport key."""
+    for label in raw_labels:
+        low = label.strip().lower()
+        if not low:
+            continue
+        if low in _SPORT_CANONICAL:
+            return _SPORT_CANONICAL[low]
+        for key, canon in _SPORT_CANONICAL.items():
+            if key in low:
+                return canon
+    return "other"
+
+
+def _is_half_or_binary_line(line: float | None) -> bool:
+    """Reject whole-goal lines (e.g., 2.0, -1.0) where push rules diverge from binary markets."""
+    if line is None:
+        return True
+    # Half-goal (.5) or quarter-goal (.25/.75) lines are strictly non-pushing on standard 2-way;
+    # exclude exact integers (abs(line % 1.0) < 1e-6).
+    return abs(line - round(line)) > 1e-6
+
+
+def _is_poly_market_eligible(m: PolymarketMarket, now_ts: float) -> bool:
+    if m.kickoff_ts <= now_ts:
+        return False
+    # Exclude futures/long-dated season markets (>14 days out)
+    if (m.kickoff_ts - now_ts) > 14 * 86400:
+        return False
+    q_low = m.question.lower()
+    title_low = m.event_title.lower()
+    if any(kw in q_low or kw in title_low for kw in _FUTURES_EXCL_KEYWORDS):
+        return False
+    # Exclude explicit draw markets (e.g. "Will Arsenal vs Chelsea end in a draw?")
+    if "draw" in q_low and ("end in a draw" in q_low or "tie" in q_low or m.group_item_title.lower() == "draw"):
+        return False
+    # Exclude whole-number spread/total lines where push can occur
+    if _WHOLE_LINE_EXCL_RE.search(q_low):
+        return False
+    return True
+
+
+def _is_sx_market_eligible(m: SXBetMarket, now_ts: float) -> bool:
+    if m.kickoff_ts <= now_ts:
+        return False
+    if (m.kickoff_ts - now_ts) > 14 * 86400:
+        return False
+    if not _is_half_or_binary_line(m.line):
+        return False
+    # Exclude pure "Draw" or 3-way ambiguous markets where neither side covers draw
+    o1 = m.outcome_one_name.strip().lower()
+    o2 = m.outcome_two_name.strip().lower()
+    if o1 == "draw" or o2 == "draw":
+        return False
+    return True
+
+
+def _token_overlap_score(poly: PolymarketMarket, sx: SXBetMarket) -> float:
+    """Fast heuristic similarity between a Polymarket market and an SX Bet fixture."""
+    poly_text = normalize_name(f"{poly.event_title} {poly.question} {' '.join(poly.outcomes)}")
+    t1 = normalize_name(sx.team_one_name)
+    t2 = normalize_name(sx.team_two_name)
+    if not t1 or not t2:
+        return 0.0
+
+    # Strong signal: both normalized team names appear in Polymarket text
+    if t1 in poly_text and t2 in poly_text:
+        return 1.0
+
+    poly_tokens = set(poly_text.split())
+    sx_tokens = set(t1.split()) | set(t2.split())
+    if not sx_tokens:
+        return 0.0
+    overlap = len(poly_tokens & sx_tokens) / len(sx_tokens)
+    return overlap
+
+
+async def init_sqlite_db(db_path: Path) -> None:
+    """Create SQLite schema for matched pairs, candidate decision cache, and arb events."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute("PRAGMA journal_mode=WAL;")
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS matched_pairs (
+                match_key TEXT PRIMARY KEY,
+                poly_token_id TEXT NOT NULL,
+                sx_market_hash TEXT NOT NULL,
+                sx_side INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                kickoff_ts REAL NOT NULL,
+                matched_at_ts REAL NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS candidate_decisions (
+                pair_id TEXT PRIMARY KEY,
+                poly_market_id TEXT NOT NULL,
+                sx_market_hash TEXT NOT NULL,
+                status TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                reason TEXT NOT NULL,
+                decided_at_ts REAL NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS arb_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                match_key TEXT NOT NULL,
+                sport TEXT NOT NULL,
+                event_title TEXT NOT NULL,
+                poly_outcome TEXT NOT NULL,
+                sx_target_outcome_name TEXT NOT NULL,
+                arb_start_ts REAL NOT NULL,
+                arb_end_ts REAL NOT NULL,
+                duration_ms REAL NOT NULL,
+                peak_net_roi REAL NOT NULL,
+                peak_net_margin REAL NOT NULL,
+                max_exec_usd REAL NOT NULL,
+                poly_ask REAL NOT NULL,
+                sx_odds REAL NOT NULL,
+                stake_poly_usd REAL NOT NULL,
+                stake_sx_usd REAL NOT NULL,
+                expected_profit_usd REAL NOT NULL
+            )
+            """
+        )
+        await db.commit()
+
+
+def build_genai_client(api_key: str) -> genai.Client | None:
+    """Initialize Google GenAI client, auto-detecting Vertex Express (``AQ.``) vs AI Studio keys."""
+    key = api_key.strip()
+    if not key or key == "your_gemini_api_key_here":
+        return None
+    if key.startswith("AQ."):
+        logger.info("Initializing Gemini client in Vertex AI Express Mode (AQ. key detected)")
+        return genai.Client(vertexai=True, api_key=key)
+    return genai.Client(api_key=key)
+
+
+class HybridMatcher:
+    """Loop A: Periodic catalog discovery, deterministic bucketing, and Gemini verification."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        poly_client: PolymarketClient,
+        sx_client: SXBetClient,
+    ) -> None:
+        self.settings = settings
+        self.poly_client = poly_client
+        self.sx_client = sx_client
+        self._genai_client = build_genai_client(settings.gemini_api_key)
+
+    async def load_active_pairs(self, now_ts: float | None = None) -> list[MatchedPair]:
+        """Load active pre-match pairs from SQLite (and fall back to JSON if DB empty)."""
+        now = now_ts if now_ts is not None else time.time()
+        await init_sqlite_db(self.settings.sqlite_db_path)
+        pairs: list[MatchedPair] = []
+
+        async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
+            # Prune already-started fixtures
+            await db.execute("DELETE FROM matched_pairs WHERE kickoff_ts <= ?", (now,))
+            await db.commit()
+            async with db.execute("SELECT payload_json FROM matched_pairs ORDER BY kickoff_ts ASC") as cursor:
+                async for (payload_json,) in cursor:
+                    try:
+                        pairs.append(MatchedPair.model_validate_json(payload_json))
+                    except Exception:
+                        continue
+
+        if not pairs and self.settings.matched_pairs_json_path.exists():
+            try:
+                raw = orjson.loads(self.settings.matched_pairs_json_path.read_bytes())
+                if isinstance(raw, list):
+                    for item in raw:
+                        pair = MatchedPair.model_validate(item)
+                        if pair.kickoff_ts > now:
+                            pairs.append(pair)
+            except Exception as exc:
+                logger.warning("Failed to load fallback matched_pairs.json: %s", exc)
+
+        return pairs
+
+    async def _load_decided_pair_ids(self) -> set[str]:
+        decided: set[str] = set()
+        async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
+            async with db.execute("SELECT pair_id FROM candidate_decisions") as cursor:
+                async for (pid,) in cursor:
+                    decided.add(str(pid))
+        return decided
+
+    async def _save_decision_and_pair(
+        self,
+        pair_id: str,
+        poly_market_id: str,
+        sx_market_hash: str,
+        status: str,
+        confidence: float,
+        reason: str,
+        matched_pair: MatchedPair | None,
+        now_ts: float,
+    ) -> None:
+        async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
+            await db.execute(
+                """
+                INSERT OR REPLACE INTO candidate_decisions
+                (pair_id, poly_market_id, sx_market_hash, status, confidence, reason, decided_at_ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (pair_id, poly_market_id, sx_market_hash, status, confidence, reason, now_ts),
+            )
+            if matched_pair is not None:
+                await db.execute(
+                    """
+                    INSERT OR REPLACE INTO matched_pairs
+                    (match_key, poly_token_id, sx_market_hash, sx_side, payload_json, kickoff_ts, matched_at_ts)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        matched_pair.match_key,
+                        matched_pair.poly_token_id,
+                        matched_pair.sx_market_hash,
+                        matched_pair.sx_side,
+                        matched_pair.model_dump_json(),
+                        matched_pair.kickoff_ts,
+                        now_ts,
+                    ),
+                )
+            await db.commit()
+
+    def _export_matched_pairs_json(self, pairs: list[MatchedPair]) -> None:
+        out_path = self.settings.matched_pairs_json_path
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = out_path.with_suffix(".json.tmp")
+        payload = [p.model_dump() for p in pairs]
+        tmp_path.write_bytes(orjson.dumps(payload, option=orjson.OPT_INDENT_2))
+        tmp_path.replace(out_path)
+
+    def _build_gemini_prompt(self, poly: PolymarketMarket, sx: SXBetMarket) -> str:
+        poly_outcomes = [
+            {"outcome": o, "token_id": tid}
+            for o, tid in zip(poly.outcomes, poly.clob_token_ids)
+        ]
+        return (
+            "You are a strict quantitative sports-arbitrage market verification engine.\n"
+            "Verify whether these two markets represent the EXACT SAME pre-match fixture and whether "
+            "selecting ONE Polymarket outcome and ONE SX Bet outcome creates a risk-free 2-way "
+            "complementary arbitrage pair (100% outcome coverage, zero draw-loss trap, identical settlement rules).\n\n"
+            "HARD REJECTION RULES:\n"
+            "1. Reject if teams/players, gender (Men vs Women), or age/reserve squad (U21/Reserves) differ.\n"
+            "2. Reject if settlement rules differ (e.g. 90-min Regular Time vs 'To Advance' incl. Extra Time/Penalties, "
+            "or different tennis retirement / NBA OT rules).\n"
+            "3. Reject if a Draw causes BOTH chosen legs to lose (e.g., Team A Win on Poly + Team B Win on SX in a 3-way match). "
+            "Note: 'Team A Wins (Yes)' on Poly paired with 'Not Team A / Draw or Team B' on SX IS strictly 2-way and VALID.\n"
+            "4. Reject whole-number totals/handicaps (e.g. Over 2.0) unless push/void rules are identical.\n"
+            "5. Only return confidence >= 0.95 if completely unambiguous.\n\n"
+            f"POLYMARKET CANDIDATE:\n"
+            f"- Event Title: {poly.event_title}\n"
+            f"- Question: {poly.question}\n"
+            f"- Group Item Title: {poly.group_item_title}\n"
+            f"- Tags: {poly.sport_tags}\n"
+            f"- Kickoff Unix UTC: {int(poly.kickoff_ts)}\n"
+            f"- Outcomes & Token IDs: {orjson.dumps(poly_outcomes).decode('utf-8')}\n\n"
+            f"SX BET CANDIDATE:\n"
+            f"- Sport / League: {sx.sport_label} / {sx.league_label}\n"
+            f"- Team One: {sx.team_one_name}\n"
+            f"- Team Two: {sx.team_two_name}\n"
+            f"- Market Hash: {sx.market_hash}\n"
+            f"- Market Type Code: {sx.market_type}\n"
+            f"- Line: {sx.line}\n"
+            f"- Outcome 1 (sx_side=1): {sx.outcome_one_name}\n"
+            f"- Outcome 2 (sx_side=2): {sx.outcome_two_name}\n"
+            f"- Void Rule: {sx.outcome_void_name}\n"
+            f"- Kickoff Unix UTC: {int(sx.kickoff_ts)}\n"
+        )
+
+    async def _verify_with_gemini(self, poly: PolymarketMarket, sx: SXBetMarket) -> GeminiMatchResponse | None:
+        if self._genai_client is None:
+            return None
+
+        prompt = self._build_gemini_prompt(poly, sx)
+
+        def _call() -> GeminiMatchResponse | None:
+            resp = self._genai_client.models.generate_content(
+                model=self.settings.gemini_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=GeminiMatchResponse,
+                    temperature=0.0,
+                ),
+            )
+            if isinstance(resp.parsed, GeminiMatchResponse):
+                return resp.parsed
+            if resp.text:
+                return GeminiMatchResponse.model_validate_json(resp.text)
+            return None
+
+        try:
+            return await asyncio.to_thread(_call)
+        except Exception as exc:
+            logger.warning("Gemini match call failed (%s vs %s): %s", poly.market_id, sx.market_hash, exc)
+            return None
+
+    def find_candidate_pairs(
+        self,
+        poly_markets: list[PolymarketMarket],
+        sx_markets: list[SXBetMarket],
+        *,
+        now_ts: float | None = None,
+        min_overlap: float = 0.65,
+    ) -> list[tuple[PolymarketMarket, SXBetMarket, str]]:
+        """Deterministically bucket & filter candidate pairs by ``(sport, kickoff_bucket ± 1h)``."""
+        now = now_ts if now_ts is not None else time.time()
+        bucket_sec = self.settings.kickoff_bucket_sec
+
+        sx_buckets: dict[tuple[str, int], list[SXBetMarket]] = defaultdict(list)
+        for sx in sx_markets:
+            if not _is_sx_market_eligible(sx, now):
+                continue
+            sport = canonicalize_sport([sx.sport_label, sx.league_label])
+            b = int(sx.kickoff_ts // bucket_sec)
+            sx_buckets[(sport, b)].append(sx)
+
+        candidates: list[tuple[PolymarketMarket, SXBetMarket, str]] = []
+        for poly in poly_markets:
+            if not _is_poly_market_eligible(poly, now):
+                continue
+            sport = canonicalize_sport(poly.sport_tags + [poly.event_slug, poly.event_title])
+            b = int(poly.kickoff_ts // bucket_sec)
+
+            # Search current and adjacent buckets (±1 hour)
+            nearby_sx: list[SXBetMarket] = []
+            for offset in (-1, 0, 1):
+                nearby_sx.extend(sx_buckets.get((sport, b + offset), []))
+                if sport == "other":
+                    # If Polymarket lacked tags, still check all sports in same time window
+                    for (s_key, b_key), items in sx_buckets.items():
+                        if b_key == b + offset and s_key != "other":
+                            nearby_sx.extend(items)
+
+            for sx in nearby_sx:
+                if abs(poly.kickoff_ts - sx.kickoff_ts) > bucket_sec:
+                    continue
+                if _token_overlap_score(poly, sx) >= min_overlap:
+                    canon_sport = canonicalize_sport([sx.sport_label, sx.league_label])
+                    candidates.append((poly, sx, canon_sport))
+
+        return candidates
+
+    async def run_once(self) -> list[MatchedPair]:
+        """Execute one full discovery + matching cycle and return all active verified pairs."""
+        now_ts = time.time()
+        await init_sqlite_db(self.settings.sqlite_db_path)
+
+        poly_markets, sx_markets = await asyncio.gather(
+            self.poly_client.fetch_prematch_binary_markets(
+                now_ts=now_ts, include_v2=self.settings.poly_gamma_include_v2
+            ),
+            self.sx_client.fetch_active_prematch_markets(now_ts=now_ts),
+        )
+        logger.info(
+            "Matcher catalog fetched: %d Polymarket binary pre-match, %d SX Bet pre-match",
+            len(poly_markets),
+            len(sx_markets),
+        )
+
+        decided_ids = await self._load_decided_pair_ids()
+        candidates = self.find_candidate_pairs(poly_markets, sx_markets, now_ts=now_ts)
+        new_candidates = [
+            (p, s, sp) for (p, s, sp) in candidates if f"{p.market_id}:{s.market_hash}" not in decided_ids
+        ]
+        logger.info(
+            "Matcher candidate pairs: %d total in bucket, %d newly discovered (unseen)",
+            len(candidates),
+            len(new_candidates),
+        )
+
+        if new_candidates and self._genai_client is None:
+            logger.warning("GEMINI_API_KEY not configured; skipping %d new candidates", len(new_candidates))
+
+        # Rate-limit concurrent Gemini verification requests politely
+        sem = asyncio.Semaphore(4)
+        stats = {"queried": 0, "promoted": 0, "rejected": 0}
+
+        async def _process(poly: PolymarketMarket, sx: SXBetMarket, sport: str) -> None:
+            pair_id = f"{poly.market_id}:{sx.market_hash}"
+            async with sem:
+                stats["queried"] += 1
+                verdict = await self._verify_with_gemini(poly, sx)
+                if verdict is None:
+                    return
+
+                valid_token = verdict.poly_token_id in poly.clob_token_ids
+                is_promoted = (
+                    verdict.is_same_fixture
+                    and verdict.settlement_rules_match
+                    and verdict.is_strictly_two_way
+                    and verdict.confidence >= self.settings.min_match_confidence
+                    and valid_token
+                    and verdict.sx_market_hash == sx.market_hash
+                )
+
+                matched_pair: MatchedPair | None = None
+                if is_promoted:
+                    stats["promoted"] += 1
+                    idx = poly.clob_token_ids.index(verdict.poly_token_id)
+                    poly_outcome = poly.outcomes[idx]
+                    sx_target = sx.outcome_one_name if verdict.sx_side == 1 else sx.outcome_two_name
+                    match_key = f"{verdict.poly_token_id}:{sx.market_hash}:{verdict.sx_side}"
+                    matched_pair = MatchedPair(
+                        match_key=match_key,
+                        sport=sport,
+                        league=sx.league_label,
+                        event_title=f"{sx.team_one_name} vs {sx.team_two_name}",
+                        kickoff_ts=min(poly.kickoff_ts, sx.kickoff_ts),
+                        poly_event_id=poly.event_id,
+                        poly_market_id=poly.market_id,
+                        poly_condition_id=poly.condition_id,
+                        poly_question=poly.question,
+                        poly_outcome=poly_outcome,
+                        poly_token_id=verdict.poly_token_id,
+                        sx_event_id=sx.event_id,
+                        sx_market_hash=sx.market_hash,
+                        sx_market_type=sx.market_type,
+                        sx_outcome_one=sx.outcome_one_name,
+                        sx_outcome_two=sx.outcome_two_name,
+                        sx_side=verdict.sx_side,
+                        sx_target_outcome_name=sx_target,
+                        sx_line=sx.line,
+                        settlement_rule=verdict.settlement_rule_summary,
+                        confidence=verdict.confidence,
+                        matched_at_ts=time.time(),
+                    )
+                    logger.info(
+                        "Promoted pair [%.2f]: %s | Poly='%s' <-> SX='%s' (%s)",
+                        verdict.confidence,
+                        matched_pair.event_title,
+                        poly_outcome,
+                        sx_target,
+                        verdict.settlement_rule_summary,
+                    )
+                else:
+                    stats["rejected"] += 1
+
+                await self._save_decision_and_pair(
+                    pair_id=pair_id,
+                    poly_market_id=poly.market_id,
+                    sx_market_hash=sx.market_hash,
+                    status="MATCHED" if matched_pair else "REJECTED",
+                    confidence=verdict.confidence,
+                    reason=verdict.reasoning,
+                    matched_pair=matched_pair,
+                    now_ts=time.time(),
+                )
+
+        if self._genai_client is not None and new_candidates:
+            await asyncio.gather(*(_process(p, s, sp) for p, s, sp in new_candidates))
+
+        active_pairs = await self.load_active_pairs(now_ts=time.time())
+        self._export_matched_pairs_json(active_pairs)
+        logger.info(
+            "Matcher cycle complete: queried=%d promoted=%d rejected=%d active_pairs=%d",
+            stats["queried"],
+            stats["promoted"],
+            stats["rejected"],
+            len(active_pairs),
+        )
+        return active_pairs
+
+
+async def _run_gemini_smoke_test(settings: Settings) -> int:
+    client = build_genai_client(settings.gemini_api_key)
+    if client is None:
+        print("ERROR: GEMINI_API_KEY is missing in .env", file=sys.stderr)
+        return 1
+
+    sample_poly = PolymarketMarket(
+        event_id="smoke_ev",
+        event_title="Los Angeles Lakers vs Boston Celtics",
+        event_slug="nba-lal-bos",
+        sport_tags=["Basketball", "NBA"],
+        market_id="smoke_poly_m1",
+        condition_id="0xsmoke",
+        question="NBA: Los Angeles Lakers vs Boston Celtics - Moneyline",
+        group_item_title="",
+        outcomes=["Lakers", "Celtics"],
+        clob_token_ids=["111111", "222222"],
+        outcome_prices=[0.48, 0.52],
+        kickoff_ts=time.time() + 7200,
+        neg_risk=False,
+    )
+    sample_sx = SXBetMarket(
+        event_id="smoke_sx_ev",
+        market_hash="0xsmokesx",
+        market_type=52,
+        sport_label="Basketball",
+        league_label="NBA",
+        team_one_name="Los Angeles Lakers",
+        team_two_name="Boston Celtics",
+        outcome_one_name="Los Angeles Lakers",
+        outcome_two_name="Boston Celtics",
+        outcome_void_name="",
+        line=None,
+        kickoff_ts=time.time() + 7200,
+    )
+    matcher = HybridMatcher(settings, PolymarketClient(), SXBetClient())
+    resp = await matcher._verify_with_gemini(sample_poly, sample_sx)
+    if resp is None:
+        print("ERROR: Gemini smoke test failed to return a valid GeminiMatchResponse", file=sys.stderr)
+        return 1
+    print("Gemini smoke test PASSED:")
+    print(resp.model_dump_json(indent=2))
+    return 0
+
+
+async def _run_matcher_once_cli(settings: Settings) -> int:
+    poly = PolymarketClient(
+        gamma_url=settings.poly_gamma_api_url,
+        clob_url=settings.poly_clob_api_url,
+        ws_url=settings.poly_ws_url,
+        sports_tag_id=settings.poly_sports_tag_id,
+    )
+    sx = SXBetClient(
+        api_url=settings.sx_api_url,
+        ws_url=settings.sx_ws_url,
+        api_key=settings.sx_api_key,
+    )
+    try:
+        matcher = HybridMatcher(settings, poly, sx)
+        pairs = await matcher.run_once()
+        print(f"\nActive verified matched pairs: {len(pairs)}")
+        for idx, p in enumerate(pairs[:3], start=1):
+            print(
+                f"  [{idx}] {p.event_title} | kickoff={int(p.kickoff_ts)} | "
+                f"Poly('{p.poly_question}' -> '{p.poly_outcome}') <-> "
+                f"SX('{p.sx_target_outcome_name}', side={p.sx_side}) | "
+                f"rule={p.settlement_rule} | conf={p.confidence:.2f}"
+            )
+        return 0
+    finally:
+        await asyncio.gather(poly.close(), sx.close(), return_exceptions=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Hybrid Matcher CLI (Gemini smoke test & single discovery pass).")
+    parser.add_argument("--test-gemini", action="store_true", help="Run a 1-call GeminiMatchResponse smoke test.")
+    parser.add_argument("--once", action="store_true", help="Run a single live discovery + matching pass.")
+    args = parser.parse_args()
+
+    settings = get_settings()
+    logging.basicConfig(
+        level=getattr(logging, settings.log_level.upper(), logging.INFO),
+        format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+    )
+
+    if args.test_gemini:
+        raise SystemExit(asyncio.run(_run_gemini_smoke_test(settings)))
+    if args.once:
+        raise SystemExit(asyncio.run(_run_matcher_once_cli(settings)))
+    parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
