@@ -124,6 +124,7 @@ async def run_engine(
         clob_url=settings.poly_clob_api_url,
         ws_url=settings.poly_ws_url,
         sports_tag_id=settings.poly_sports_tag_id,
+        proxy_url=settings.poly_proxy_url,
     )
     sx_client = SXBetClient(
         api_url=settings.sx_api_url,

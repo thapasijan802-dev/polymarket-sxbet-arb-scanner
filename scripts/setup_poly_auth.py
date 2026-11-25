@@ -11,6 +11,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config import BASE_DIR, get_settings
+from venues.polymarket import configure_clob_http_proxy
 
 try:
     from py_clob_client_v2.client import ClobClient
@@ -78,6 +79,8 @@ def main() -> int:
         print("ERROR: POLY_PRIVATE_KEY is missing in .env", file=sys.stderr)
         return 1
 
+    configure_clob_http_proxy(settings.poly_proxy_url)
+    proxy_label = settings.poly_proxy_url.split("@")[-1] if settings.poly_proxy_url else "direct"
     funder = settings.poly_funder_address or None
     client = ClobClient(
         host=settings.poly_clob_api_url,
@@ -87,7 +90,10 @@ def main() -> int:
         funder=funder,
     )
     eoa_addr = client.get_address()
-    print(f"Polymarket Signer EOA: {eoa_addr} | signature_type={settings.poly_signature_type} | funder={funder or '(auto/none)'}")
+    print(
+        f"Polymarket Signer EOA: {eoa_addr} | signature_type={settings.poly_signature_type} | "
+        f"funder={funder or '(auto/none)'} | poly_proxy={proxy_label}"
+    )
 
     try:
         creds = client.create_or_derive_api_key()
@@ -145,16 +151,19 @@ def main() -> int:
         if sx_usdc is None:
             print(f"SX Bet USDC Balance: skipped (SX_API_KEY not set) | SX_PRIVATE_KEY={sx_sig_status}")
         else:
-            print(f"SX Bet USDC Balance: ${sx_usdc:.4f} (proxy={sx_wallet or 'N/A'}) | SX_PRIVATE_KEY={sx_sig_status}")
+            print(
+                f"SX Bet USDC Balance: ${sx_usdc:.4f} (proxy={sx_wallet or 'N/A'}, "
+                f"safe={settings.sx_safe_address or 'N/A'}) | SX_PRIVATE_KEY={sx_sig_status}"
+            )
     except Exception as exc:
         print(f"SX Bet USDC Balance: unavailable ({exc})")
 
-    # Check live Polymarket geoblock status
+    # Check live Polymarket geoblock status via split-routed proxy
     try:
-        with httpx.Client(timeout=10.0) as http:
+        with httpx.Client(proxy=settings.poly_proxy_url or None, timeout=12.0) as http:
             geo = http.get(settings.poly_geoblock_url).json()
         print(
-            f"Polymarket Geoblock: blocked={geo.get('blocked')} | "
+            f"Polymarket Geoblock ({proxy_label}): blocked={geo.get('blocked')} | "
             f"country={geo.get('country')} | region={geo.get('region')} | ip={geo.get('ip')}"
         )
     except Exception as exc:

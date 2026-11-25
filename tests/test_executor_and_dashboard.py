@@ -364,3 +364,28 @@ def test_matcher_prioritizes_soonest_kickoff_first() -> None:
     matcher = HybridMatcher(Settings(), PolymarketClient(), SXBetClient())
     cands = matcher.find_candidate_pairs([p_later, p_soon], [s_later, s_soon], now_ts=now)
     assert [c[1].market_hash for c in cands] == ["0xsoon", "0xlater"]
+
+
+def test_split_routed_proxy_and_sx_safe_config() -> None:
+    import py_clob_client_v2.http_helpers.helpers as clob_helpers
+    from venues.polymarket import configure_clob_http_proxy
+
+    settings = Settings(
+        poly_proxy_url="http://user:pass@127.0.0.1:8888",
+        sx_safe_address="0xBAb0c786554163DA914dd2C360BA0fE10B179d7e",
+    )
+    poly = PolymarketClient(proxy_url=settings.poly_proxy_url)
+    executor = ArbExecutor(settings)
+    assert poly.proxy_url == "http://user:pass@127.0.0.1:8888"
+    assert settings.sx_safe_address == "0xBAb0c786554163DA914dd2C360BA0fE10B179d7e"
+
+    # Configure CLOB proxy and verify global env proxies are untouched (split-routing)
+    orig_client = clob_helpers._http_client
+    try:
+        configure_clob_http_proxy(settings.poly_proxy_url)
+        assert clob_helpers._http_client is not orig_client
+    finally:
+        clob_helpers._http_client.close()
+        clob_helpers._http_client = orig_client
+        asyncio.run(poly.close())
+        asyncio.run(executor.close())

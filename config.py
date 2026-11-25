@@ -60,9 +60,11 @@ class Settings(BaseModel):
     poly_api_key: str = Field(default="")
     poly_api_secret: str = Field(default="")
     poly_api_passphrase: str = Field(default="")
+    poly_proxy_url: str = Field(default="")
 
     sx_api_key: str = Field(default="")
     sx_private_key: str = Field(default="")
+    sx_safe_address: str = Field(default="")
     sx_rest_poll_interval_sec: float = Field(default=2.0, ge=0.5)
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")
@@ -127,8 +129,10 @@ def get_settings() -> Settings:
         poly_api_key=os.getenv("POLY_API_KEY", "").strip(),
         poly_api_secret=os.getenv("POLY_API_SECRET", "").strip(),
         poly_api_passphrase=os.getenv("POLY_API_PASSPHRASE", "").strip(),
+        poly_proxy_url=os.getenv("POLY_PROXY_URL", "").strip(),
         sx_api_key=os.getenv("SX_API_KEY", "").strip(),
         sx_private_key=os.getenv("SX_PRIVATE_KEY", "").strip(),
+        sx_safe_address=os.getenv("SX_SAFE_ADDRESS", "").strip(),
         sx_rest_poll_interval_sec=_parse_float(os.getenv("SX_REST_POLL_INTERVAL_SEC"), 2.0),
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),

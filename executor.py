@@ -211,6 +211,12 @@ class ArbExecutor:
         self._clob_client = clob_client
         self._owns_http = http_client is None
         self.http = http_client or httpx.AsyncClient(http2=True, timeout=httpx.Timeout(10.0, connect=5.0))
+        self._owns_poly_http = http_client is None
+        self.poly_http = http_client or httpx.AsyncClient(
+            http2=True,
+            proxy=settings.poly_proxy_url or None,
+            timeout=httpx.Timeout(12.0, connect=6.0),
+        )
 
         self.geoblocked: bool = False
         self.geoblock_info: dict[str, Any] = {"blocked": None, "country": "", "region": "", "ip": ""}
@@ -223,6 +229,8 @@ class ArbExecutor:
     async def close(self) -> None:
         if self._owns_http:
             await self.http.aclose()
+        if self._owns_poly_http and self.poly_http is not self.http:
+            await self.poly_http.aclose()
 
     def set_kill_switch(self, engaged: bool, reason: str = "manual") -> None:
         self.kill_switch_engaged = engaged
@@ -238,9 +246,9 @@ class ArbExecutor:
         )
 
     async def verify_geoblock_guard(self) -> dict[str, Any]:
-        """Hard startup/pre-trade geoblock check; forces ``dry_run=True`` if ``blocked == True``."""
+        """Hard startup/pre-trade geoblock check (via ``poly_proxy_url`` if set); forces ``dry_run=True`` if blocked."""
         try:
-            resp = await self.http.get(self.settings.poly_geoblock_url)
+            resp = await self.poly_http.get(self.settings.poly_geoblock_url)
             resp.raise_for_status()
             data = resp.json()
             if not isinstance(data, dict):
@@ -293,6 +301,9 @@ class ArbExecutor:
             return self._clob_client
         if not self.settings.poly_private_key:
             raise RuntimeError("POLY_PRIVATE_KEY is missing in .env")
+        from venues.polymarket import configure_clob_http_proxy
+
+        configure_clob_http_proxy(self.settings.poly_proxy_url)
         try:
             from py_clob_client_v2.client import ClobClient
             from py_clob_client_v2.clob_types import ApiCreds

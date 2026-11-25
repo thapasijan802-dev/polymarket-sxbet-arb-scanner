@@ -180,6 +180,25 @@ TickCallback = Callable[[str, float, float, float], None]
 ResyncCallback = Callable[[list[str]], Awaitable[None]]
 
 
+def configure_clob_http_proxy(proxy_url: str) -> None:
+    """Route ``py-clob-client-v2`` / ``py-clob-client`` REST calls through ``proxy_url`` without global env proxies."""
+    proxy = proxy_url.strip()
+    if not proxy:
+        return
+    for mod_name in ("py_clob_client_v2.http_helpers.helpers", "py_clob_client.http_helpers.helpers"):
+        try:
+            mod = __import__(mod_name, fromlist=["_http_client"])
+            old_client = getattr(mod, "_http_client", None)
+            if old_client is not None and hasattr(old_client, "close"):
+                try:
+                    old_client.close()
+                except Exception:
+                    pass
+            setattr(mod, "_http_client", httpx.Client(http2=True, proxy=proxy, timeout=15.0))
+        except ImportError:
+            continue
+
+
 class PolymarketClient:
     """Async Polymarket Gamma + CLOB REST/WebSocket client."""
 
@@ -189,16 +208,19 @@ class PolymarketClient:
         clob_url: str = "https://clob.polymarket.com",
         ws_url: str = "wss://ws-subscriptions-clob.polymarket.com/ws/market",
         sports_tag_id: int = 100639,
+        proxy_url: str = "",
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.gamma_url = gamma_url.rstrip("/")
         self.clob_url = clob_url.rstrip("/")
         self.ws_url = ws_url
         self.sports_tag_id = sports_tag_id
+        self.proxy_url = proxy_url.strip()
         self._owns_client = http_client is None
         self.http = http_client or httpx.AsyncClient(
             http2=True,
-            timeout=httpx.Timeout(10.0, connect=5.0),
+            proxy=self.proxy_url or None,
+            timeout=httpx.Timeout(12.0, connect=6.0),
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
         )
         self._books: dict[str, _LocalTokenBook] = {}
