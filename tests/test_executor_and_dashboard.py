@@ -652,3 +652,101 @@ def test_dashboard_http_basic_auth_and_wss_support(tmp_path: Path) -> None:
         assert executor.kill_switch_engaged is True
 
     asyncio.run(executor.close())
+
+
+def test_sxbet_v3_orders_array_payload_and_outcome_parsing(tmp_path: Path) -> None:
+    import json as _json
+    from eth_account import Account
+
+    acct = Account.create()
+    settings = Settings(
+        dry_run=False,
+        live_trading_enabled=True,
+        sx_private_key=acct.key.hex(),
+        sx_api_key="test_sx_key",
+        sqlite_db_path=tmp_path / "sx_v3.db",
+        trades_csv_path=tmp_path / "trades.csv",
+        arbs_csv_path=tmp_path / "arbs.csv",
+    )
+    pair = _sample_pair()
+    posted_bodies: list[dict[str, object]] = []
+    mode_flag = {"fill": False}
+
+    def _sx_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/metadata/obv3":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {
+                        "domain": {
+                            "name": "OBv3 Escrow",
+                            "version": "1",
+                            "chainId": 4162,
+                            "verifyingContract": "0x890482680C3a0116aBB003B17e7D694D13a6c1eB",
+                        },
+                        "activeAsset": {"baseToken": "0x6629Ce1Cf35Cc1329ebB4F63202F3f197b3F050B"},
+                        "oddsLadderStepSize": 125,
+                    },
+                },
+            )
+        if request.url.path == "/orders-v3":
+            body = _json.loads(request.content.decode("utf-8"))
+            posted_bodies.append(body)
+            if not mode_flag["fill"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": {
+                            "orders": [
+                                {
+                                    "orderId": "0xord_cancel",
+                                    "status": "SUBMITTED",
+                                    "outcome": {"state": "CANCELLED", "remainingAmount": "1010000", "cancelReason": "NO_LIQUIDITY"},
+                                }
+                            ]
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {
+                        "orders": [
+                            {
+                                "orderId": "0xord_fill",
+                                "status": "SUBMITTED",
+                                "outcome": {"state": "FILLED", "remainingAmount": "0", "avgFillPercentageOdds": "50000000000000000000"},
+                            }
+                        ]
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(_sx_handler))
+        ex = ArbExecutor(settings, http_client=client)
+
+        res_miss = await ex._submit_sx_fok(pair, 2.00, 1.01)
+        assert res_miss["filled"] is False
+        assert res_miss["error"] == "NO_LIQUIDITY"
+        assert len(posted_bodies) == 1
+        assert "orders" in posted_bodies[0] and isinstance(posted_bodies[0]["orders"], list)
+        ord_item = posted_bodies[0]["orders"][0]  # type: ignore[index]
+        assert ord_item["maker"] == acct.address
+        assert ord_item["timeInForce"] == "FOK"
+        assert str(ord_item["orderSignature"]).startswith("0x")
+        assert posted_bodies[0]["waitForOutcome"] is True
+
+        mode_flag["fill"] = True
+        res_ok = await ex._submit_sx_fok(pair, 2.00, 1.01)
+        assert res_ok["filled"] is True
+        assert res_ok["order_hash"] == "0xord_fill"
+        assert res_ok["stake_usd"] == pytest.approx(1.01)
+        assert res_ok["fill_odds"] == pytest.approx(2.0)
+        await client.aclose()
+
+    asyncio.run(_run())

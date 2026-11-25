@@ -432,19 +432,23 @@ class ArbExecutor:
         }
         signable = encode_typed_data(domain_data=domain, message_types=types, message_data=message)
         signed = Account.sign_message(signable, private_key=self.settings.sx_private_key)
+        sig_hex = signed.signature.hex()
+        order_sig = sig_hex if sig_hex.startswith("0x") else ("0x" + sig_hex)
         return {
-            "order": {
-                "marketHash": market_hash,
-                "baseToken": base_token,
-                "totalBetSize": total_bet_size,
-                "percentageOdds": pct_odds,
-                "salt": salt,
-                "expiry": expiry,
-                "maker": account.address,
-                "isMakerBettingOutcomeOne": is_outcome_one,
-            },
-            "signature": "0x" + signed.signature.hex() if not signed.signature.hex().startswith("0x") else signed.signature.hex(),
-            "timeInForce": "FOK",
+            "orders": [
+                {
+                    "marketHash": market_hash,
+                    "baseToken": base_token,
+                    "totalBetSize": total_bet_size,
+                    "percentageOdds": pct_odds,
+                    "salt": salt,
+                    "expiry": expiry,
+                    "maker": account.address,
+                    "isMakerBettingOutcomeOne": is_outcome_one,
+                    "orderSignature": order_sig,
+                    "timeInForce": "FOK",
+                }
+            ],
             "waitForOutcome": True,
         }
 
@@ -518,26 +522,46 @@ class ArbExecutor:
             headers["x-sx-api-key"] = self.settings.sx_api_key
         resp = await self.http.post(f"{self.settings.sx_api_url}/orders-v3", json=payload, headers=headers)
         if resp.status_code >= 400:
+            logger.error("SX Bet /orders-v3 HTTP %s: %s", resp.status_code, resp.text)
             return {"filled": False, "order_hash": "", "fill_odds": 0.0, "stake_usd": 0.0, "error": resp.text}
         body = resp.json()
         data = body.get("data") or body
-        order_hash = str(data.get("orderHash") or data.get("id") or "")
-        fill_amt = float(data.get("filledAmount") or data.get("fillAmount") or 0.0)
+        order_info = ((data.get("orders") or [None])[0] if isinstance(data, dict) else None) or data
+        if not isinstance(order_info, dict):
+            order_info = {}
+        outcome = order_info.get("outcome") if isinstance(order_info.get("outcome"), dict) else {}
+        outcome_state = str(outcome.get("state") or order_info.get("status") or "").upper()
+        order_hash = str(order_info.get("orderId") or order_info.get("orderHash") or order_info.get("id") or "")
+
+        rem_raw = float(outcome.get("remainingAmount") or order_info.get("remainingAmount") or 0.0)
+        if rem_raw > 1000:
+            rem_raw /= 1e6
+        fill_amt = float(outcome.get("filledAmount") or order_info.get("filledAmount") or order_info.get("fillAmount") or 0.0)
         if fill_amt > 1000:
             fill_amt /= 1e6
-        status_str = str(data.get("status") or "").upper()
-        filled = status_str in {"FILLED", "MATCHED", "SUCCESS", "COMPLETE"} or fill_amt >= SX_EXCHANGE_MIN_USD - 1e-6
-        raw_pct = data.get("avgFillPercentageOdds") or data.get("percentageOdds")
+        if fill_amt <= 0.0 and outcome_state in {"FILLED", "MATCHED", "SUCCESS", "COMPLETE"}:
+            fill_amt = max(0.0, stake_usd - rem_raw)
+
+        filled = (
+            outcome_state not in {"CANCELLED", "CANCELED", "REJECTED", "FAILED", "EXPIRED", "UNMATCHED"}
+            and (outcome_state in {"FILLED", "MATCHED", "SUCCESS", "COMPLETE"} or fill_amt >= SX_EXCHANGE_MIN_USD - 1e-6)
+            and fill_amt > 0.0
+        )
+        raw_pct = outcome.get("avgFillPercentageOdds") or order_info.get("avgFillPercentageOdds") or order_info.get("percentageOdds")
         if raw_pct:
             p_fill = float(raw_pct) / 1e20
             fill_odds = (1.0 / p_fill) if 0.0 < p_fill < 1.0 else min_taker_odds
         else:
             fill_odds = min_taker_odds
+        cancel_reason = str(outcome.get("cancelReason") or outcome.get("error") or order_info.get("error") or "")
+        if not filled and cancel_reason:
+            logger.info("SX Bet /orders-v3 not filled (%s): %s", outcome_state, cancel_reason)
         return {
             "filled": filled,
             "order_hash": order_hash,
             "fill_odds": fill_odds,
-            "stake_usd": fill_amt if fill_amt > 0 else stake_usd,
+            "stake_usd": fill_amt if filled else 0.0,
+            "error": cancel_reason,
             "raw": body,
         }
 
@@ -784,7 +808,7 @@ class ArbExecutor:
                 sx_order_hash=str(sx_res.get("order_hash") or ""),
                 intended_eff_cost=res.p_total,
                 intended_net_margin_pct=res.net_margin * 100.0,
-                notes=f"CRITICAL: {plan.first_venue} filled, {plan.second_venue} failed FOK. Kill switch engaged.",
+                notes=f"CRITICAL: {plan.first_venue} filled, {plan.second_venue} failed FOK ({leg2_res.get('error') or 'no_fill'}). Kill switch engaged.",
             )
             await self.persist_record(rec)
             return rec
