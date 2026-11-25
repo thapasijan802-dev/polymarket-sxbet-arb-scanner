@@ -1,0 +1,298 @@
+"""Unit tests for $1.50 micro-bankroll executor, geoblock guard, slippage logging, and FastAPI dashboard."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from config import Settings
+from dashboard import DashboardState, create_dashboard_app
+from executor import ArbExecutor, size_micro_bankroll_trade
+from math_engine import evaluate_arb_fast
+from models import MatchedPair
+from scanner import ArbScanner
+from venues.polymarket import PolymarketClient
+from venues.sxbet import SXBetClient
+
+
+def _sample_pair() -> MatchedPair:
+    return MatchedPair(
+        match_key="tok_yes:0xabc:2",
+        sport="basketball",
+        league="NBA",
+        event_title="Lakers vs Celtics",
+        kickoff_ts=time.time() + 3600.0,
+        poly_event_id="ev1",
+        poly_market_id="m1",
+        poly_condition_id="0xcond",
+        poly_question="Lakers vs Celtics",
+        poly_outcome="Lakers",
+        poly_token_id="tok_yes",
+        sx_event_id="sx_ev1",
+        sx_market_hash="0xabc",
+        sx_market_type=52,
+        sx_outcome_one="Lakers",
+        sx_outcome_two="Celtics",
+        sx_side=2,
+        sx_target_outcome_name="Celtics",
+        sx_line=None,
+        settlement_rule="full_match_incl_ot",
+        confidence=0.99,
+        matched_at_ts=time.time(),
+    )
+
+
+def test_micro_bankroll_sizing_and_min_order_rejection() -> None:
+    # Valid symmetric arb: poly=0.45 ($45 depth), sx=2.10 ($25 depth -> thinner leg)
+    res_ok = evaluate_arb_fast(p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
+    assert res_ok.is_arb is True
+    plan_ok = size_micro_bankroll_trade(
+        p_poly=0.45,
+        poly_size_shares=100.0,
+        o_sx=2.10,
+        sx_size_usd=25.0,
+        res=res_ok,
+        max_stake_per_leg_usd=1.50,
+        poly_min_order_size=2.0,
+        poly_tick_size=0.01,
+    )
+    assert plan_ok.eligible is True
+    assert 1.00 <= plan_ok.poly_usd_spend <= 1.50 + 1e-6
+    assert 1.00 <= plan_ok.sx_stake_usd <= 1.50 + 1e-6
+    assert plan_ok.first_venue == "sxbet"  # SX ($25) is thinner than Poly ($45)
+    assert plan_ok.expected_profit_usd > 0.0
+
+    # Skewed arb where $1.50 budget on heavy favorite leaves < $1.00 on underdog
+    res_skew = evaluate_arb_fast(p_poly=0.15, poly_size_shares=100.0, o_sx=1.25, sx_size_usd=100.0)
+    assert res_skew.is_arb is True
+    plan_skew = size_micro_bankroll_trade(
+        p_poly=0.15,
+        poly_size_shares=100.0,
+        o_sx=1.25,
+        sx_size_usd=100.0,
+        res=res_skew,
+        max_stake_per_leg_usd=1.50,
+        poly_min_order_size=1.0,
+        poly_tick_size=0.01,
+    )
+    assert plan_skew.eligible is False
+    assert "SKIP_MIN_SIZE_OR_BUDGET" in plan_skew.reason
+
+    # Below Polymarket minimum share threshold when limit min-share enforcement is active (5 shares @ 0.45 = $2.25 > $1.50 budget)
+    plan_min_shares = size_micro_bankroll_trade(
+        p_poly=0.45,
+        poly_size_shares=100.0,
+        o_sx=2.10,
+        sx_size_usd=100.0,
+        res=res_ok,
+        max_stake_per_leg_usd=1.50,
+        poly_min_order_size=5.0,
+        poly_tick_size=0.01,
+        use_poly_limit_min_shares=True,
+    )
+    assert plan_min_shares.eligible is False
+    assert "SKIP_MIN_SIZE_OR_BUDGET" in plan_min_shares.reason
+
+
+def test_geoblock_startup_guard_forces_dry_run_and_logs(tmp_path: Path) -> None:
+    settings = Settings(
+        dry_run=False,
+        live_trading_enabled=True,
+        sqlite_db_path=tmp_path / "geo.db",
+        trades_csv_path=tmp_path / "trades.csv",
+        arbs_csv_path=tmp_path / "arbs.csv",
+    )
+
+    def _geo_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"blocked": True, "country": "AU", "region": "NSW", "ip": "1.2.3.4"})
+
+    async def _run() -> None:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(_geo_handler))
+        executor = ArbExecutor(settings, poly_constraints_fn=lambda _tid: (1.0, 0.01), http_client=client)
+        geo = await executor.verify_geoblock_guard()
+        assert geo["blocked"] is True
+        assert executor.geoblocked is True
+        assert settings.dry_run is True
+        assert executor.is_live_active is False
+
+        pair = _sample_pair()
+        res = evaluate_arb_fast(p_poly=0.45, poly_size_shares=50.0, o_sx=2.10, sx_size_usd=50.0)
+        rec = await executor.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=50.0, o_sx=2.10, sx_size_usd=50.0)
+        assert rec is not None
+        assert rec.status == "GEOBLOCKED"
+        assert rec.notes == "GEOBLOCKED_ABORT"
+        assert settings.trades_csv_path.exists()
+        await client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_thin_leg_first_live_outcomes_and_audit_persistence(tmp_path: Path) -> None:
+    pair = _sample_pair()
+    res = evaluate_arb_fast(p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
+    assert res.is_arb is True
+
+    async def _run() -> None:
+        # 1. BOTH_FILLED with measurable slippage (Poly filled @ 0.455 vs 0.450, SX @ 2.09 vs 2.10)
+        s1 = Settings(
+            dry_run=False,
+            live_trading_enabled=True,
+            max_stake_per_leg_usd=1.50,
+            sqlite_db_path=tmp_path / "exec1.db",
+            trades_csv_path=tmp_path / "trades1.csv",
+            arbs_csv_path=tmp_path / "arbs1.csv",
+        )
+        ex1 = ArbExecutor(s1, poly_constraints_fn=lambda _tid: (1.0, 0.01))
+        call_order: list[str] = []
+
+        async def _sx_fill_ok(_p: MatchedPair, _odds: float, stake: float) -> dict[str, object]:
+            call_order.append("sxbet")
+            return {"filled": True, "fill_odds": 2.09, "stake_usd": stake, "order_hash": "0xsx_1"}
+
+        async def _poly_fill_ok(_p: MatchedPair, _px: float, spend: float) -> dict[str, object]:
+            call_order.append("polymarket")
+            return {
+                "filled": True,
+                "fill_price": 0.455,
+                "shares_filled": spend / 0.455,
+                "usd_spent": spend,
+                "order_id": "poly_ord_1",
+            }
+
+        with (
+            patch.object(ex1, "_submit_sx_fok", side_effect=_sx_fill_ok),
+            patch.object(ex1, "_submit_poly_fok", side_effect=_poly_fill_ok),
+        ):
+            rec_both = await ex1.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
+
+        await ex1.close()
+        assert rec_both is not None
+        assert call_order == ["sxbet", "polymarket"]  # Thinner leg ($25 SX vs $45 Poly) fired first
+        assert rec_both.status == "BOTH_FILLED"
+        assert rec_both.intended_poly_price == pytest.approx(0.45)
+        assert rec_both.actual_poly_fill_price == pytest.approx(0.455)
+        assert rec_both.poly_slippage_bps > 0.0
+        assert rec_both.intended_sx_odds == pytest.approx(2.10)
+        assert rec_both.actual_sx_fill_odds == pytest.approx(2.09)
+        assert rec_both.sx_slippage_bps > 0.0
+        assert rec_both.leg1_ack_ts_ms >= rec_both.trigger_ts_ms
+        assert rec_both.leg2_ack_ts_ms >= rec_both.leg1_ack_ts_ms
+        assert ex1.kill_switch_engaged is False
+
+        # Verify persisted in both trades1.csv and SQLite executions
+        with s1.trades_csv_path.open("r", encoding="utf-8", newline="") as fh:
+            csv_rows = list(csv.DictReader(fh))
+        assert len(csv_rows) == 1
+        assert csv_rows[0]["status"] == "BOTH_FILLED"
+        with sqlite3.connect(s1.sqlite_db_path) as con:
+            db_count = con.execute("SELECT COUNT(*) FROM executions WHERE status = 'BOTH_FILLED'").fetchone()[0]
+        assert db_count == 1
+
+        # 2. LEG1_MISSED_SAFE -> Leg 2 NEVER called, kill switch remains False
+        s2 = Settings(
+            dry_run=False,
+            live_trading_enabled=True,
+            max_stake_per_leg_usd=1.50,
+            sqlite_db_path=tmp_path / "exec2.db",
+            trades_csv_path=tmp_path / "trades2.csv",
+            arbs_csv_path=tmp_path / "arbs2.csv",
+        )
+        ex2 = ArbExecutor(s2, poly_constraints_fn=lambda _tid: (1.0, 0.01))
+        poly_mock = AsyncMock()
+        with (
+            patch.object(ex2, "_submit_sx_fok", return_value={"filled": False, "error": "FOK_MISS"}),
+            patch.object(ex2, "_submit_poly_fok", poly_mock),
+        ):
+            rec_miss = await ex2.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
+        await ex2.close()
+        assert rec_miss is not None
+        assert rec_miss.status == "LEG1_MISSED_SAFE"
+        assert poly_mock.await_count == 0
+        assert ex2.kill_switch_engaged is False
+
+        # 3. UNHEDGED_CRITICAL -> Leg 1 fills, Leg 2 misses -> Kill Switch auto-engages
+        s3 = Settings(
+            dry_run=False,
+            live_trading_enabled=True,
+            max_stake_per_leg_usd=1.50,
+            sqlite_db_path=tmp_path / "exec3.db",
+            trades_csv_path=tmp_path / "trades3.csv",
+            arbs_csv_path=tmp_path / "arbs3.csv",
+        )
+        ex3 = ArbExecutor(s3, poly_constraints_fn=lambda _tid: (1.0, 0.01))
+        with (
+            patch.object(ex3, "_submit_sx_fok", return_value={"filled": True, "fill_odds": 2.10, "stake_usd": 1.30, "order_hash": "0xsx_u"}),
+            patch.object(ex3, "_submit_poly_fok", return_value={"filled": False, "error": "FOK_KILL"}),
+        ):
+            rec_crit = await ex3.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
+        assert rec_crit is not None
+        assert rec_crit.status == "UNHEDGED_CRITICAL"
+        assert ex3.kill_switch_engaged is True
+        assert ex3.is_live_active is False
+        await ex3.close()
+
+    asyncio.run(_run())
+
+
+def test_dashboard_endpoints_snapshot_and_kill_switch(tmp_path: Path) -> None:
+    settings = Settings(
+        dry_run=True,
+        live_trading_enabled=False,
+        max_stake_per_leg_usd=1.50,
+        sqlite_db_path=tmp_path / "dash.db",
+        trades_csv_path=tmp_path / "trades.csv",
+        arbs_csv_path=tmp_path / "arbs.csv",
+    )
+    poly = PolymarketClient()
+    poly._constraints["tok_yes"] = (1.0, 0.01)
+    sx = SXBetClient()
+    executor = ArbExecutor(settings, poly_constraints_fn=poly.get_token_constraints)
+    executor.geoblock_info = {"blocked": False, "country": "ID", "region": "JK", "ip": "127.0.0.1"}
+
+    scanner = ArbScanner(settings, poly, sx, executor=executor)
+    pair = _sample_pair()
+    scanner.update_pairs([pair])
+    scanner._venue_ready["polymarket"] = True
+    scanner._venue_ready["sxbet"] = True
+    t0 = time.time()
+    scanner.on_poly_tick("tok_yes", 0.45, 100.0, t0)
+    scanner.on_sx_tick("0xabc", 2, 2.10, 50.0, t0)
+
+    state = DashboardState(settings, scanner, executor)
+    state._last_balance_refresh = time.time()  # Skip live balance network calls in unit test
+    state.balances = {"poly_usdc": 1.50, "sx_usdc": 1.50}
+    app = create_dashboard_app(state)
+
+    with TestClient(app) as client:
+        html_resp = client.get("/")
+        assert html_resp.status_code == 200
+        assert "Polymarket" in html_resp.text
+
+        snap_resp = client.get("/api/snapshot")
+        assert snap_resp.status_code == 200
+        snap = snap_resp.json()
+        assert snap["status"]["mode"] == "DRY RUN"
+        assert snap["status"]["geoblock"] == "ALLOWED"
+        assert snap["status"]["poly_usdc"] == pytest.approx(1.50)
+        assert snap["status"]["sx_usdc"] == pytest.approx(1.50)
+        assert len(snap["markets"]) == 1
+        assert snap["markets"][0]["micro_eligible"] is True
+        assert snap["markets"][0]["event_title"] == "Lakers vs Celtics"
+
+        ks_resp = client.post("/api/kill-switch", json={"engaged": True})
+        assert ks_resp.status_code == 200
+        assert ks_resp.json()["kill_switch_engaged"] is True
+        assert executor.kill_switch_engaged is True
+
+    asyncio.run(executor.close())

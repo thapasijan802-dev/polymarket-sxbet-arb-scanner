@@ -34,6 +34,7 @@ class Settings(BaseModel):
     """Runtime settings populated from environment variables / `.env`."""
 
     dry_run: bool = Field(default=True)
+    live_trading_enabled: bool = Field(default=False)
     gemini_api_key: str = Field(default="")
     gemini_model: str = Field(default="gemini-3-flash-preview")
     gemini_use_vertexai: bool = Field(default=False)
@@ -43,14 +44,25 @@ class Settings(BaseModel):
     sx_win_fee: float = Field(default=0.01, ge=0.0, le=0.5)
     min_net_margin: float = Field(default=0.005, ge=0.0, le=0.5)
     max_cap_usd: float = Field(default=500.0, gt=0.0)
+    max_stake_per_leg_usd: float = Field(default=1.50, gt=0.0)
+    max_concurrent_live_trades: int = Field(default=1, ge=1)
+    max_slippage_bps: float = Field(default=0.0, ge=0.0)
 
-    matcher_interval_sec: int = Field(default=1200, ge=60)
+    matcher_interval_sec: int = Field(default=1800, ge=60)
     stale_tick_max_diff_sec: float = Field(default=2.0, gt=0.0)
     heartbeat_timeout_sec: float = Field(default=15.0, gt=1.0)
     min_match_confidence: float = Field(default=0.95, ge=0.0, le=1.0)
     kickoff_bucket_sec: int = Field(default=3600, ge=300)
 
+    poly_private_key: str = Field(default="")
+    poly_signature_type: int = Field(default=1, ge=0, le=2)
+    poly_funder_address: str = Field(default="")
+    poly_api_key: str = Field(default="")
+    poly_api_secret: str = Field(default="")
+    poly_api_passphrase: str = Field(default="")
+
     sx_api_key: str = Field(default="")
+    sx_private_key: str = Field(default="")
     sx_rest_poll_interval_sec: float = Field(default=2.0, ge=0.5)
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")
@@ -58,6 +70,7 @@ class Settings(BaseModel):
     poly_gamma_api_url: str = Field(default="https://gamma-api.polymarket.com")
     poly_clob_api_url: str = Field(default="https://clob.polymarket.com")
     poly_ws_url: str = Field(default="wss://ws-subscriptions-clob.polymarket.com/ws/market")
+    poly_geoblock_url: str = Field(default="https://polymarket.com/api/geoblock")
     poly_sports_tag_id: int = Field(default=100639)
     poly_gamma_include_v2: bool = Field(default=True)
 
@@ -67,6 +80,9 @@ class Settings(BaseModel):
     sqlite_db_path: Path = Field(default=BASE_DIR / "data" / "arb_scanner.db")
     matched_pairs_json_path: Path = Field(default=BASE_DIR / "data" / "matched_pairs.json")
     arbs_csv_path: Path = Field(default=BASE_DIR / "logs" / "arbs.csv")
+    trades_csv_path: Path = Field(default=BASE_DIR / "logs" / "trades.csv")
+    dashboard_host: str = Field(default="127.0.0.1")
+    dashboard_port: int = Field(default=8000, ge=1, le=65535)
     log_level: str = Field(default="INFO")
 
 
@@ -88,6 +104,7 @@ def get_settings() -> Settings:
 
     return Settings(
         dry_run=_parse_bool(os.getenv("DRY_RUN"), True),
+        live_trading_enabled=_parse_bool(os.getenv("LIVE_TRADING_ENABLED"), False),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3-flash-preview").strip() or "gemini-3-flash-preview",
         gemini_use_vertexai=_parse_bool(os.getenv("GEMINI_USE_VERTEXAI"), False),
@@ -96,18 +113,29 @@ def get_settings() -> Settings:
         sx_win_fee=_parse_float(os.getenv("SX_WIN_FEE"), 0.01),
         min_net_margin=_parse_float(os.getenv("MIN_NET_MARGIN"), 0.005),
         max_cap_usd=_parse_float(os.getenv("MAX_CAP_USD"), 500.0),
-        matcher_interval_sec=_parse_int(os.getenv("MATCHER_INTERVAL_SEC"), 1200),
+        max_stake_per_leg_usd=_parse_float(os.getenv("MAX_STAKE_PER_LEG_USD"), 1.50),
+        max_concurrent_live_trades=_parse_int(os.getenv("MAX_CONCURRENT_LIVE_TRADES"), 1),
+        max_slippage_bps=_parse_float(os.getenv("MAX_SLIPPAGE_BPS"), 0.0),
+        matcher_interval_sec=_parse_int(os.getenv("MATCHER_INTERVAL_SEC"), 1800),
         stale_tick_max_diff_sec=_parse_float(os.getenv("STALE_TICK_MAX_DIFF_SEC"), 2.0),
         heartbeat_timeout_sec=_parse_float(os.getenv("HEARTBEAT_TIMEOUT_SEC"), 15.0),
         min_match_confidence=_parse_float(os.getenv("MIN_MATCH_CONFIDENCE"), 0.95),
         kickoff_bucket_sec=_parse_int(os.getenv("KICKOFF_BUCKET_SEC"), 3600),
+        poly_private_key=os.getenv("POLY_PRIVATE_KEY", "").strip(),
+        poly_signature_type=_parse_int(os.getenv("POLY_SIGNATURE_TYPE"), 1),
+        poly_funder_address=os.getenv("POLY_FUNDER_ADDRESS", "").strip(),
+        poly_api_key=os.getenv("POLY_API_KEY", "").strip(),
+        poly_api_secret=os.getenv("POLY_API_SECRET", "").strip(),
+        poly_api_passphrase=os.getenv("POLY_API_PASSPHRASE", "").strip(),
         sx_api_key=os.getenv("SX_API_KEY", "").strip(),
+        sx_private_key=os.getenv("SX_PRIVATE_KEY", "").strip(),
         sx_rest_poll_interval_sec=_parse_float(os.getenv("SX_REST_POLL_INTERVAL_SEC"), 2.0),
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
         poly_gamma_api_url=os.getenv("POLY_GAMMA_API_URL", "https://gamma-api.polymarket.com").rstrip("/"),
         poly_clob_api_url=os.getenv("POLY_CLOB_API_URL", "https://clob.polymarket.com").rstrip("/"),
         poly_ws_url=os.getenv("POLY_WS_URL", "wss://ws-subscriptions-clob.polymarket.com/ws/market").strip(),
+        poly_geoblock_url=os.getenv("POLY_GEOBLOCK_URL", "https://polymarket.com/api/geoblock").strip(),
         poly_sports_tag_id=_parse_int(os.getenv("POLY_SPORTS_TAG_ID"), 100639),
         poly_gamma_include_v2=_parse_bool(os.getenv("POLY_GAMMA_INCLUDE_V2"), True),
         sx_api_url=os.getenv("SX_API_URL", "https://api.sx.bet").rstrip("/"),
@@ -117,5 +145,8 @@ def get_settings() -> Settings:
             os.getenv("MATCHED_PAIRS_JSON_PATH"), BASE_DIR / "data" / "matched_pairs.json"
         ),
         arbs_csv_path=_resolve_path(os.getenv("ARBS_CSV_PATH"), BASE_DIR / "logs" / "arbs.csv"),
+        trades_csv_path=_resolve_path(os.getenv("TRADES_CSV_PATH"), BASE_DIR / "logs" / "trades.csv"),
+        dashboard_host=os.getenv("DASHBOARD_HOST", "127.0.0.1").strip() or "127.0.0.1",
+        dashboard_port=_parse_int(os.getenv("DASHBOARD_PORT"), 8000),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
     )

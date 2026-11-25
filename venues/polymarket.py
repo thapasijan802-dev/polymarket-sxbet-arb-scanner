@@ -202,6 +202,31 @@ class PolymarketClient:
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
         )
         self._books: dict[str, _LocalTokenBook] = {}
+        # Cache (min_order_size_shares, tick_size) per token_id from CLOB book responses
+        self._constraints: dict[str, tuple[float, float]] = {}
+
+    def get_token_constraints(self, token_id: str) -> tuple[float, float]:
+        """Return ``(min_order_size_shares, tick_size)`` for ``token_id`` (defaults ``(5.0, 0.01)``)."""
+        return self._constraints.get(token_id, (5.0, 0.01))
+
+    def _cache_book_constraints(self, asset_id: str, book: dict[str, Any]) -> None:
+        try:
+            min_sz = float(book.get("min_order_size") or 5.0)
+        except (TypeError, ValueError):
+            min_sz = 5.0
+        try:
+            tick_sz = float(book.get("tick_size") or 0.01)
+        except (TypeError, ValueError):
+            tick_sz = 0.01
+        if min_sz > 0.0 and tick_sz > 0.0:
+            self._constraints[asset_id] = (min_sz, tick_sz)
+
+    async def check_geoblock(self, geoblock_url: str = "https://polymarket.com/api/geoblock") -> dict[str, Any]:
+        """Query Polymarket geoblock status endpoint."""
+        resp = await self.http.get(geoblock_url)
+        resp.raise_for_status()
+        data = orjson.loads(resp.content)
+        return data if isinstance(data, dict) else {"blocked": True, "error": "invalid_response"}
 
     async def close(self) -> None:
         if self._owns_client:
@@ -369,6 +394,7 @@ class PolymarketClient:
                 asset_id = str(book.get("asset_id") or "")
                 if not asset_id:
                     continue
+                self._cache_book_constraints(asset_id, book)
                 asks = book.get("asks") or []
                 ladder = self._books.setdefault(asset_id, _LocalTokenBook())
                 best = ladder.replace_asks(asks)
@@ -396,6 +422,7 @@ class PolymarketClient:
             asset_id = str(payload.get("asset_id") or "")
             if not asset_id:
                 return
+            self._cache_book_constraints(asset_id, payload)
             asks = payload.get("asks") or []
             ladder = self._books.setdefault(asset_id, _LocalTokenBook())
             best = ladder.replace_asks(asks)

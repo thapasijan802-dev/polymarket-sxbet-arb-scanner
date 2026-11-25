@@ -1,0 +1,391 @@
+"""Local FastAPI dark-mode dashboard (127.0.0.1:8000) for live arb monitoring, slippage ledger, and kill switch."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import logging
+import sqlite3
+import time
+from typing import Any
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+
+from config import Settings
+from executor import ArbExecutor
+from report import generate_report
+from scanner import ArbScanner
+
+logger = logging.getLogger(__name__)
+
+
+class KillSwitchRequest(BaseModel):
+    engaged: bool
+
+
+def _load_recent_executions_from_storage(settings: Settings, limit: int = 50) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if settings.sqlite_db_path.exists():
+        try:
+            with sqlite3.connect(settings.sqlite_db_path) as con:
+                con.row_factory = sqlite3.Row
+                cols = {r[1] for r in con.execute("PRAGMA table_info(executions)")}
+                if cols:
+                    for r in con.execute(
+                        "SELECT * FROM executions ORDER BY trigger_ts_ms DESC LIMIT ?", (limit,)
+                    ):
+                        rows.append(dict(r))
+        except Exception:
+            pass
+
+    if not rows and settings.trades_csv_path.exists():
+        try:
+            with settings.trades_csv_path.open("r", encoding="utf-8", newline="") as fh:
+                all_rows = list(csv.DictReader(fh))
+                rows = list(reversed(all_rows[-limit:]))
+        except Exception:
+            pass
+
+    return rows
+
+
+class DashboardState:
+    """Shared read-only state provider for the FastAPI dashboard off the hot tick path."""
+
+    def __init__(self, settings: Settings, scanner: ArbScanner, executor: ArbExecutor) -> None:
+        self.settings = settings
+        self.scanner = scanner
+        self.executor = executor
+        self.balances: dict[str, float | None] = {"poly_usdc": None, "sx_usdc": None}
+        self._last_balance_refresh: float = 0.0
+
+    async def refresh_balances(self) -> dict[str, float | None]:
+        """Refresh USDC balances off the hot path (cached 30s)."""
+        now = time.time()
+        if (now - self._last_balance_refresh) < 30.0:
+            return self.balances
+        self._last_balance_refresh = now
+
+        if self.settings.sx_api_key:
+            try:
+                resp = await self.executor.http.get(
+                    f"{self.settings.sx_api_url}/user/balance-v3",
+                    headers={"x-sx-api-key": self.settings.sx_api_key},
+                )
+                if resp.status_code == 200:
+                    bals = (resp.json().get("data") or {}).get("balances") or []
+                    self.balances["sx_usdc"] = sum(
+                        max(0.0, (float(b.get("availableAmount") or 0) + float(b.get("pendingAvailableAmount") or 0)) / 1e6)
+                        for b in bals
+                        if isinstance(b, dict)
+                    )
+            except Exception:
+                pass
+
+        if self.settings.poly_private_key and self.settings.poly_api_key:
+            try:
+                def _get_poly_bal() -> float:
+                    client = self.executor._ensure_clob_client()
+                    try:
+                        from py_clob_client_v2.clob_types import AssetType, BalanceAllowanceParams
+                    except ImportError:
+                        from py_clob_client.clob_types import AssetType, BalanceAllowanceParams  # type: ignore[no-redef]
+                    res = client.get_balance_allowance(
+                        BalanceAllowanceParams(
+                            asset_type=AssetType.COLLATERAL,
+                            signature_type=self.settings.poly_signature_type,
+                        )
+                    )
+                    raw = float((res or {}).get("balance") or 0.0)
+                    return raw / 1e6 if raw > 100 else raw
+
+                self.balances["poly_usdc"] = await asyncio.to_thread(_get_poly_bal)
+            except Exception:
+                pass
+
+        return self.balances
+
+    def build_snapshot(self) -> dict[str, Any]:
+        """Return complete dashboard JSON snapshot without blocking the scanner."""
+        geo_blocked = self.executor.geoblock_info.get("blocked")
+        if geo_blocked is True:
+            geo_label = "BLOCKED"
+        elif geo_blocked is False:
+            geo_label = "ALLOWED"
+        else:
+            geo_label = "UNKNOWN"
+
+        markets = self.scanner.get_dashboard_markets_snapshot()
+        snap_counts = self.scanner.peek_counters()
+
+        ram_execs = self.executor.get_recent_records(50)
+        storage_execs = _load_recent_executions_from_storage(self.settings, 50)
+        seen_ids = {str(r.get("trade_id")) for r in ram_execs}
+        executions = ram_execs + [r for r in storage_execs if str(r.get("trade_id")) not in seen_ids]
+        executions = executions[:50]
+
+        rep = generate_report(self.settings)
+        locked_pnl = sum(
+            float(e.get("expected_locked_profit_usd") or 0.0)
+            for e in executions
+            if e.get("status") == "BOTH_FILLED" and e.get("mode") == "LIVE"
+        )
+        dry_pnl = sum(
+            float(e.get("expected_locked_profit_usd") or 0.0)
+            for e in executions
+            if e.get("status") == "BOTH_FILLED" and e.get("mode") == "DRY_RUN"
+        )
+
+        return {
+            "ts": time.time(),
+            "status": {
+                "mode": "LIVE TRADING" if self.executor.is_live_active else "DRY RUN",
+                "dry_run": self.settings.dry_run,
+                "live_trading_enabled": self.settings.live_trading_enabled,
+                "kill_switch_engaged": self.executor.kill_switch_engaged,
+                "geoblock": geo_label,
+                "geoblock_country": self.executor.geoblock_info.get("country", ""),
+                "poly_usdc": self.balances.get("poly_usdc"),
+                "sx_usdc": self.balances.get("sx_usdc"),
+                "poly_ready": self.scanner._venue_ready.get("polymarket", False),
+                "sx_ready": self.scanner._venue_ready.get("sxbet", False),
+                "ticks_evaluated": snap_counts["ticks_evaluated"],
+                "ticks_stale_skipped": snap_counts["ticks_stale_skipped"],
+                "max_stake_per_leg_usd": self.settings.max_stake_per_leg_usd,
+            },
+            "markets": markets,
+            "executions": executions,
+            "analytics": {
+                "active_matched_pairs": rep.active_matched_pairs,
+                "total_logged_windows": rep.total_logged_windows,
+                "net_positive_windows": rep.net_positive_windows,
+                "windows_ge_500ms": rep.windows_ge_500ms,
+                "windows_lt_200ms": rep.windows_lt_200ms,
+                "avg_lifespan_ms": rep.duration_median_ms,
+                "peak_net_roi_pct": rep.peak_net_roi_pct,
+                "cumulative_live_pnl_usd": locked_pnl,
+                "cumulative_dry_pnl_usd": dry_pnl,
+            },
+        }
+
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Polymarket × SX Bet Arbitrage Console</title>
+  <style>
+    :root {
+      --bg: #0b0f17; --card: #121826; --border: #1f293d; --text: #e5edf8;
+      --muted: #8b9bb4; --green: #10b981; --red: #ef4444; --amber: #f59e0b; --blue: #3b82f6;
+    }
+    * { box-sizing: border-box; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 16px 20px; }
+    .topbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+              background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; }
+    .pills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .pill { padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1a2335; border: 1px solid var(--border); }
+    .pill.ok { color: var(--green); border-color: rgba(16,185,129,0.4); }
+    .pill.warn { color: var(--amber); border-color: rgba(245,158,11,0.4); }
+    .pill.bad { color: var(--red); border-color: rgba(239,68,68,0.45); background: rgba(239,68,68,0.12); }
+    button.kill { background: var(--red); color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 700; cursor: pointer; }
+    button.kill.reset { background: var(--amber); color: #111; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+    .kpi .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpi .val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 16px; overflow-x: auto; }
+    .panel-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
+    .panel-head h2 { margin: 0; font-size: 15px; }
+    input.search { background: #0d1320; border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 6px 10px; width: 240px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+    .pos { color: var(--green); font-weight: 600; }
+    .neg { color: var(--muted); }
+    .badge { padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; }
+    .b-ok { background: rgba(16,185,129,0.15); color: var(--green); }
+    .b-warn { background: rgba(245,158,11,0.15); color: var(--amber); }
+    .b-bad { background: rgba(239,68,68,0.15); color: var(--red); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="pills">
+      <strong style="font-size:15px;">Poly × SX Bet Arb Console</strong>
+      <span id="mode-pill" class="pill warn">DRY RUN</span>
+      <span id="geo-pill" class="pill">GEO: UNKNOWN</span>
+      <span id="ws-pill" class="pill">WS: --</span>
+      <span id="bal-pill" class="pill mono">Poly: $-- | SX: $--</span>
+      <span id="tick-pill" class="pill mono">Eval: 0 | Stale: 0</span>
+    </div>
+    <button id="kill-btn" class="kill" onclick="toggleKillSwitch()">ENGAGE KILL SWITCH</button>
+  </div>
+
+  <div class="grid">
+    <div class="kpi"><div class="label">Verified Pairs</div><div id="kpi-pairs" class="val">0</div></div>
+    <div class="kpi"><div class="label">Arb Windows (&ge; 500ms)</div><div id="kpi-wins" class="val">0 (0)</div></div>
+    <div class="kpi"><div class="label">Median Lifespan</div><div id="kpi-life" class="val">N/A</div></div>
+    <div class="kpi"><div class="label">Peak Net ROI</div><div id="kpi-roi" class="val">N/A</div></div>
+    <div class="kpi"><div class="label">Locked Live / Dry P&amp;L</div><div id="kpi-pnl" class="val mono">$0.00 / $0.00</div></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h2>Live 2-Outcome Markets (Sorted by Tightest Effective Cost)</h2>
+      <input id="filter-input" class="search" placeholder="Filter sport, league, or team..." oninput="renderLast()" />
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Event &amp; Kickoff (UTC)</th><th>Sport / Type</th><th>Polymarket Side &amp; Ask</th>
+          <th>SX Bet Side &amp; Odds</th><th>Eff Cost</th><th>Net Margin</th><th>Max Exec</th>
+          <th>$1.50 Eligible?</th><th>Freshness</th>
+        </tr>
+      </thead>
+      <tbody id="markets-body"></tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>Execution &amp; Price Slippage Ledger (Intended vs. Actual)</h2></div>
+    <table>
+      <thead>
+        <tr>
+          <th>Trade / Mode</th><th>Event</th><th>Status</th>
+          <th>Polymarket: Tried &rarr; Filled (Slip)</th>
+          <th>SX Bet: Tried &rarr; Filled (Slip)</th>
+          <th>ROI: Intended &rarr; Realized</th>
+          <th>Exec ms</th><th>Order IDs</th>
+        </tr>
+      </thead>
+      <tbody id="exec-body"></tbody>
+    </table>
+  </div>
+
+<script>
+let lastSnap = null;
+function fmtTs(ts) { return ts ? new Date(ts * 1000).toISOString().slice(5, 16).replace('T', ' ') : '--'; }
+function fmtUsd(v) { return (v === null || v === undefined) ? '--' : '$' + Number(v).toFixed(2); }
+
+async function toggleKillSwitch() {
+  if (!lastSnap) return;
+  const target = !lastSnap.status.kill_switch_engaged;
+  await fetch('/api/kill-switch', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({engaged: target})
+  });
+}
+
+function render(s) {
+  lastSnap = s;
+  const st = s.status;
+  const modeEl = document.getElementById('mode-pill');
+  modeEl.textContent = st.kill_switch_engaged ? 'KILL SWITCH ON' : st.mode;
+  modeEl.className = 'pill ' + (st.kill_switch_engaged ? 'bad' : (st.mode === 'LIVE TRADING' ? 'ok' : 'warn'));
+
+  const geoEl = document.getElementById('geo-pill');
+  geoEl.textContent = 'GEO: ' + st.geoblock + (st.geoblock_country ? ' (' + st.geoblock_country + ')' : '');
+  geoEl.className = 'pill ' + (st.geoblock === 'ALLOWED' ? 'ok' : (st.geoblock === 'BLOCKED' ? 'bad' : 'warn'));
+
+  const wsEl = document.getElementById('ws-pill');
+  wsEl.textContent = `WS Poly:${st.poly_ready ? 'OK' : 'DOWN'} | SX:${st.sx_ready ? 'OK' : 'DOWN'}`;
+  wsEl.className = 'pill ' + (st.poly_ready && st.sx_ready ? 'ok' : 'warn');
+
+  document.getElementById('bal-pill').textContent = `Poly: ${fmtUsd(st.poly_usdc)} | SX: ${fmtUsd(st.sx_usdc)}`;
+  document.getElementById('tick-pill').textContent = `Eval: ${st.ticks_evaluated} | Stale: ${st.ticks_stale_skipped}`;
+
+  const kbtn = document.getElementById('kill-btn');
+  kbtn.textContent = st.kill_switch_engaged ? 'RESET KILL SWITCH' : 'ENGAGE KILL SWITCH';
+  kbtn.className = st.kill_switch_engaged ? 'kill reset' : 'kill';
+
+  const a = s.analytics;
+  document.getElementById('kpi-pairs').textContent = a.active_matched_pairs;
+  document.getElementById('kpi-wins').textContent = `${a.net_positive_windows} (${a.windows_ge_500ms})`;
+  document.getElementById('kpi-life').textContent = a.avg_lifespan_ms != null ? `${a.avg_lifespan_ms.toFixed(1)} ms` : 'N/A';
+  document.getElementById('kpi-roi').textContent = a.peak_net_roi_pct != null ? `${a.peak_net_roi_pct.toFixed(2)}%` : 'N/A';
+  document.getElementById('kpi-pnl').textContent = `$${a.cumulative_live_pnl_usd.toFixed(2)} / $${a.cumulative_dry_pnl_usd.toFixed(2)}`;
+
+  const q = (document.getElementById('filter-input').value || '').toLowerCase();
+  const rows = (s.markets || []).filter(m => !q || `${m.sport} ${m.league} ${m.event_title} ${m.poly_question}`.toLowerCase().includes(q));
+  document.getElementById('markets-body').innerHTML = rows.map(m => {
+    const mCls = m.net_margin_pct > 0 ? 'pos' : 'neg';
+    const elBadge = m.micro_eligible ? '<span class="badge b-ok">YES</span>' : `<span class="badge b-warn" title="${m.micro_reason}">NO</span>`;
+    const frBadge = m.is_non_stale ? '<span class="badge b-ok">SYNC</span>' : `<span class="badge b-warn">SKEW ${m.skew_sec.toFixed(1)}s</span>`;
+    return `<tr>
+      <td><div>${m.event_title}</div><div style="color:var(--muted);font-size:11px;">${fmtTs(m.kickoff_ts)} UTC</div></td>
+      <td>${m.sport} / ${m.league || 'N/A'} (t=${m.sx_market_type})</td>
+      <td class="mono">${m.poly_outcome} @ ${m.poly_ask.toFixed(4)} (${m.poly_size.toFixed(1)}sh)</td>
+      <td class="mono">${m.sx_target_outcome_name} @ ${m.sx_odds.toFixed(4)} ($${m.sx_size.toFixed(2)})</td>
+      <td class="mono">${m.eff_cost.toFixed(4)}</td>
+      <td class="mono ${mCls}">${m.net_margin_pct >= 0 ? '+' : ''}${m.net_margin_pct.toFixed(2)}%</td>
+      <td class="mono">$${m.max_exec_usd.toFixed(2)}</td>
+      <td>${elBadge}</td><td>${frBadge}</td>
+    </tr>`;
+  }).join('');
+
+  document.getElementById('exec-body').innerHTML = (s.executions || []).map(e => {
+    const stCls = e.status === 'BOTH_FILLED' ? 'b-ok' : (e.status === 'UNHEDGED_CRITICAL' || e.status === 'GEOBLOCKED' ? 'b-bad' : 'b-warn');
+    return `<tr>
+      <td class="mono">${e.trade_id} <span class="badge b-warn">${e.mode}</span></td>
+      <td>${e.event_name}</td>
+      <td><span class="badge ${stCls}">${e.status}</span></td>
+      <td class="mono">$${Number(e.intended_poly_price).toFixed(4)} &rarr; $${Number(e.actual_poly_fill_price).toFixed(4)} (${Number(e.poly_slippage_bps).toFixed(1)} bps)</td>
+      <td class="mono">${Number(e.intended_sx_odds).toFixed(4)} &rarr; ${Number(e.actual_sx_fill_odds).toFixed(4)} (${Number(e.sx_slippage_bps).toFixed(1)} bps)</td>
+      <td class="mono">${Number(e.intended_net_margin_pct).toFixed(2)}% &rarr; ${Number(e.actual_net_margin_pct).toFixed(2)}%</td>
+      <td class="mono">${Number(e.total_exec_ms).toFixed(1)}</td>
+      <td class="mono">${e.poly_order_id || '--'} / ${e.sx_order_hash || '--'}</td>
+    </tr>`;
+  }).join('');
+}
+function renderLast() { if (lastSnap) render(lastSnap); }
+
+function connectWs() {
+  const ws = new WebSocket(`ws://${location.host}/ws/live`);
+  ws.onmessage = ev => render(JSON.parse(ev.data));
+  ws.onclose = () => setTimeout(connectWs, 1500);
+}
+fetch('/api/snapshot').then(r => r.json()).then(render);
+connectWs();
+</script>
+</body>
+</html>
+"""
+
+
+def create_dashboard_app(state: DashboardState) -> FastAPI:
+    """Create the local FastAPI dashboard app bound to ``state``."""
+    app = FastAPI(title="Polymarket x SX Bet Arbitrage Dashboard")
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index() -> HTMLResponse:
+        return HTMLResponse(DASHBOARD_HTML)
+
+    @app.get("/api/snapshot")
+    async def api_snapshot() -> JSONResponse:
+        await state.refresh_balances()
+        return JSONResponse(state.build_snapshot())
+
+    @app.post("/api/kill-switch")
+    async def api_kill_switch(req: KillSwitchRequest) -> JSONResponse:
+        state.executor.set_kill_switch(req.engaged, reason="dashboard_toggle")
+        return JSONResponse({"kill_switch_engaged": state.executor.kill_switch_engaged})
+
+    @app.websocket("/ws/live")
+    async def ws_live(websocket: WebSocket) -> None:
+        await websocket.accept()
+        try:
+            while True:
+                await state.refresh_balances()
+                await websocket.send_json(state.build_snapshot())
+                await asyncio.sleep(1.0)
+        except WebSocketDisconnect:
+            return
+        except Exception:
+            return
+
+    return app

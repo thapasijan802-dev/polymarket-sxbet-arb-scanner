@@ -331,6 +331,40 @@ async def init_sqlite_db(db_path: Path) -> None:
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS executions (
+                trade_id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                match_key TEXT NOT NULL,
+                event_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                trigger_ts_ms INTEGER NOT NULL,
+                leg1_ack_ts_ms INTEGER NOT NULL,
+                leg2_ack_ts_ms INTEGER NOT NULL,
+                total_exec_ms REAL NOT NULL,
+                poly_side TEXT NOT NULL,
+                intended_poly_price REAL NOT NULL,
+                actual_poly_fill_price REAL NOT NULL,
+                poly_slippage_bps REAL NOT NULL,
+                poly_shares_filled REAL NOT NULL,
+                poly_usd_spent REAL NOT NULL,
+                poly_order_id TEXT NOT NULL,
+                sx_side INTEGER NOT NULL,
+                intended_sx_odds REAL NOT NULL,
+                actual_sx_fill_odds REAL NOT NULL,
+                sx_slippage_bps REAL NOT NULL,
+                sx_stake_usd REAL NOT NULL,
+                sx_order_hash TEXT NOT NULL,
+                intended_eff_cost REAL NOT NULL,
+                actual_eff_cost REAL NOT NULL,
+                intended_net_margin_pct REAL NOT NULL,
+                actual_net_margin_pct REAL NOT NULL,
+                expected_locked_profit_usd REAL NOT NULL,
+                notes TEXT NOT NULL
+            )
+            """
+        )
         await db.commit()
 
 

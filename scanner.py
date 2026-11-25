@@ -8,12 +8,13 @@ import csv
 from dataclasses import dataclass
 import logging
 import time
+from typing import Any
 
 import aiosqlite
 import httpx
 
 from config import Settings
-from executor import TradeExecutor
+from executor import TradeExecutor, size_micro_bankroll_trade
 from math_engine import evaluate_arb_fast
 from models import ArbEvent, MatchedPair
 from venues.polymarket import PolymarketClient
@@ -296,9 +297,22 @@ class ArbScanner:
             logger.info(msg)
             self._enqueue_alert(msg)
 
-            if self.executor is not None and not self.settings.dry_run:
-                # Phase 2 hook (strictly skipped in Phase 1 DRY_RUN=True)
-                asyncio.create_task(self.executor.on_arb_signal(pair, res))
+            if self.executor is not None:
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+                if loop is not None:
+                    loop.create_task(
+                        self.executor.on_arb_signal(
+                            pair,
+                            res,
+                            p_poly=p_poly,
+                            poly_size_shares=poly_size,
+                            o_sx=o_sx,
+                            sx_size_usd=sx_size,
+                        )
+                    )
         else:
             if res.net_roi > win.peak_net_roi:
                 win.peak_net_roi = res.net_roi
@@ -521,6 +535,148 @@ class ArbScanner:
             "ticks_stale_skipped": ticks_stale,
             "top_spreads": top3,
         }
+
+    def peek_counters(self) -> dict[str, int]:
+        """Return current tick counters without resetting them (for dashboard polling)."""
+        return {
+            "ticks_evaluated": self._ticks_evaluated,
+            "ticks_stale_skipped": self._ticks_stale_skipped,
+        }
+
+    def get_dashboard_markets_snapshot(self, now_ts: float | None = None) -> list[dict[str, Any]]:
+        """Return all active matched pairs with live spread & $1.50 micro-bankroll eligibility."""
+        ts = now_ts if now_ts is not None else time.time()
+        stale_diff_limit = self.settings.stale_tick_max_diff_sec
+        hb_timeout = self.settings.heartbeat_timeout_sec
+        rows: list[tuple[tuple[int, float, float], dict[str, Any]]] = []
+
+        for mk, pair in self._pairs.items():
+            entry = self.LIVE_BOOK.get(mk)
+            if not entry:
+                rows.append(
+                    (
+                        (1, 999.0, pair.kickoff_ts),
+                        {
+                            "match_key": mk,
+                            "sport": pair.sport,
+                            "league": pair.league,
+                            "event_title": pair.event_title,
+                            "kickoff_ts": pair.kickoff_ts,
+                            "sx_market_type": pair.sx_market_type,
+                            "poly_question": pair.poly_question,
+                            "poly_outcome": pair.poly_outcome,
+                            "poly_ask": 0.0,
+                            "poly_size": 0.0,
+                            "sx_target_outcome_name": pair.sx_target_outcome_name,
+                            "sx_odds": 0.0,
+                            "sx_size": 0.0,
+                            "eff_cost": 0.0,
+                            "net_margin_pct": 0.0,
+                            "max_exec_usd": 0.0,
+                            "micro_eligible": False,
+                            "micro_reason": "No book quotes yet",
+                            "is_non_stale": False,
+                            "skew_sec": 0.0,
+                        },
+                    )
+                )
+                continue
+
+            poly_ts = entry["poly_ts"]
+            sx_ts = entry["sx_ts"]
+            p_poly = entry["poly_ask"]
+            poly_size = entry["poly_size"]
+            o_sx = entry["sx_odds"]
+            sx_size = entry["sx_size"]
+
+            if poly_ts <= 0.0 or sx_ts <= 0.0 or p_poly <= 0.0 or o_sx <= 1.0:
+                rows.append(
+                    (
+                        (1, 998.0, pair.kickoff_ts),
+                        {
+                            "match_key": mk,
+                            "sport": pair.sport,
+                            "league": pair.league,
+                            "event_title": pair.event_title,
+                            "kickoff_ts": pair.kickoff_ts,
+                            "sx_market_type": pair.sx_market_type,
+                            "poly_question": pair.poly_question,
+                            "poly_outcome": pair.poly_outcome,
+                            "poly_ask": p_poly,
+                            "poly_size": poly_size,
+                            "sx_target_outcome_name": pair.sx_target_outcome_name,
+                            "sx_odds": o_sx,
+                            "sx_size": sx_size,
+                            "eff_cost": 0.0,
+                            "net_margin_pct": 0.0,
+                            "max_exec_usd": 0.0,
+                            "micro_eligible": False,
+                            "micro_reason": "Waiting for two-sided quote",
+                            "is_non_stale": False,
+                            "skew_sec": 0.0,
+                        },
+                    )
+                )
+                continue
+
+            skew_sec = abs(poly_ts - sx_ts)
+            is_non_stale = (
+                skew_sec <= stale_diff_limit
+                and (ts - poly_ts) <= hb_timeout
+                and (ts - sx_ts) <= hb_timeout
+            )
+            res = evaluate_arb_fast(
+                p_poly=p_poly,
+                poly_size_shares=poly_size,
+                o_sx=o_sx,
+                sx_size_usd=sx_size,
+                poly_fee_rate=self.settings.poly_fee_rate,
+                sx_win_fee=self.settings.sx_win_fee,
+                min_net_margin=self.settings.min_net_margin,
+                max_cap_usd=self.settings.max_cap_usd,
+            )
+            min_shares, tick_size = self.poly_client.get_token_constraints(pair.poly_token_id)
+            plan = size_micro_bankroll_trade(
+                p_poly=p_poly,
+                poly_size_shares=poly_size,
+                o_sx=o_sx,
+                sx_size_usd=sx_size,
+                res=res,
+                max_stake_per_leg_usd=self.settings.max_stake_per_leg_usd,
+                poly_min_order_size=min_shares,
+                poly_tick_size=tick_size,
+                max_slippage_bps=self.settings.max_slippage_bps,
+            )
+            rows.append(
+                (
+                    (0, res.p_total, pair.kickoff_ts),
+                    {
+                        "match_key": mk,
+                        "sport": pair.sport,
+                        "league": pair.league,
+                        "event_title": pair.event_title,
+                        "kickoff_ts": pair.kickoff_ts,
+                        "sx_market_type": pair.sx_market_type,
+                        "poly_question": pair.poly_question,
+                        "poly_outcome": pair.poly_outcome,
+                        "poly_ask": p_poly,
+                        "poly_size": poly_size,
+                        "sx_target_outcome_name": pair.sx_target_outcome_name,
+                        "sx_odds": o_sx,
+                        "sx_size": sx_size,
+                        "eff_cost": res.p_total,
+                        "net_margin_pct": res.net_margin * 100.0,
+                        "max_exec_usd": res.max_exec_usd,
+                        "micro_eligible": plan.eligible,
+                        "micro_reason": plan.reason,
+                        "is_non_stale": is_non_stale,
+                        "skew_sec": skew_sec,
+                    },
+                )
+            )
+
+        rows.sort(key=lambda item: item[0])
+        return [row for _, row in rows]
 
     def log_telemetry_snapshot(self, now_ts: float | None = None) -> dict[str, object]:
         """Log concise 30-second scanner health & top-3 closest spreads."""

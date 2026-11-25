@@ -123,3 +123,48 @@ class GeminiMatchResponse(BaseModel):
         description="Match confidence from 0.0 to 1.0. Must be >= 0.95 only when teams, start time, line, gender, and settlement rules unambiguously align.",
     )
     reasoning: str = Field(description="Brief justification for the decision.")
+
+
+class ExecutionRecord(BaseModel):
+    """Audit row for every attempted arbitrage trade (DRY_RUN or LIVE), persisted to CSV & SQLite."""
+
+    trade_id: str
+    mode: Literal["LIVE", "DRY_RUN"]
+    match_key: str
+    event_name: str
+    status: Literal[
+        "BOTH_FILLED",
+        "LEG1_MISSED_SAFE",
+        "UNHEDGED_CRITICAL",
+        "SKIP_MIN_SIZE_OR_BUDGET",
+        "GEOBLOCKED",
+    ]
+    trigger_ts_ms: int
+    leg1_ack_ts_ms: int = 0
+    leg2_ack_ts_ms: int = 0
+    total_exec_ms: float = 0.0
+
+    # Polymarket price audit
+    poly_side: str = ""
+    intended_poly_price: float = 0.0
+    actual_poly_fill_price: float = 0.0
+    poly_slippage_bps: float = 0.0
+    poly_shares_filled: float = 0.0
+    poly_usd_spent: float = 0.0
+    poly_order_id: str = ""
+
+    # SX Bet price audit
+    sx_side: int = 1
+    intended_sx_odds: float = 0.0
+    actual_sx_fill_odds: float = 0.0
+    sx_slippage_bps: float = 0.0
+    sx_stake_usd: float = 0.0
+    sx_order_hash: str = ""
+
+    # P&L audit
+    intended_eff_cost: float = 0.0
+    actual_eff_cost: float = 0.0
+    intended_net_margin_pct: float = 0.0
+    actual_net_margin_pct: float = 0.0
+    expected_locked_profit_usd: float = 0.0
+    notes: str = ""

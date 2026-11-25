@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
 import signal
 import sys
 
 from config import Settings, get_settings
-from executor import TradeExecutor
+from dashboard import DashboardState, create_dashboard_app
+from executor import ArbExecutor
 from matcher import HybridMatcher
 from scanner import ArbScanner
 from venues.polymarket import PolymarketClient
@@ -52,7 +54,7 @@ async def _matcher_loop(
             pass
 
         try:
-            pairs = await matcher.run_once()
+            pairs = await matcher.run_once(drain=False)
             scanner.update_pairs(pairs)
         except asyncio.CancelledError:
             raise
@@ -60,19 +62,62 @@ async def _matcher_loop(
             logging.getLogger(__name__).exception("Periodic matcher cycle failed: %s", exc)
 
 
-async def run_engine(settings: Settings) -> None:
-    logger = logging.getLogger("arb_scanner.main")
-    if not settings.dry_run:
-        raise RuntimeError("Phase 1 strict constraint: DRY_RUN must be True.")
+async def _dashboard_loop(
+    settings: Settings,
+    scanner: ArbScanner,
+    executor: ArbExecutor,
+    stop_event: asyncio.Event,
+) -> None:
+    """Run local FastAPI dashboard on 127.0.0.1:8000 off the scanner hot path."""
+    import uvicorn
 
-    logger.info(
-        "Starting 2-Way Sports Arb Scanner | DRY_RUN=%s | poly_fee=%.4f | sx_win_fee=%.4f | min_margin=%.4f | max_cap=$%.2f",
-        settings.dry_run,
-        settings.poly_fee_rate,
-        settings.sx_win_fee,
-        settings.min_net_margin,
-        settings.max_cap_usd,
+    state = DashboardState(settings, scanner, executor)
+    app = create_dashboard_app(state)
+    config = uvicorn.Config(
+        app,
+        host=settings.dashboard_host,
+        port=settings.dashboard_port,
+        log_level="warning",
+        access_log=False,
     )
+    server = uvicorn.Server(config)
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+    async def _watch_stop() -> None:
+        await stop_event.wait()
+        server.should_exit = True
+
+    watcher = asyncio.create_task(_watch_stop())
+    try:
+        await server.serve()
+    finally:
+        watcher.cancel()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            pass
+
+
+async def run_engine(
+    settings: Settings,
+    *,
+    live_flag: bool = False,
+    enable_dashboard: bool = True,
+    drain_init: bool = False,
+) -> None:
+    logger = logging.getLogger("arb_scanner.main")
+
+    # Dual-key live execution safety gate: requires BOTH LIVE_TRADING_ENABLED=True AND --live CLI flag
+    if live_flag:
+        if not settings.live_trading_enabled:
+            logger.warning("--live flag ignored because LIVE_TRADING_ENABLED=False in .env; forcing DRY_RUN=True")
+            settings.dry_run = True
+        else:
+            settings.dry_run = False
+    else:
+        if not settings.dry_run:
+            logger.warning("Running without --live CLI flag -> forcing DRY_RUN=True")
+        settings.dry_run = True
 
     poly_client = PolymarketClient(
         gamma_url=settings.poly_gamma_api_url,
@@ -85,9 +130,23 @@ async def run_engine(settings: Settings) -> None:
         ws_url=settings.sx_ws_url,
         api_key=settings.sx_api_key,
     )
-    executor = TradeExecutor(settings)
+    executor = ArbExecutor(settings, poly_constraints_fn=poly_client.get_token_constraints)
     matcher = HybridMatcher(settings, poly_client, sx_client)
     scanner = ArbScanner(settings, poly_client, sx_client, executor=executor)
+
+    geo = await executor.verify_geoblock_guard()
+    logger.info("Polymarket geoblock check: %s", geo)
+    if executor.geoblocked and (not settings.dry_run or settings.live_trading_enabled):
+        logger.critical("GEOBLOCKED_ABORT | Polymarket geoblock active; forcing DRY_RUN=True")
+        settings.dry_run = True
+
+    logger.info(
+        "Starting 2-Way Sports Arb Engine | MODE=%s | max_stake_per_leg=$%.2f | min_margin=%.4f | dashboard=%s",
+        "LIVE" if executor.is_live_active else "DRY_RUN",
+        settings.max_stake_per_leg_usd,
+        settings.min_net_margin,
+        f"http://{settings.dashboard_host}:{settings.dashboard_port}" if enable_dashboard else "disabled",
+    )
 
     stop_event = asyncio.Event()
 
@@ -108,33 +167,51 @@ async def run_engine(settings: Settings) -> None:
     try:
         # Seed from SQLite/JSON immediately so scanner starts without delay; run matcher if cache empty
         cached_pairs = await matcher.load_active_pairs()
-        if cached_pairs:
+        if cached_pairs and not drain_init:
             scanner.update_pairs(cached_pairs)
             logger.info("Loaded %d cached verified pairs from storage; starting scanner immediately", len(cached_pairs))
         else:
             try:
-                initial_pairs = await matcher.run_once()
+                initial_pairs = await matcher.run_once(drain=drain_init)
                 scanner.update_pairs(initial_pairs)
             except Exception as exc:
                 logger.warning("Initial matcher discovery failed: %s", exc)
+                if cached_pairs:
+                    scanner.update_pairs(cached_pairs)
 
-        await asyncio.gather(
+        tasks = [
             scanner.run(stop_event),
             _matcher_loop(matcher, scanner, settings.matcher_interval_sec, stop_event),
-        )
+        ]
+        if enable_dashboard:
+            tasks.append(_dashboard_loop(settings, scanner, executor, stop_event))
+        await asyncio.gather(*tasks)
     finally:
         scanner.flush_open_arbs()
-        await asyncio.gather(poly_client.close(), sx_client.close(), return_exceptions=True)
+        await asyncio.gather(executor.close(), poly_client.close(), sx_client.close(), return_exceptions=True)
         logger.info("Shutdown complete.")
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Polymarket x SX Bet 2-Way Sports Arbitrage Scanner & Executor")
+    parser.add_argument("--live", action="store_true", help="Enable live FOK execution (also requires LIVE_TRADING_ENABLED=True in .env).")
+    parser.add_argument("--no-dashboard", action="store_true", help="Disable the local FastAPI dashboard on 127.0.0.1:8000.")
+    parser.add_argument("--drain-init", action="store_true", help="Drain all uncached Gemini candidate pairs on startup before streaming.")
+    args = parser.parse_args()
+
     settings = get_settings()
     _configure_logging(settings.log_level)
     loop_impl = _install_fast_event_loop()
     logging.getLogger("arb_scanner.main").info("Event loop backend: %s", loop_impl)
     try:
-        asyncio.run(run_engine(settings))
+        asyncio.run(
+            run_engine(
+                settings,
+                live_flag=args.live,
+                enable_dashboard=not args.no_dashboard,
+                drain_init=args.drain_init,
+            )
+        )
     except KeyboardInterrupt:
         pass
 
