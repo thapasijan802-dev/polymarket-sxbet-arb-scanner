@@ -11,14 +11,141 @@ from typing import Any
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
+import httpx
 from pydantic import BaseModel
 
 from config import Settings
 from executor import ArbExecutor
 from report import generate_report
 from scanner import ArbScanner
+from venues.polymarket import PUSD_CONTRACT_ADDRESS
 
 logger = logging.getLogger(__name__)
+
+TRANSFER_TOPIC0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+POLYGON_LOGS_RPC_URL = "https://polygon-bor-rpc.publicnode.com"
+SX_ROLLUP_RPC_URL = "https://rpc-rollup.sx.technology"
+SX_ROLLUP_USDC_CONTRACT = "0x6629Ce1Cf35Cc1329ebB4F63202F3f197b3F050B"
+
+
+async def fetch_erc20_transfer_history(
+    http_client: httpx.AsyncClient,
+    *,
+    rpc_url: str,
+    token_address: str,
+    watch_addresses: list[str],
+    venue: str,
+    symbol: str,
+    explorer_base: str,
+    lookback_blocks: int = 47500,
+    chunk_size: int = 9500,
+    block_time_sec: float = 2.0,
+) -> list[dict[str, Any]]:
+    """Query recent ERC-20 ``Transfer`` logs (deposits & withdrawals) via JSON-RPC ``eth_getLogs``."""
+    clean_addrs = [
+        a.strip().lower()
+        for a in dict.fromkeys(watch_addresses)
+        if a and a.strip().startswith("0x") and len(a.strip()) == 42
+    ]
+    if not clean_addrs:
+        return []
+
+    padded_addrs = ["0x" + ("0" * 24) + a[2:] for a in clean_addrs]
+    pad_to_addr = {p: a for p, a in zip(padded_addrs, clean_addrs)}
+
+    blk_resp = await http_client.post(
+        rpc_url, json={"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []}
+    )
+    blk_resp.raise_for_status()
+    latest_blk = int(blk_resp.json()["result"], 16)
+    start_blk = max(0, latest_blk - lookback_blocks)
+    chunks = [
+        (b, min(latest_blk, b + chunk_size - 1))
+        for b in range(start_blk, latest_blk + 1, chunk_size)
+    ]
+
+    async def _query_chunk(from_b: int, to_b: int, direction: str) -> list[tuple[str, dict[str, Any]]]:
+        topics = (
+            [TRANSFER_TOPIC0, None, padded_addrs]
+            if direction == "DEPOSIT"
+            else [TRANSFER_TOPIC0, padded_addrs]
+        )
+        try:
+            r = await http_client.post(
+                rpc_url,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "eth_getLogs",
+                    "params": [
+                        {
+                            "fromBlock": hex(from_b),
+                            "toBlock": hex(to_b),
+                            "address": token_address,
+                            "topics": topics,
+                        }
+                    ],
+                },
+            )
+            logs = r.json().get("result") or []
+            return [(direction, lg) for lg in logs if isinstance(lg, dict)]
+        except Exception:
+            return []
+
+    coros = [
+        _query_chunk(fb, tb, direction)
+        for fb, tb in chunks
+        for direction in ("DEPOSIT", "WITHDRAWAL")
+    ]
+    chunk_results = await asyncio.gather(*coros)
+    raw_events = [item for sub in chunk_results for item in sub]
+    if not raw_events:
+        return []
+
+    unique_blocks = sorted({str(lg.get("blockNumber")) for _, lg in raw_events if lg.get("blockNumber")})
+    block_ts: dict[str, float] = {}
+
+    async def _fetch_blk_ts(blk_hex: str) -> None:
+        try:
+            br = await http_client.post(
+                rpc_url,
+                json={"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": [blk_hex, False]},
+            )
+            ts_hex = ((br.json().get("result")) or {}).get("timestamp")
+            if isinstance(ts_hex, str):
+                block_ts[blk_hex] = float(int(ts_hex, 16))
+        except Exception:
+            pass
+
+    await asyncio.gather(*(_fetch_blk_ts(bh) for bh in unique_blocks))
+
+    now = time.time()
+    dedup: dict[tuple[str, str], dict[str, Any]] = {}
+    for direction, lg in raw_events:
+        tx_hash = str(lg.get("transactionHash") or "")
+        log_idx = str(lg.get("logIndex") or "0")
+        blk_hex = str(lg.get("blockNumber") or "0x0")
+        blk_num = int(blk_hex, 16)
+        topics = lg.get("topics") or []
+        matched_topic = str(topics[2] if direction == "DEPOSIT" and len(topics) > 2 else topics[1] if len(topics) > 1 else "").lower()
+        wallet_addr = pad_to_addr.get(matched_topic, clean_addrs[0])
+        amount = int(str(lg.get("data") or "0x0"), 16) / 1e6
+        ts = block_ts.get(blk_hex, now - max(0, latest_blk - blk_num) * block_time_sec)
+        dedup[(tx_hash, log_idx)] = {
+            "venue": venue,
+            "symbol": symbol,
+            "direction": direction,
+            "amount_usd": amount,
+            "address": wallet_addr,
+            "ts": ts,
+            "tx_hash": tx_hash,
+            "explorer_url": f"{explorer_base}{tx_hash}" if tx_hash else "",
+            "block_number": blk_num,
+        }
+
+    events = list(dedup.values())
+    events.sort(key=lambda item: (item["ts"], item["block_number"]), reverse=True)
+    return events
 
 
 class KillSwitchRequest(BaseModel):
@@ -60,6 +187,59 @@ class DashboardState:
         self.executor = executor
         self.balances: dict[str, float | None] = {"poly_usdc": None, "sx_usdc": None}
         self._last_balance_refresh: float = 0.0
+        self.sx_wallet: str = ""
+        self.transfers: list[dict[str, Any]] = []
+        self._last_transfer_refresh: float = 0.0
+
+    async def refresh_transfers(self) -> list[dict[str, Any]]:
+        """Refresh recent Polygon pUSD & SX Rollup USDC deposits/withdrawals (cached 60s)."""
+        now = time.time()
+        if (now - self._last_transfer_refresh) < 60.0:
+            return self.transfers
+        self._last_transfer_refresh = now
+
+        poly_addrs = [a for a in (self.settings.poly_funder_address,) if a]
+        sx_addrs = [a for a in (self.settings.sx_safe_address, self.sx_wallet) if a]
+
+        async def _safe_poly() -> list[dict[str, Any]]:
+            try:
+                return await fetch_erc20_transfer_history(
+                    self.executor.http,
+                    rpc_url=POLYGON_LOGS_RPC_URL,
+                    token_address=PUSD_CONTRACT_ADDRESS,
+                    watch_addresses=poly_addrs,
+                    venue="Polymarket",
+                    symbol="pUSD",
+                    explorer_base="https://polygonscan.com/tx/",
+                    lookback_blocks=47500,
+                    chunk_size=9500,
+                    block_time_sec=2.0,
+                )
+            except Exception:
+                return []
+
+        async def _safe_sx() -> list[dict[str, Any]]:
+            try:
+                return await fetch_erc20_transfer_history(
+                    self.executor.http,
+                    rpc_url=SX_ROLLUP_RPC_URL,
+                    token_address=SX_ROLLUP_USDC_CONTRACT,
+                    watch_addresses=sx_addrs,
+                    venue="SX Bet",
+                    symbol="USDC",
+                    explorer_base="https://explorerl2.sx.technology/tx/",
+                    lookback_blocks=200000,
+                    chunk_size=200000,
+                    block_time_sec=2.0,
+                )
+            except Exception:
+                return []
+
+        poly_ev, sx_ev = await asyncio.gather(_safe_poly(), _safe_sx())
+        merged = poly_ev + sx_ev
+        merged.sort(key=lambda item: (item["ts"], item["block_number"]), reverse=True)
+        self.transfers = merged[:25]
+        return self.transfers
 
     async def refresh_balances(self) -> dict[str, float | None]:
         """Refresh USDC balances off the hot path (cached 30s)."""
@@ -76,6 +256,10 @@ class DashboardState:
                 )
                 if resp.status_code == 200:
                     bals = (resp.json().get("data") or {}).get("balances") or []
+                    for b in bals:
+                        if isinstance(b, dict) and b.get("wallet"):
+                            self.sx_wallet = str(b["wallet"])
+                            break
                     self.balances["sx_usdc"] = sum(
                         max(0.0, (float(b.get("availableAmount") or 0) + float(b.get("pendingAvailableAmount") or 0)) / 1e6)
                         for b in bals
@@ -102,6 +286,7 @@ class DashboardState:
             except Exception:
                 pass
 
+        await self.refresh_transfers()
         return self.balances
 
     def build_snapshot(self) -> dict[str, Any]:
@@ -154,6 +339,12 @@ class DashboardState:
             },
             "markets": markets,
             "executions": executions,
+            "transfers": self.transfers,
+            "wallets": {
+                "poly_funder": self.settings.poly_funder_address,
+                "sx_safe": self.settings.sx_safe_address,
+                "sx_proxy": self.sx_wallet,
+            },
             "analytics": {
                 "active_matched_pairs": rep.active_matched_pairs,
                 "total_logged_windows": rep.total_logged_windows,
@@ -264,6 +455,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </table>
   </div>
 
+  <div class="panel">
+    <div class="panel-head">
+      <h2>On-Chain Deposits &amp; Withdrawals (Polygon pUSD &amp; SX Rollup USDC)</h2>
+      <span id="wallets-note" class="mono" style="color:var(--muted);"></span>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Time (UTC)</th><th>Venue / Token</th><th>Type</th>
+          <th>Amount</th><th>Wallet</th><th>Tx Hash</th>
+        </tr>
+      </thead>
+      <tbody id="transfers-body"></tbody>
+    </table>
+  </div>
+
 <script>
 let lastSnap = null;
 function fmtTs(ts) { return ts ? new Date(ts * 1000).toISOString().slice(5, 16).replace('T', ' ') : '--'; }
@@ -338,6 +545,23 @@ function render(s) {
       <td class="mono">${e.poly_order_id || '--'} / ${e.sx_order_hash || '--'}</td>
     </tr>`;
   }).join('');
+
+  const w = s.wallets || {};
+  document.getElementById('wallets-note').textContent = `Poly: ${(w.poly_funder || '--').slice(0,10)} | SX Safe: ${(w.sx_safe || '--').slice(0,10)}`;
+  const trows = s.transfers || [];
+  document.getElementById('transfers-body').innerHTML = trows.length ? trows.map(t => {
+    const tCls = t.direction === 'DEPOSIT' ? 'b-ok' : 'b-bad';
+    const shortTx = t.tx_hash ? `${t.tx_hash.slice(0,10)}...${t.tx_hash.slice(-6)}` : '--';
+    const txCell = t.explorer_url ? `<a href="${t.explorer_url}" target="_blank" style="color:var(--blue);">${shortTx}</a>` : shortTx;
+    return `<tr>
+      <td class="mono">${fmtTs(t.ts)} UTC</td>
+      <td>${t.venue} (${t.symbol})</td>
+      <td><span class="badge ${tCls}">${t.direction}</span></td>
+      <td class="mono">$${Number(t.amount_usd).toFixed(4)}</td>
+      <td class="mono">${t.address.slice(0,10)}...${t.address.slice(-4)}</td>
+      <td class="mono">${txCell}</td>
+    </tr>`;
+  }).join('') : '<tr><td colspan="6" style="color:var(--muted);">No recent pUSD / SX Rollup transfers in lookback window</td></tr>';
 }
 function renderLast() { if (lastSnap) render(lastSnap); }
 

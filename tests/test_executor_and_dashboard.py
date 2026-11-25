@@ -423,3 +423,63 @@ def test_clob_collateral_falls_back_to_sig3_and_pusd_rpc() -> None:
         )
     assert res2["balance_usd"] == pytest.approx(1.59)
     assert res2["source"] == "polygon_pusd_rpc"
+
+
+def test_erc20_transfer_history_and_dashboard_panel(tmp_path: Path) -> None:
+    from dashboard import TRANSFER_TOPIC0, fetch_erc20_transfer_history
+
+    addr = "0xBAb0c786554163DA914dd2C360BA0fE10B179d7e"
+    padded = "0x" + ("0" * 24) + addr[2:].lower()
+    other = "0x" + ("0" * 24) + ("11" * 20)
+
+    def _rpc_handler(request: httpx.Request) -> httpx.Response:
+        import json as _json
+
+        payload = _json.loads(request.content.decode("utf-8"))
+        method = payload.get("method")
+        if method == "eth_blockNumber":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": hex(100_000)})
+        if method == "eth_getLogs":
+            topics = payload["params"][0]["topics"]
+            if len(topics) == 3 and topics[2] == [padded]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": [
+                            {
+                                "blockNumber": hex(99_990),
+                                "transactionHash": "0xdep123",
+                                "logIndex": "0x0",
+                                "topics": [TRANSFER_TOPIC0, other, padded],
+                                "data": hex(1_500_000),
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": []})
+        if method == "eth_getBlockByNumber":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"timestamp": hex(1_795_600_000)}})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": None})
+
+    async def _check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_rpc_handler)) as client:
+            events = await fetch_erc20_transfer_history(
+                client,
+                rpc_url="https://rpc.example",
+                token_address="0x6629Ce1Cf35Cc1329ebB4F63202F3f197b3F050B",
+                watch_addresses=[addr],
+                venue="SX Bet",
+                symbol="USDC",
+                explorer_base="https://explorerl2.sx.technology/tx/",
+                lookback_blocks=1000,
+                chunk_size=1000,
+            )
+        assert len(events) == 1
+        assert events[0]["direction"] == "DEPOSIT"
+        assert events[0]["amount_usd"] == pytest.approx(1.5)
+        assert events[0]["tx_hash"] == "0xdep123"
+        assert events[0]["ts"] == pytest.approx(1_795_600_000.0)
+
+    asyncio.run(_check())
