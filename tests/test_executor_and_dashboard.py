@@ -22,8 +22,8 @@ from executor import ArbExecutor, size_micro_bankroll_trade
 from math_engine import evaluate_arb_fast
 from models import MatchedPair
 from scanner import ArbScanner
-from venues.polymarket import PolymarketClient
-from venues.sxbet import SXBetClient
+from venues.polymarket import PolymarketClient, PolymarketMarket
+from venues.sxbet import SXBetClient, SXBetMarket
 
 
 def _sample_pair() -> MatchedPair:
@@ -296,3 +296,71 @@ def test_dashboard_endpoints_snapshot_and_kill_switch(tmp_path: Path) -> None:
         assert executor.kill_switch_engaged is True
 
     asyncio.run(executor.close())
+
+
+def test_matcher_prioritizes_soonest_kickoff_first() -> None:
+    from matcher import HybridMatcher
+
+    now = 1_800_000_000.0
+    p_later = PolymarketMarket(
+        event_id="e_later",
+        event_title="Lakers vs Celtics",
+        event_slug="nba-lal-bos-later",
+        sport_tags=["Basketball", "NBA"],
+        market_id="pm_later",
+        condition_id="0x2",
+        question="Lakers vs Celtics",
+        group_item_title="",
+        outcomes=["Lakers", "Celtics"],
+        clob_token_ids=["t3", "t4"],
+        outcome_prices=[0.5, 0.5],
+        kickoff_ts=now + 72 * 3600,
+        neg_risk=False,
+    )
+    p_soon = PolymarketMarket(
+        event_id="e_soon",
+        event_title="Lakers vs Celtics",
+        event_slug="nba-lal-bos-soon",
+        sport_tags=["Basketball", "NBA"],
+        market_id="pm_soon",
+        condition_id="0x1",
+        question="Lakers vs Celtics",
+        group_item_title="",
+        outcomes=["Lakers", "Celtics"],
+        clob_token_ids=["t1", "t2"],
+        outcome_prices=[0.5, 0.5],
+        kickoff_ts=now + 1800,
+        neg_risk=False,
+    )
+    s_later = SXBetMarket(
+        event_id="se_later",
+        market_hash="0xlater",
+        market_type=52,
+        sport_label="Basketball",
+        league_label="NBA",
+        team_one_name="Lakers",
+        team_two_name="Celtics",
+        outcome_one_name="Lakers",
+        outcome_two_name="Celtics",
+        outcome_void_name="",
+        line=None,
+        kickoff_ts=now + 72 * 3600,
+    )
+    s_soon = SXBetMarket(
+        event_id="se_soon",
+        market_hash="0xsoon",
+        market_type=52,
+        sport_label="Basketball",
+        league_label="NBA",
+        team_one_name="Lakers",
+        team_two_name="Celtics",
+        outcome_one_name="Lakers",
+        outcome_two_name="Celtics",
+        outcome_void_name="",
+        line=None,
+        kickoff_ts=now + 1800,
+    )
+
+    matcher = HybridMatcher(Settings(), PolymarketClient(), SXBetClient())
+    cands = matcher.find_candidate_pairs([p_later, p_soon], [s_later, s_soon], now_ts=now)
+    assert [c[1].market_hash for c in cands] == ["0xsoon", "0xlater"]

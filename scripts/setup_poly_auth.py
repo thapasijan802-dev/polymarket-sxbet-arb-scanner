@@ -118,17 +118,34 @@ def main() -> int:
         )
         raw_bal = float((bal_resp or {}).get("balance") or 0)
         poly_usdc = raw_bal / 1e6 if raw_bal > 100 else raw_bal
-        print(f"Polymarket USDC Balance: ${poly_usdc:.4f}")
+        print(
+            f"Polymarket USDC Balance: ${poly_usdc:.4f} | "
+            f"allowance_count={len(bal_resp.get('allowances') or {}) if isinstance(bal_resp, dict) else 'N/A'}"
+        )
     except Exception as exc:
         print(f"Polymarket USDC Balance: unavailable ({exc})")
 
-    # Check SX Bet USDC balance
+    # Test authenticated CLOB read / order-check & close-only endpoints against clob.polymarket.com
+    try:
+        closed_only = client.get_closed_only_mode()
+        open_orders = client.get_open_orders()
+        api_keys = client.get_api_keys()
+        print(
+            "Polymarket CLOB L2 Auth Check: PASSED | "
+            f"closed_only={closed_only} | open_orders={len(open_orders) if isinstance(open_orders, list) else open_orders} | "
+            f"api_keys_count={len(api_keys.get('apiKeys', api_keys)) if isinstance(api_keys, dict) else len(api_keys) if isinstance(api_keys, list) else 'ok'}"
+        )
+    except Exception as exc:
+        print(f"Polymarket CLOB L2 Auth Check: FAILED ({exc})")
+
+    # Check SX Bet USDC balance & signing key readiness
     try:
         sx_usdc, sx_wallet = fetch_sx_usdc_balance(settings.sx_api_url, settings.sx_api_key)
+        sx_sig_status = "PRESENT" if settings.sx_private_key else "MISSING (required for live SX order signing)"
         if sx_usdc is None:
-            print("SX Bet USDC Balance: skipped (SX_API_KEY not set)")
+            print(f"SX Bet USDC Balance: skipped (SX_API_KEY not set) | SX_PRIVATE_KEY={sx_sig_status}")
         else:
-            print(f"SX Bet USDC Balance: ${sx_usdc:.4f} (proxy={sx_wallet or 'N/A'})")
+            print(f"SX Bet USDC Balance: ${sx_usdc:.4f} (proxy={sx_wallet or 'N/A'}) | SX_PRIVATE_KEY={sx_sig_status}")
     except Exception as exc:
         print(f"SX Bet USDC Balance: unavailable ({exc})")
 

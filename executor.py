@@ -157,8 +157,10 @@ def size_micro_bankroll_trade(
             expected_profit_usd=0.0,
         )
 
-    poly_usd = round(n_max * res.c_poly, 4)
-    sx_usd = round(n_max * res.c_sx, 4)
+    # Target ~$1.00 on both venues (1% cent-rounding buffer) without exceeding max_stake_per_leg_usd
+    n_target = min(n_max, max(n_min, n_min * 1.01))
+    poly_usd = round(n_target * res.c_poly, 4)
+    sx_usd = round(n_target * res.c_sx, 4)
     if poly_usd < POLY_EXCHANGE_MIN_USD - 1e-6 or sx_usd < SX_EXCHANGE_MIN_USD - 1e-6:
         return MicroSizePlan(
             eligible=False,
@@ -177,14 +179,14 @@ def size_micro_bankroll_trade(
     if poly_cap_px < p_poly:
         poly_cap_px = round_price_to_tick(p_poly, poly_tick_size) or p_poly
     sx_min_odds = max(1.001, o_sx * (1.0 - max_slippage_bps / 10_000.0))
-    expected_profit = max(0.0, n_max - (poly_usd + sx_usd))
+    expected_profit = max(0.0, n_target - (poly_usd + sx_usd))
 
     return MicroSizePlan(
         eligible=True,
         reason="OK",
         first_venue=first_venue,
         second_venue=second_venue,
-        payout_shares=n_max,
+        payout_shares=n_target,
         poly_limit_price=poly_cap_px,
         poly_usd_spend=poly_usd,
         sx_min_taker_odds=sx_min_odds,

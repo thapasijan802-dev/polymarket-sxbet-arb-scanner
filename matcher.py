@@ -712,9 +712,22 @@ class HybridMatcher:
                     canon_sport = canonicalize_sport([sx.sport_label, sx.league_label])
                     candidates.append((poly, sx, canon_sport))
 
+        # Prioritize soonest kickoff first (next 24h slate verified before distant future games)
+        candidates.sort(
+            key=lambda item: (
+                min(item[0].kickoff_ts, item[1].kickoff_ts),
+                -_token_overlap_score(item[0], item[1]),
+            )
+        )
         return candidates
 
-    async def run_once(self, *, drain: bool = False, default_batch_cap: int = 20) -> list[MatchedPair]:
+    async def run_once(
+        self,
+        *,
+        drain: bool = False,
+        default_batch_cap: int = 20,
+        max_hours_ahead: float | None = None,
+    ) -> list[MatchedPair]:
         """Execute one full discovery + matching cycle and return all active verified pairs."""
         now_ts = time.time()
         await init_sqlite_db(self.settings.sqlite_db_path)
@@ -736,20 +749,30 @@ class HybridMatcher:
         new_candidates = [
             (p, s, sp) for (p, s, sp) in candidates if f"{p.market_id}:{s.market_hash}" not in decided_ids
         ]
+        if max_hours_ahead is not None and max_hours_ahead > 0:
+            cutoff_ts = now_ts + max_hours_ahead * 3600.0
+            new_candidates = [
+                (p, s, sp) for (p, s, sp) in new_candidates if min(p.kickoff_ts, s.kickoff_ts) <= cutoff_ts
+            ]
+        next_24h_count = sum(
+            1 for (p, s, _) in new_candidates if min(p.kickoff_ts, s.kickoff_ts) <= now_ts + 86400.0
+        )
         total_unseen = len(new_candidates)
         if not drain and total_unseen > default_batch_cap:
             logger.info(
-                "Matcher candidate pairs: %d total in bucket, %d unseen (capping cycle to %d; pass --drain for all)",
+                "Matcher candidate pairs: %d total in bucket, %d unseen (%d in next 24h; capping cycle to %d)",
                 len(candidates),
                 total_unseen,
+                next_24h_count,
                 default_batch_cap,
             )
             batch_candidates = new_candidates[:default_batch_cap]
         else:
             logger.info(
-                "Matcher candidate pairs: %d total in bucket, %d newly discovered (unseen%s)",
+                "Matcher candidate pairs: %d total in bucket, %d newly discovered (%d in next 24h%s)",
                 len(candidates),
                 total_unseen,
+                next_24h_count,
                 ", drain=True" if drain else "",
             )
             batch_candidates = new_candidates
@@ -926,7 +949,9 @@ async def _run_gemini_smoke_test(settings: Settings) -> int:
     return 0
 
 
-async def _run_matcher_once_cli(settings: Settings, *, drain: bool = False) -> int:
+async def _run_matcher_once_cli(
+    settings: Settings, *, drain: bool = False, max_hours_ahead: float | None = None
+) -> int:
     poly = PolymarketClient(
         gamma_url=settings.poly_gamma_api_url,
         clob_url=settings.poly_clob_api_url,
@@ -940,9 +965,9 @@ async def _run_matcher_once_cli(settings: Settings, *, drain: bool = False) -> i
     )
     try:
         matcher = HybridMatcher(settings, poly, sx)
-        pairs = await matcher.run_once(drain=drain)
+        pairs = await matcher.run_once(drain=drain, max_hours_ahead=max_hours_ahead)
         print(f"\nActive verified matched pairs: {len(pairs)}")
-        for idx, p in enumerate(pairs[:5], start=1):
+        for idx, p in enumerate(pairs[:15], start=1):
             print(
                 f"  [{idx}] {p.event_title} | kickoff={int(p.kickoff_ts)} | "
                 f"Poly('{p.poly_question}' -> '{p.poly_outcome}') <-> "
@@ -959,6 +984,7 @@ def main() -> None:
     parser.add_argument("--test-gemini", action="store_true", help="Run a 1-call GeminiMatchResponse smoke test.")
     parser.add_argument("--once", action="store_true", help="Run a single live discovery + matching pass.")
     parser.add_argument("--drain", action="store_true", help="Process all uncached candidate pairs without batch cap.")
+    parser.add_argument("--hours", type=float, default=None, help="Only verify unseen candidates kicking off within N hours.")
     args = parser.parse_args()
 
     settings = get_settings()
@@ -970,7 +996,7 @@ def main() -> None:
     if args.test_gemini:
         raise SystemExit(asyncio.run(_run_gemini_smoke_test(settings)))
     if args.once:
-        raise SystemExit(asyncio.run(_run_matcher_once_cli(settings, drain=args.drain)))
+        raise SystemExit(asyncio.run(_run_matcher_once_cli(settings, drain=args.drain, max_hours_ahead=args.hours)))
     parser.print_help()
 
 
