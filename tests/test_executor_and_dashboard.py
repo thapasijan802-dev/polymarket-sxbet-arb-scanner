@@ -750,3 +750,171 @@ def test_sxbet_v3_orders_array_payload_and_outcome_parsing(tmp_path: Path) -> No
         await client.aclose()
 
     asyncio.run(_run())
+
+
+def test_preflight_depth_balance_guard_and_leg2_recovery_and_bailout(tmp_path: Path) -> None:
+    pair = _sample_pair()
+    res = evaluate_arb_fast(p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
+    assert res.is_arb is True
+
+    # SX maker odds for taker 2.10: p_taker = 1/2.10 -> p_maker = 1 - 1/2.10 = 0.5238095238095238
+    # To get taker_size_usd >= 5.0 (well above 2x cushion), maker size = taker * (p_maker / p_taker) = 5 * 1.1 = 5.5 -> use 10_000_000 ($10)
+    def _sx_pct_for_taker(odds: float) -> str:
+        p_maker = 1.0 - (1.0 / odds)
+        return str(int(round(p_maker * 1e20)))
+
+    state = {
+        "sx_balance_raw": 5_000_000,  # $5.00
+        "poly_balance_usd": 5.00,
+        "poly_ask_px": "0.45",
+        "poly_ask_sz": "25.0",  # > 2x cushion
+        "poly_bid_px": "0.43",
+        "poly_bid_sz": "25.0",
+        "sx_odds": 2.10,
+        "sx_maker_sz": "10000000",  # $9.09 taker depth (> 2x cushion)
+    }
+
+    def _mock_rest(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/book" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "asks": [{"price": state["poly_ask_px"], "size": state["poly_ask_sz"]}],
+                    "bids": [{"price": state["poly_bid_px"], "size": state["poly_bid_sz"]}],
+                },
+            )
+        if "/orderbook-v3/snapshot/market" in url:
+            levels = [{"percentageOdds": _sx_pct_for_taker(float(state["sx_odds"])), "size": state["sx_maker_sz"]}]
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {
+                        "outcomeOne": levels,
+                        "outcomeTwo": levels,
+                    },
+                },
+            )
+        if "/metadata/obv3" in url:
+            return httpx.Response(
+                200,
+                json={"data": {"domainVersion": "1.0", "verifyingContract": "0x" + "1" * 40, "chainId": 4162}},
+            )
+        if "/user/balance-v3" in url:
+            return httpx.Response(
+                200,
+                json={"data": {"balances": [{"wallet": "0x1", "availableAmount": str(state["sx_balance_raw"])}]}},
+            )
+        return httpx.Response(404)
+
+    async def _run() -> None:
+        settings = Settings(
+            dry_run=False,
+            live_trading_enabled=True,
+            max_stake_per_leg_usd=1.50,
+            sx_api_key="test_sx_key",
+            min_depth_cushion_mult=2.0,
+            max_bailout_slippage_pct=0.025,
+            sqlite_db_path=tmp_path / "preflight.db",
+            trades_csv_path=tmp_path / "preflight.csv",
+            arbs_csv_path=tmp_path / "arbs_preflight.csv",
+        )
+        client = httpx.AsyncClient(transport=httpx.MockTransport(_mock_rest))
+        ex = ArbExecutor(settings, poly_constraints_fn=lambda _tid: (1.0, 0.01), http_client=client)
+
+        async def _fake_balances() -> dict[str, float | None]:
+            return {"poly_usdc": float(state["poly_balance_usd"]), "sx_usdc": float(state["sx_balance_raw"]) / 1e6}
+
+        ex._fetch_venue_balances = _fake_balances  # type: ignore[method-assign]
+
+        # 1. Insufficient Poly balance ($0.54 < $1.02) -> PREFLIGHT_ABORT_SAFE, 0 orders placed
+        state["poly_balance_usd"] = 0.54
+        poly_mock = AsyncMock()
+        sx_mock = AsyncMock()
+        with (
+            patch.object(ex, "_submit_poly_fok", poly_mock),
+            patch.object(ex, "_submit_sx_fok", sx_mock),
+        ):
+            rec_abort_bal = await ex.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
+        assert rec_abort_bal is not None
+        assert rec_abort_bal.status == "PREFLIGHT_ABORT_SAFE", rec_abort_bal.notes
+        assert "insufficient_poly_usdc" in rec_abort_bal.notes
+        assert poly_mock.await_count == 0
+        assert sx_mock.await_count == 0
+        assert ex.kill_switch_engaged is False
+
+        # 2. Thin Poly book (< 2x cushion) -> PREFLIGHT_ABORT_SAFE
+        state["poly_balance_usd"] = 5.00
+        state["poly_ask_sz"] = "3.0"  # < 2 * ~2.5 shares
+        with (
+            patch.object(ex, "_submit_poly_fok", poly_mock),
+            patch.object(ex, "_submit_sx_fok", sx_mock),
+        ):
+            rec_abort_thin = await ex.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
+        assert rec_abort_thin is not None
+        assert rec_abort_thin.status == "PREFLIGHT_ABORT_SAFE", rec_abort_thin.notes
+        assert "thin_poly_book" in rec_abort_thin.notes
+        assert poly_mock.await_count == 0
+        assert sx_mock.await_count == 0
+
+        # 3. Leg 2 misses initial FOK, then live SX book shifts slightly to 2.02 (within 2.5% tolerance) -> BOTH_FILLED_RECOVERED
+        state["sx_odds"] = 2.10
+        state["poly_ask_sz"] = "7.0"  # $3.15 Poly depth (> 2x cushion & thinner than ~$9.10 SX depth so Poly fires first)
+        sx_calls = {"count": 0}
+
+        async def _sx_miss_then_recover(_p: MatchedPair, _odds: float, stake: float) -> dict[str, object]:
+            sx_calls["count"] += 1
+            if sx_calls["count"] == 1:
+                state["sx_odds"] = 2.02
+                return {"filled": False, "error": "FOK_KILL"}
+            return {"filled": True, "fill_odds": 2.02, "stake_usd": stake, "order_hash": "0xsx_rec"}
+
+        with (
+            patch.object(
+                ex,
+                "_submit_poly_fok",
+                return_value={"filled": True, "fill_price": 0.45, "shares_filled": 3.01, "usd_spent": 1.35, "order_id": "poly_1"},
+            ),
+            patch.object(ex, "_submit_sx_fok", side_effect=_sx_miss_then_recover),
+        ):
+            rec_recov = await ex.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=7.0, o_sx=2.10, sx_size_usd=25.0)
+        assert rec_recov is not None
+        assert rec_recov.status == "BOTH_FILLED_RECOVERED", rec_recov.notes
+        assert sx_calls["count"] == 2
+        assert ex.kill_switch_engaged is False
+
+        # 4. Leg 1 = Polymarket fills, SX misses completely & cannot hedge (empty SX book) -> BAILOUT_UNWOUND via Poly SELL
+        state["sx_odds"] = 2.10
+        state["poly_ask_sz"] = "7.0"
+        sx_fail_calls = {"count": 0}
+
+        async def _sx_always_miss(_p: MatchedPair, _odds: float, _stake: float) -> dict[str, object]:
+            sx_fail_calls["count"] += 1
+            if sx_fail_calls["count"] == 1:
+                # Immediately drop SX book so recovery cannot hedge and triggers Poly SELL unwind
+                state["sx_maker_sz"] = "0"
+            return {"filled": False, "error": "NO_LIQUIDITY"}
+
+        sell_mock = AsyncMock(
+            return_value={"filled": True, "order_id": "poly_sell_1", "exit_price": 0.43, "shares_sold": 3.01, "usd_recovered": 1.29}
+        )
+        with (
+            patch.object(
+                ex,
+                "_submit_poly_fok",
+                return_value={"filled": True, "fill_price": 0.45, "shares_filled": 3.01, "usd_spent": 1.35, "order_id": "poly_2"},
+            ),
+            patch.object(ex, "_submit_sx_fok", side_effect=_sx_always_miss),
+            patch.object(ex, "_submit_poly_sell_bailout", sell_mock),
+        ):
+            rec_unwind = await ex.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=7.0, o_sx=2.10, sx_size_usd=25.0)
+        assert rec_unwind is not None
+        assert rec_unwind.status == "BAILOUT_UNWOUND"
+        assert sell_mock.await_count == 1
+        assert ex.kill_switch_engaged is False
+
+        await client.aclose()
+        await ex.close()
+
+    asyncio.run(_run())

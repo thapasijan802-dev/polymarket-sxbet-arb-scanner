@@ -314,12 +314,12 @@ class DashboardState:
         locked_pnl = sum(
             float(e.get("expected_locked_profit_usd") or 0.0)
             for e in executions
-            if e.get("status") == "BOTH_FILLED" and e.get("mode") == "LIVE"
+            if e.get("status") in {"BOTH_FILLED", "BOTH_FILLED_RECOVERED"} and e.get("mode") == "LIVE"
         )
         dry_pnl = sum(
             float(e.get("expected_locked_profit_usd") or 0.0)
             for e in executions
-            if e.get("status") == "BOTH_FILLED" and e.get("mode") == "DRY_RUN"
+            if e.get("status") in {"BOTH_FILLED", "BOTH_FILLED_RECOVERED"} and e.get("mode") == "DRY_RUN"
         )
 
         return {
@@ -535,7 +535,7 @@ function render(s) {
   }).join('');
 
   document.getElementById('exec-body').innerHTML = (s.executions || []).map(e => {
-    const stCls = e.status === 'BOTH_FILLED' ? 'b-ok' : (e.status === 'UNHEDGED_CRITICAL' || e.status === 'GEOBLOCKED' ? 'b-bad' : 'b-warn');
+    const stCls = (e.status === 'BOTH_FILLED' || e.status === 'BOTH_FILLED_RECOVERED') ? 'b-ok' : (e.status === 'UNHEDGED_CRITICAL' || e.status === 'GEOBLOCKED' ? 'b-bad' : 'b-warn');
     return `<tr>
       <td class="mono">${e.trade_id} <span class="badge b-warn">${e.mode}</span></td>
       <td>${e.event_name}</td>

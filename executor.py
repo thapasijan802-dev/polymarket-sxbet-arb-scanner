@@ -10,7 +10,7 @@ import logging
 import math
 import secrets
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 import uuid
 
 import aiosqlite
@@ -19,7 +19,7 @@ from eth_account.messages import encode_typed_data
 import httpx
 
 from config import Settings
-from math_engine import ArbMathResult, compute_poly_effective_cost, compute_sx_effective_cost
+from math_engine import ArbMathResult, compute_poly_effective_cost, compute_sx_effective_cost, evaluate_arb_fast
 from models import ExecutionRecord, MatchedPair
 
 logger = logging.getLogger(__name__)
@@ -507,6 +507,54 @@ class ArbExecutor:
 
         return await asyncio.to_thread(_post)
 
+    async def _submit_poly_sell_bailout(self, pair: MatchedPair, shares_to_sell: float, min_bid_price: float) -> dict[str, Any]:
+        """Unwind an unhedged Polymarket long outcome via FAK SELL into the live best bid."""
+        client = self._ensure_clob_client()
+        try:
+            from py_clob_client_v2.clob_types import MarketOrderArgs, OrderType
+            from py_clob_client_v2.order_builder.constants import SELL
+        except ImportError:
+            from py_clob_client.clob_types import MarketOrderArgs, OrderType  # type: ignore[no-redef]
+            from py_clob_client.order_builder.constants import SELL  # type: ignore[no-redef]
+
+        sell_shares = round(max(0.0, shares_to_sell), 2)
+        if sell_shares <= 0.0:
+            return {"filled": False, "error": "zero_shares"}
+
+        def _post_sell() -> dict[str, Any]:
+            args = MarketOrderArgs(
+                token_id=pair.poly_token_id,
+                amount=sell_shares,
+                side=SELL,
+                price=max(0.01, round(min_bid_price, 2)),
+                order_type=OrderType.FAK,
+            )
+            signed = client.create_market_order(args)
+            res = client.post_order(signed, OrderType.FAK)
+            order_id = str((res or {}).get("orderID") or (res or {}).get("id") or "")
+            status_str = str((res or {}).get("status") or "").upper()
+            success = bool((res or {}).get("success")) and status_str not in {"CANCELED", "REJECTED", "UNMATCHED"}
+            making = float((res or {}).get("makingAmount") or 0.0)
+            taking = float((res or {}).get("takingAmount") or 0.0)
+            if making > 1000:
+                making /= 1e6
+            if taking > 1000:
+                taking /= 1e6
+            # On SELL orders: makingAmount = shares sold, takingAmount = USDC proceeds.
+            shares_sold = making if making > 0.0 else (sell_shares if success else 0.0)
+            usd_recovered = taking if taking > 0.0 else (shares_sold * min_bid_price if success else 0.0)
+            exit_px = (usd_recovered / shares_sold) if shares_sold > 0.0 and usd_recovered > 0.0 else min_bid_price
+            return {
+                "filled": success and usd_recovered > 0.0,
+                "order_id": order_id,
+                "exit_price": exit_px,
+                "shares_sold": shares_sold,
+                "usd_recovered": usd_recovered,
+                "raw": res,
+            }
+
+        return await asyncio.to_thread(_post_sell)
+
     async def _submit_sx_fok(self, pair: MatchedPair, min_taker_odds: float, stake_usd: float) -> dict[str, Any]:
         """Submit EIP-712 signed SX Bet V3 FOK order to ``POST /orders-v3``."""
         meta = await self._fetch_sx_metadata()
@@ -725,6 +773,439 @@ class ArbExecutor:
         rec = await self._execute_live_sequential(pair, res, plan, uuid.uuid4().hex[:12], int(time.time() * 1000), p_poly, o_sx)
         return rec.model_dump()
 
+    def _should_run_preflight_checks(self) -> bool:
+        """Enable live REST preflight/recovery when live credentials exist or an injected test http_client is provided."""
+        return bool(
+            self.settings.preflight_live_enabled
+            and (
+                (self.settings.poly_private_key and self.settings.sx_api_key)
+                or not self._owns_http
+            )
+        )
+
+    async def _fetch_poly_book_summary(self, token_id: str, max_ask_price: float | None = None) -> dict[str, Any]:
+        """Fetch live Polymarket CLOB orderbook summary via proxy."""
+        resp = await self.poly_http.get(
+            f"{self.settings.poly_clob_api_url}/book",
+            params={"token_id": token_id},
+        )
+        resp.raise_for_status()
+        data = resp.json() if hasattr(resp, "json") else {}
+        if not isinstance(data, dict):
+            data = {}
+        asks: list[tuple[float, float]] = []
+        for a in data.get("asks") or []:
+            try:
+                px, sz = float(a.get("price") or 0.0), float(a.get("size") or 0.0)
+                if 0.0 < px < 1.0 and sz > 0.0:
+                    asks.append((px, sz))
+            except (TypeError, ValueError):
+                continue
+        bids: list[tuple[float, float]] = []
+        for b in data.get("bids") or []:
+            try:
+                px, sz = float(b.get("price") or 0.0), float(b.get("size") or 0.0)
+                if 0.0 < px < 1.0 and sz > 0.0:
+                    bids.append((px, sz))
+            except (TypeError, ValueError):
+                continue
+        asks.sort(key=lambda item: item[0])
+        bids.sort(key=lambda item: item[0], reverse=True)
+        best_ask_px, best_ask_sz = asks[0] if asks else (0.0, 0.0)
+        best_bid_px, best_bid_sz = bids[0] if bids else (0.0, 0.0)
+        depth_at_cap = (
+            sum(sz for px, sz in asks if px <= max_ask_price + 1e-9)
+            if max_ask_price is not None
+            else best_ask_sz
+        )
+        return {
+            "best_ask_price": best_ask_px,
+            "best_ask_size": best_ask_sz,
+            "ask_depth_at_cap": depth_at_cap,
+            "asks": asks,
+            "best_bid_price": best_bid_px,
+            "best_bid_size": best_bid_sz,
+        }
+
+    async def _fetch_sx_book_summary(self, market_hash: str, sx_side: int) -> dict[str, Any]:
+        """Fetch live SX Bet V3 orderbook snapshot and compute taker odds/depth levels."""
+        from venues.sxbet import sx_maker_level_to_taker
+
+        headers = {"x-sx-api-key": self.settings.sx_api_key} if self.settings.sx_api_key else {}
+        resp = await self.http.get(
+            f"{self.settings.sx_api_url}/orderbook-v3/snapshot/market",
+            params={"marketHash": market_hash},
+            headers=headers,
+        )
+        resp.raise_for_status()
+        raw = resp.json() if hasattr(resp, "json") else {}
+        payload = (raw.get("data") if isinstance(raw, dict) else None) or raw or {}
+        maker_levels = (payload.get("outcomeTwo") if sx_side == 1 else payload.get("outcomeOne")) or []
+        taker_levels: list[tuple[float, float]] = []
+        for lvl in maker_levels:
+            if not isinstance(lvl, dict):
+                continue
+            raw_odds = lvl.get("percentageOdds")
+            raw_size = lvl.get("size")
+            if raw_odds is None or raw_size is None:
+                continue
+            try:
+                converted = sx_maker_level_to_taker(raw_odds, raw_size)
+            except (TypeError, ValueError):
+                continue
+            if converted is not None:
+                taker_levels.append(converted)
+        taker_levels.sort(key=lambda item: item[0], reverse=True)
+        best_odds, best_size = taker_levels[0] if taker_levels else (0.0, 0.0)
+        return {
+            "best_odds": best_odds,
+            "best_size_usd": best_size,
+            "levels": taker_levels,
+        }
+
+    async def _fetch_venue_balances(self) -> dict[str, float | None]:
+        """Fetch live spendable USDC balances on Polymarket and SX Bet in parallel."""
+        poly_bal: float | None = None
+        sx_bal: float | None = None
+
+        async def _get_poly() -> float | None:
+            if not self.settings.poly_private_key and self._clob_client is None:
+                return None
+            from venues.polymarket import fetch_clob_collateral_balance
+
+            def _read() -> float:
+                client = self._ensure_clob_client()
+                info = fetch_clob_collateral_balance(
+                    client,
+                    signature_type=self.settings.poly_signature_type,
+                    funder_address=self.settings.poly_funder_address,
+                    refresh_allowance=False,
+                )
+                return float(info.get("balance_usd") or 0.0)
+
+            return await asyncio.to_thread(_read)
+
+        async def _get_sx() -> float | None:
+            if not self.settings.sx_api_key:
+                return None
+            resp = await self.http.get(
+                f"{self.settings.sx_api_url}/user/balance-v3",
+                headers={"x-sx-api-key": self.settings.sx_api_key},
+            )
+            resp.raise_for_status()
+            bals = (resp.json().get("data") or {}).get("balances") or []
+            return sum(
+                max(0.0, float(b.get("availableAmount") or 0.0) / 1e6)
+                for b in bals
+                if isinstance(b, dict)
+            )
+
+        res_poly, res_sx = await asyncio.gather(_get_poly(), _get_sx(), return_exceptions=True)
+        if isinstance(res_poly, (int, float)):
+            poly_bal = float(res_poly)
+        elif isinstance(res_poly, Exception):
+            logger.warning("Preflight Poly balance fetch failed: %s", res_poly)
+        if isinstance(res_sx, (int, float)):
+            sx_bal = float(res_sx)
+        elif isinstance(res_sx, Exception):
+            logger.warning("Preflight SX balance fetch failed: %s", res_sx)
+        return {"poly_usdc": poly_bal, "sx_usdc": sx_bal}
+
+    async def _preflight_verify_live(
+        self,
+        pair: MatchedPair,
+        plan: MicroSizePlan,
+    ) -> tuple[bool, str, MicroSizePlan, ArbMathResult | None, float, float, dict[str, float | None]]:
+        """Parallel pre-flight check: warm metadata, check live books + >=Nx depth cushion, and dual balances."""
+        poly_task = self._fetch_poly_book_summary(pair.poly_token_id, plan.poly_limit_price)
+        sx_task = self._fetch_sx_book_summary(pair.sx_market_hash, pair.sx_side)
+        bal_task = self._fetch_venue_balances()
+        meta_task = self._fetch_sx_metadata()
+        poly_book, sx_book, balances, _ = await asyncio.gather(
+            poly_task,
+            sx_task,
+            bal_task,
+            meta_task,
+            return_exceptions=True,
+        )
+
+        if not isinstance(balances, dict):
+            balances = {"poly_usdc": None, "sx_usdc": None}
+        if isinstance(poly_book, Exception):
+            return False, f"poly_book_err:{poly_book}", plan, None, 0.0, 0.0, balances
+        if isinstance(sx_book, Exception):
+            return False, f"sx_book_err:{sx_book}", plan, None, 0.0, 0.0, balances
+
+        live_poly_px = float(poly_book.get("best_ask_price") or 0.0)
+        live_sx_odds = float(sx_book.get("best_odds") or 0.0)
+        if live_poly_px <= 0.0 or live_sx_odds <= 1.0:
+            return False, "empty_live_book", plan, None, live_poly_px, live_sx_odds, balances
+
+        min_shares, tick_size = self._poly_constraints_fn(pair.poly_token_id)
+        poly_cap_check = max(live_poly_px, plan.poly_limit_price)
+        poly_depth_shares = sum(
+            sz for px, sz in (poly_book.get("asks") or []) if px <= poly_cap_check + 1e-9
+        )
+        sx_min_odds_check = min(live_sx_odds, plan.sx_min_taker_odds)
+        sx_depth_usd = sum(
+            sz for odds, sz in (sx_book.get("levels") or []) if odds >= sx_min_odds_check - 1e-6
+        )
+
+        live_res = evaluate_arb_fast(
+            p_poly=live_poly_px,
+            poly_size_shares=poly_depth_shares,
+            o_sx=live_sx_odds,
+            sx_size_usd=sx_depth_usd,
+            poly_fee_rate=self.settings.poly_fee_rate,
+            sx_win_fee=self.settings.sx_win_fee,
+            min_net_margin=self.settings.min_net_margin,
+            max_cap_usd=self.settings.max_cap_usd,
+        )
+        if not live_res.is_arb:
+            return False, f"edge_gone_live(margin={live_res.net_margin*100:.2f}%)", plan, live_res, live_poly_px, live_sx_odds, balances
+
+        live_plan = size_micro_bankroll_trade(
+            p_poly=live_poly_px,
+            poly_size_shares=poly_depth_shares,
+            o_sx=live_sx_odds,
+            sx_size_usd=sx_depth_usd,
+            res=live_res,
+            max_stake_per_leg_usd=self.settings.max_stake_per_leg_usd,
+            poly_min_order_size=min_shares,
+            poly_tick_size=tick_size,
+            max_slippage_bps=self.settings.max_slippage_bps,
+        )
+        if not live_plan.eligible:
+            return False, f"live_size_ineligible:{live_plan.reason}", live_plan, live_res, live_poly_px, live_sx_odds, balances
+
+        mult = max(1.0, float(self.settings.min_depth_cushion_mult))
+        req_poly_shares = live_plan.poly_usd_spend / max(1e-9, live_poly_px)
+        if poly_depth_shares < req_poly_shares * mult:
+            return (
+                False,
+                f"thin_poly_book({poly_depth_shares:.2f}<{req_poly_shares*mult:.2f})",
+                live_plan,
+                live_res,
+                live_poly_px,
+                live_sx_odds,
+                balances,
+            )
+        if sx_depth_usd < live_plan.sx_stake_usd * mult:
+            return (
+                False,
+                f"thin_sx_book(${sx_depth_usd:.2f}<${live_plan.sx_stake_usd*mult:.2f})",
+                live_plan,
+                live_res,
+                live_poly_px,
+                live_sx_odds,
+                balances,
+            )
+
+        need_poly_check = bool(self.settings.poly_private_key or self._clob_client is not None)
+        need_sx_check = bool(self.settings.sx_api_key)
+        poly_usdc = balances.get("poly_usdc")
+        sx_usdc = balances.get("sx_usdc")
+        if need_poly_check and poly_usdc is None:
+            return False, "poly_balance_unavailable", live_plan, live_res, live_poly_px, live_sx_odds, balances
+        if poly_usdc is not None and poly_usdc < live_plan.poly_usd_spend * 1.02:
+            return (
+                False,
+                f"insufficient_poly_usdc(${poly_usdc:.2f}<${live_plan.poly_usd_spend*1.02:.2f})",
+                live_plan,
+                live_res,
+                live_poly_px,
+                live_sx_odds,
+                balances,
+            )
+        if need_sx_check and sx_usdc is None:
+            return False, "sx_balance_unavailable", live_plan, live_res, live_poly_px, live_sx_odds, balances
+        if sx_usdc is not None and sx_usdc < live_plan.sx_stake_usd:
+            return (
+                False,
+                f"insufficient_sx_usdc(${sx_usdc:.2f}<${live_plan.sx_stake_usd:.2f})",
+                live_plan,
+                live_res,
+                live_poly_px,
+                live_sx_odds,
+                balances,
+            )
+
+        return True, "OK", live_plan, live_res, live_poly_px, live_sx_odds, balances
+
+    async def _recover_or_bailout_leg2(
+        self,
+        pair: MatchedPair,
+        plan: MicroSizePlan,
+        leg1_res: dict[str, Any],
+        leg2_res: dict[str, Any],
+    ) -> tuple[str, dict[str, Any], dict[str, Any] | None, str]:
+        """Attempt auto-hedge recovery on missed venue within max bailout slippage, or SELL unwind on Poly."""
+        poly_res = leg1_res if plan.first_venue == "polymarket" else leg2_res
+        sx_res = leg2_res if plan.first_venue == "polymarket" else leg1_res
+        tol = max(0.0, float(self.settings.max_bailout_slippage_pct))
+
+        if not self._should_run_preflight_checks():
+            return "UNHEDGED_CRITICAL", poly_res, None, f"recovery_skipped_unconfigured({leg2_res.get('error') or 'no_fill'})"
+
+        balances = await self._fetch_venue_balances()
+
+        # Step A: Attempt immediate hedge recovery on the missed venue within bounded slippage tolerance
+        if plan.second_venue == "sxbet":
+            poly_fill_px = float(leg1_res.get("fill_price") or plan.poly_limit_price)
+            poly_shares = float(leg1_res.get("shares_filled") or plan.payout_shares)
+            try:
+                sx_book = await self._fetch_sx_book_summary(pair.sx_market_hash, pair.sx_side)
+                rec_odds = float(sx_book.get("best_odds") or 0.0)
+                if rec_odds > 1.0 and poly_shares > 0.0:
+                    _, c_poly = compute_poly_effective_cost(poly_fill_px, self.settings.poly_fee_rate)
+                    _, c_sx = compute_sx_effective_cost(rec_odds, self.settings.sx_win_fee)
+                    rec_eff_cost = c_poly + c_sx
+                    rec_sx_stake = round(poly_shares * c_sx, 2)
+                    if rec_sx_stake < SX_EXCHANGE_MIN_USD:
+                        rec_sx_stake = SX_EXCHANGE_MIN_USD
+                    sx_bal = balances.get("sx_usdc")
+                    sx_bal_ok = sx_bal is None or sx_bal >= rec_sx_stake
+                    sx_depth = float(sx_book.get("best_size_usd") or 0.0)
+                    poly_usd_spent = float(leg1_res.get("usd_spent") or plan.poly_usd_spend)
+                    total_cost_ratio = (poly_usd_spent + rec_sx_stake) / max(1e-9, poly_shares)
+                    if rec_eff_cost <= 1.0 + tol and total_cost_ratio <= 1.0 + tol and sx_depth >= rec_sx_stake and sx_bal_ok:
+                        rec_sx_min = max(1.001, rec_odds * 0.995)
+                        rec_res = await self._submit_sx_fok(pair, rec_sx_min, rec_sx_stake)
+                        if rec_res.get("filled"):
+                            return (
+                                "BOTH_FILLED_RECOVERED",
+                                poly_res,
+                                rec_res,
+                                f"Recovered SX Leg2 @ {rec_res.get('fill_odds', rec_odds):.4f} (eff_cost={rec_eff_cost:.4f})",
+                            )
+            except Exception as exc:
+                logger.warning("SX Leg2 recovery attempt failed: %s", exc)
+        else:
+            sx_fill_odds = float(leg1_res.get("fill_odds") or plan.sx_min_taker_odds)
+            sx_stake = float(leg1_res.get("stake_usd") or plan.sx_stake_usd)
+            try:
+                poly_book = await self._fetch_poly_book_summary(pair.poly_token_id)
+                rec_ask = float(poly_book.get("best_ask_price") or 0.0)
+                if rec_ask > 0.0 and sx_stake > 0.0:
+                    _, c_sx = compute_sx_effective_cost(sx_fill_odds, self.settings.sx_win_fee)
+                    _, c_poly = compute_poly_effective_cost(rec_ask, self.settings.poly_fee_rate)
+                    rec_eff_cost = c_poly + c_sx
+                    target_shares = sx_stake / max(1e-9, c_sx)
+                    rec_poly_spend = round(target_shares * rec_ask, 2)
+                    if rec_poly_spend < POLY_EXCHANGE_MIN_USD:
+                        rec_poly_spend = POLY_EXCHANGE_MIN_USD
+                    poly_bal = balances.get("poly_usdc")
+                    poly_bal_ok = poly_bal is None or poly_bal >= rec_poly_spend * 1.02
+                    poly_depth = float(poly_book.get("best_ask_size") or 0.0)
+                    total_cost_ratio = (sx_stake + rec_poly_spend) / max(1e-9, target_shares)
+                    if rec_eff_cost <= 1.0 + tol and total_cost_ratio <= 1.0 + tol and poly_depth >= target_shares and poly_bal_ok:
+                        rec_limit = min(0.99, round(rec_ask * 1.005, 2))
+                        rec_res = await self._submit_poly_fok(pair, rec_limit, rec_poly_spend)
+                        if rec_res.get("filled"):
+                            return (
+                                "BOTH_FILLED_RECOVERED",
+                                rec_res,
+                                sx_res,
+                                f"Recovered Poly Leg2 @ {rec_res.get('fill_price', rec_ask):.4f} (eff_cost={rec_eff_cost:.4f})",
+                            )
+            except Exception as exc:
+                logger.warning("Poly Leg2 recovery attempt failed: %s", exc)
+
+        # Step B: If Leg 1 filled on Polymarket and SX hedge failed, unwind Polymarket outcome via FAK SELL
+        if plan.first_venue == "polymarket":
+            shares_filled = float(leg1_res.get("shares_filled") or 0.0)
+            entry_px = float(leg1_res.get("fill_price") or plan.poly_limit_price)
+            min_order_size, _ = self._poly_constraints_fn(pair.poly_token_id)
+            try:
+                poly_book = await self._fetch_poly_book_summary(pair.poly_token_id)
+                best_bid = float(poly_book.get("best_bid_price") or 0.0)
+                bid_size = float(poly_book.get("best_bid_size") or 0.0)
+                if (
+                    shares_filled >= min_order_size
+                    and best_bid >= 0.02
+                    and best_bid >= entry_px * 0.50
+                    and bid_size >= shares_filled * 0.50
+                ):
+                    unwind = await self._submit_poly_sell_bailout(pair, shares_filled, best_bid)
+                    if unwind.get("filled"):
+                        return (
+                            "BAILOUT_UNWOUND",
+                            unwind,
+                            None,
+                            (
+                                f"SX Leg2 failed ({leg2_res.get('error') or 'no_fill'}); "
+                                f"unwound {unwind.get('shares_sold', shares_filled):.2f} Poly shares @ {unwind.get('exit_price', best_bid):.4f} "
+                                f"(${unwind.get('usd_recovered', 0.0):.2f} recovered)"
+                            ),
+                        )
+            except Exception as exc:
+                logger.warning("Polymarket SELL bailout unwind failed: %s", exc)
+
+        return "UNHEDGED_CRITICAL", poly_res, sx_res, f"CRITICAL: {plan.first_venue} filled, {plan.second_venue} failed FOK ({leg2_res.get('error') or 'no_fill'})."
+
+    def _build_both_filled_record(
+        self,
+        *,
+        status: Literal["BOTH_FILLED", "BOTH_FILLED_RECOVERED"],
+        pair: MatchedPair,
+        res: ArbMathResult,
+        plan: MicroSizePlan,
+        trade_id: str,
+        trigger_ms: int,
+        leg1_ack_ms: int,
+        leg2_ack_ms: int,
+        total_ms: float,
+        p_poly: float,
+        o_sx: float,
+        poly_res: dict[str, Any],
+        sx_res: dict[str, Any],
+        notes: str,
+    ) -> ExecutionRecord:
+        actual_poly_px = float(poly_res.get("fill_price") or p_poly)
+        actual_sx_odds = float(sx_res.get("fill_odds") or o_sx)
+        poly_slip_bps = ((actual_poly_px - p_poly) / p_poly) * 10_000.0 if p_poly > 0 else 0.0
+        sx_slip_bps = ((o_sx - actual_sx_odds) / o_sx) * 10_000.0 if o_sx > 0 else 0.0
+
+        _, actual_c_poly = compute_poly_effective_cost(actual_poly_px, self.settings.poly_fee_rate)
+        _, actual_c_sx = compute_sx_effective_cost(actual_sx_odds, self.settings.sx_win_fee)
+        actual_eff_cost = actual_c_poly + actual_c_sx
+        actual_margin_pct = (1.0 - actual_eff_cost) * 100.0
+        poly_spent = float(poly_res.get("usd_spent") or plan.poly_usd_spend)
+        sx_spent = float(sx_res.get("stake_usd") or plan.sx_stake_usd)
+        poly_shares = float(poly_res.get("shares_filled") or plan.payout_shares)
+        locked_profit = min(poly_shares, sx_spent * (1.0 / actual_c_sx)) - (poly_spent + sx_spent)
+
+        return ExecutionRecord(
+            trade_id=trade_id,
+            mode="LIVE",
+            match_key=pair.match_key,
+            event_name=pair.event_title,
+            status=status,
+            trigger_ts_ms=trigger_ms,
+            leg1_ack_ts_ms=leg1_ack_ms,
+            leg2_ack_ts_ms=leg2_ack_ms,
+            total_exec_ms=total_ms,
+            poly_side=pair.poly_outcome,
+            intended_poly_price=p_poly,
+            actual_poly_fill_price=actual_poly_px,
+            poly_slippage_bps=poly_slip_bps,
+            poly_shares_filled=poly_shares,
+            poly_usd_spent=poly_spent,
+            poly_order_id=str(poly_res.get("order_id") or ""),
+            sx_side=pair.sx_side,
+            intended_sx_odds=o_sx,
+            actual_sx_fill_odds=actual_sx_odds,
+            sx_slippage_bps=sx_slip_bps,
+            sx_stake_usd=sx_spent,
+            sx_order_hash=str(sx_res.get("order_hash") or ""),
+            intended_eff_cost=res.p_total,
+            actual_eff_cost=actual_eff_cost,
+            intended_net_margin_pct=res.net_margin * 100.0,
+            actual_net_margin_pct=actual_margin_pct,
+            expected_locked_profit_usd=locked_profit,
+            notes=notes,
+        )
+
     async def _execute_live_sequential(
         self,
         pair: MatchedPair,
@@ -737,6 +1218,34 @@ class ArbExecutor:
     ) -> ExecutionRecord:
         self._assert_live_allowed()
         t0 = time.perf_counter()
+
+        if self._should_run_preflight_checks():
+            ok, pre_reason, live_plan, live_res, live_p_poly, live_o_sx, _ = await self._preflight_verify_live(pair, plan)
+            if not ok:
+                total_ms = (time.perf_counter() - t0) * 1000.0
+                rec = ExecutionRecord(
+                    trade_id=trade_id,
+                    mode="LIVE",
+                    match_key=pair.match_key,
+                    event_name=pair.event_title,
+                    status="PREFLIGHT_ABORT_SAFE",
+                    trigger_ts_ms=trigger_ms,
+                    total_exec_ms=total_ms,
+                    poly_side=pair.poly_outcome,
+                    intended_poly_price=live_p_poly or p_poly,
+                    sx_side=pair.sx_side,
+                    intended_sx_odds=live_o_sx or o_sx,
+                    intended_eff_cost=live_res.p_total if live_res else res.p_total,
+                    intended_net_margin_pct=(live_res.net_margin * 100.0) if live_res else (res.net_margin * 100.0),
+                    notes=f"Preflight aborted cleanly ($0 spent): {pre_reason}",
+                )
+                await self.persist_record(rec)
+                return rec
+            plan = live_plan
+            if live_res is not None:
+                res = live_res
+            p_poly = live_p_poly
+            o_sx = live_o_sx
 
         async def _run_leg(venue: str) -> dict[str, Any]:
             if venue == "polymarket":
@@ -772,12 +1281,70 @@ class ArbExecutor:
         # Leg 2 immediately after Leg 1 fill confirmation
         leg2_res = await _run_leg(plan.second_venue)
         leg2_ack_ms = int(time.time() * 1000)
-        total_ms = (time.perf_counter() - t0) * 1000.0
 
         poly_res = leg1_res if plan.first_venue == "polymarket" else leg2_res
         sx_res = leg2_res if plan.first_venue == "polymarket" else leg1_res
 
         if not leg2_res.get("filled"):
+            outcome_status, rec_poly, rec_sx, rec_note = await self._recover_or_bailout_leg2(
+                pair, plan, leg1_res, leg2_res
+            )
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            leg2_ack_ms = int(time.time() * 1000)
+
+            if outcome_status == "BOTH_FILLED_RECOVERED" and rec_sx is not None:
+                rec = self._build_both_filled_record(
+                    status="BOTH_FILLED_RECOVERED",
+                    pair=pair,
+                    res=res,
+                    plan=plan,
+                    trade_id=trade_id,
+                    trigger_ms=trigger_ms,
+                    leg1_ack_ms=leg1_ack_ms,
+                    leg2_ack_ms=leg2_ack_ms,
+                    total_ms=total_ms,
+                    p_poly=p_poly,
+                    o_sx=o_sx,
+                    poly_res=rec_poly,
+                    sx_res=rec_sx,
+                    notes=f"thin-first={plan.first_venue}; {rec_note}",
+                )
+                await self.persist_record(rec)
+                return rec
+
+            if outcome_status == "BAILOUT_UNWOUND":
+                poly_entry_px = float(leg1_res.get("fill_price") or p_poly)
+                poly_shares = float(leg1_res.get("shares_filled") or 0.0)
+                poly_spent = float(leg1_res.get("usd_spent") or 0.0)
+                recovered_usd = float(rec_poly.get("usd_recovered") or 0.0)
+                realized_pnl = recovered_usd - poly_spent
+                exit_px = float(rec_poly.get("exit_price") or 0.0)
+                rec = ExecutionRecord(
+                    trade_id=trade_id,
+                    mode="LIVE",
+                    match_key=pair.match_key,
+                    event_name=pair.event_title,
+                    status="BAILOUT_UNWOUND",
+                    trigger_ts_ms=trigger_ms,
+                    leg1_ack_ts_ms=leg1_ack_ms,
+                    leg2_ack_ts_ms=leg2_ack_ms,
+                    total_exec_ms=total_ms,
+                    poly_side=pair.poly_outcome,
+                    intended_poly_price=poly_entry_px,
+                    actual_poly_fill_price=exit_px,
+                    poly_shares_filled=poly_shares,
+                    poly_usd_spent=poly_spent,
+                    poly_order_id=str(rec_poly.get("order_id") or leg1_res.get("order_id") or ""),
+                    sx_side=pair.sx_side,
+                    intended_sx_odds=o_sx,
+                    intended_eff_cost=res.p_total,
+                    intended_net_margin_pct=res.net_margin * 100.0,
+                    expected_locked_profit_usd=realized_pnl,
+                    notes=rec_note,
+                )
+                await self.persist_record(rec)
+                return rec
+
             self.set_kill_switch(True, reason=f"UNHEDGED_CRITICAL trade_id={trade_id}")
             logger.critical(
                 "UNHEDGED_CRITICAL | %s | Leg1 (%s) filled, Leg2 (%s) failed! Kill Switch ENGAGED.",
@@ -808,53 +1375,26 @@ class ArbExecutor:
                 sx_order_hash=str(sx_res.get("order_hash") or ""),
                 intended_eff_cost=res.p_total,
                 intended_net_margin_pct=res.net_margin * 100.0,
-                notes=f"CRITICAL: {plan.first_venue} filled, {plan.second_venue} failed FOK ({leg2_res.get('error') or 'no_fill'}). Kill switch engaged.",
+                notes=f"{rec_note} Kill switch engaged.",
             )
             await self.persist_record(rec)
             return rec
 
-        actual_poly_px = float(poly_res.get("fill_price") or p_poly)
-        actual_sx_odds = float(sx_res.get("fill_odds") or o_sx)
-        poly_slip_bps = ((actual_poly_px - p_poly) / p_poly) * 10_000.0 if p_poly > 0 else 0.0
-        sx_slip_bps = ((o_sx - actual_sx_odds) / o_sx) * 10_000.0 if o_sx > 0 else 0.0
-
-        _, actual_c_poly = compute_poly_effective_cost(actual_poly_px, self.settings.poly_fee_rate)
-        _, actual_c_sx = compute_sx_effective_cost(actual_sx_odds, self.settings.sx_win_fee)
-        actual_eff_cost = actual_c_poly + actual_c_sx
-        actual_margin_pct = (1.0 - actual_eff_cost) * 100.0
-        poly_spent = float(poly_res.get("usd_spent") or plan.poly_usd_spend)
-        sx_spent = float(sx_res.get("stake_usd") or plan.sx_stake_usd)
-        poly_shares = float(poly_res.get("shares_filled") or plan.payout_shares)
-        locked_profit = min(poly_shares, sx_spent * (1.0 / actual_c_sx)) - (poly_spent + sx_spent)
-
-        rec = ExecutionRecord(
-            trade_id=trade_id,
-            mode="LIVE",
-            match_key=pair.match_key,
-            event_name=pair.event_title,
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        rec = self._build_both_filled_record(
             status="BOTH_FILLED",
-            trigger_ts_ms=trigger_ms,
-            leg1_ack_ts_ms=leg1_ack_ms,
-            leg2_ack_ts_ms=leg2_ack_ms,
-            total_exec_ms=total_ms,
-            poly_side=pair.poly_outcome,
-            intended_poly_price=p_poly,
-            actual_poly_fill_price=actual_poly_px,
-            poly_slippage_bps=poly_slip_bps,
-            poly_shares_filled=poly_shares,
-            poly_usd_spent=poly_spent,
-            poly_order_id=str(poly_res.get("order_id") or ""),
-            sx_side=pair.sx_side,
-            intended_sx_odds=o_sx,
-            actual_sx_fill_odds=actual_sx_odds,
-            sx_slippage_bps=sx_slip_bps,
-            sx_stake_usd=sx_spent,
-            sx_order_hash=str(sx_res.get("order_hash") or ""),
-            intended_eff_cost=res.p_total,
-            actual_eff_cost=actual_eff_cost,
-            intended_net_margin_pct=res.net_margin * 100.0,
-            actual_net_margin_pct=actual_margin_pct,
-            expected_locked_profit_usd=locked_profit,
+            pair=pair,
+            res=res,
+            plan=plan,
+            trade_id=trade_id,
+            trigger_ms=trigger_ms,
+            leg1_ack_ms=leg1_ack_ms,
+            leg2_ack_ms=leg2_ack_ms,
+            total_ms=total_ms,
+            p_poly=p_poly,
+            o_sx=o_sx,
+            poly_res=poly_res,
+            sx_res=sx_res,
             notes=f"thin-first={plan.first_venue}",
         )
         await self.persist_record(rec)

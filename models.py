@@ -134,7 +134,10 @@ class ExecutionRecord(BaseModel):
     event_name: str
     status: Literal[
         "BOTH_FILLED",
+        "BOTH_FILLED_RECOVERED",
+        "BAILOUT_UNWOUND",
         "LEG1_MISSED_SAFE",
+        "PREFLIGHT_ABORT_SAFE",
         "UNHEDGED_CRITICAL",
         "SKIP_MIN_SIZE_OR_BUDGET",
         "GEOBLOCKED",

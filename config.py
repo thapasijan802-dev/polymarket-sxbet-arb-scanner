@@ -47,6 +47,9 @@ class Settings(BaseModel):
     max_stake_per_leg_usd: float = Field(default=1.50, gt=0.0)
     max_concurrent_live_trades: int = Field(default=1, ge=1)
     max_slippage_bps: float = Field(default=0.0, ge=0.0)
+    preflight_live_enabled: bool = Field(default=True)
+    min_depth_cushion_mult: float = Field(default=2.0, ge=1.0, le=20.0)
+    max_bailout_slippage_pct: float = Field(default=0.025, ge=0.0, le=0.25)
 
     matcher_interval_sec: int = Field(default=180, ge=30)
     stale_tick_max_diff_sec: float = Field(default=2.0, gt=0.0)
@@ -120,6 +123,9 @@ def get_settings() -> Settings:
         max_stake_per_leg_usd=_parse_float(os.getenv("MAX_STAKE_PER_LEG_USD"), 1.50),
         max_concurrent_live_trades=_parse_int(os.getenv("MAX_CONCURRENT_LIVE_TRADES"), 1),
         max_slippage_bps=_parse_float(os.getenv("MAX_SLIPPAGE_BPS"), 0.0),
+        preflight_live_enabled=_parse_bool(os.getenv("PREFLIGHT_LIVE_ENABLED"), True),
+        min_depth_cushion_mult=_parse_float(os.getenv("MIN_DEPTH_CUSHION_MULT"), 2.0),
+        max_bailout_slippage_pct=_parse_float(os.getenv("MAX_BAILOUT_SLIPPAGE_PCT"), 0.025),
         matcher_interval_sec=_parse_int(os.getenv("MATCHER_INTERVAL_SEC"), 180),
         stale_tick_max_diff_sec=_parse_float(os.getenv("STALE_TICK_MAX_DIFF_SEC"), 2.0),
         heartbeat_timeout_sec=_parse_float(os.getenv("HEARTBEAT_TIMEOUT_SEC"), 15.0),
