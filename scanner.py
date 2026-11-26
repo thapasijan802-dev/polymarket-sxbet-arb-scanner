@@ -228,8 +228,8 @@ class ArbScanner:
         if entry is None or pair is None:
             return False
 
-        # Pre-match hard guardrail (never evaluate live/started events)
-        if pair.kickoff_ts <= ts:
+        # Track pre-match and active in-play games until end of tracking window
+        if (ts - pair.kickoff_ts) > self.settings.post_kickoff_track_sec:
             self._close_arb_window(match_key, ts)
             return False
 
@@ -484,7 +484,7 @@ class ArbScanner:
 
         for mk, entry in list(self.LIVE_BOOK.items()):
             pair = self._pairs.get(mk)
-            if pair is None or pair.kickoff_ts <= ts:
+            if pair is None or (ts - pair.kickoff_ts) > self.settings.post_kickoff_track_sec:
                 continue
             poly_ts = entry["poly_ts"]
             sx_ts = entry["sx_ts"]

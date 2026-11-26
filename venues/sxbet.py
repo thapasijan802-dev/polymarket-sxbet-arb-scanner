@@ -145,6 +145,7 @@ class SXBetClient:
         sport_id: int | None,
         now_ts: float,
         max_pages: int,
+        post_kickoff_track_sec: float = 14400.0,
     ) -> list[SXBetMarket]:
         """Paginate active pre-match SX Bet markets for a single ``sportId`` (or all if None)."""
         markets: list[SXBetMarket] = []
@@ -177,7 +178,7 @@ class SXBetClient:
                     continue
 
                 kickoff = _parse_sx_gametime(m.get("gameTime"))
-                if kickoff is None or kickoff <= now_ts:
+                if kickoff is None or (now_ts - kickoff) > post_kickoff_track_sec:
                     continue
 
                 market_hash = str(m.get("marketHash") or "").strip()
@@ -222,14 +223,23 @@ class SXBetClient:
         *,
         now_ts: float | None = None,
         max_pages: int = 250,
+        post_kickoff_track_sec: float = 14400.0,
     ) -> list[SXBetMarket]:
-        """Concurrently fetch active pre-match SX Bet markets across all 2-way & sports IDs (~5x faster)."""
+        """Concurrently fetch active pre-match & in-play SX Bet markets across all 2-way & sports IDs (~5x faster)."""
         now = now_ts if now_ts is not None else time.time()
         # 1=Basketball, 2=Hockey, 3=Baseball, 5=Soccer, 6=Tennis, 7=MMA, 8=Football(NFL/NCAAF), 9=Esports, 13=Boxing
         sport_ids = (1, 2, 3, 5, 6, 7, 8, 9, 13)
         per_sport_cap = max(25, min(120, max_pages))
         batches = await asyncio.gather(
-            *(self._fetch_sport_pages(sport_id=sid, now_ts=now, max_pages=per_sport_cap) for sid in sport_ids),
+            *(
+                self._fetch_sport_pages(
+                    sport_id=sid,
+                    now_ts=now,
+                    max_pages=per_sport_cap,
+                    post_kickoff_track_sec=post_kickoff_track_sec,
+                )
+                for sid in sport_ids
+            ),
             return_exceptions=True,
         )
         dedup: dict[str, SXBetMarket] = {}
@@ -241,7 +251,12 @@ class SXBetClient:
                     dedup[m.market_hash] = m
         if ok_count == 0:
             # Fallback to single un-filtered stream if sportIds filter failed
-            return await self._fetch_sport_pages(sport_id=None, now_ts=now, max_pages=max_pages)
+            return await self._fetch_sport_pages(
+                sport_id=None,
+                now_ts=now,
+                max_pages=max_pages,
+                post_kickoff_track_sec=post_kickoff_track_sec,
+            )
         return list(dedup.values())
 
     async def fetch_orderbook_snapshot(

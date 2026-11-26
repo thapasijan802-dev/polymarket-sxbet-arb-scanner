@@ -30,6 +30,7 @@ _STRIP_TOKENS = frozenset({
     "fc", "cf", "sc", "ac", "afc", "fk", "sk", "bk", "if", "cd", "ud", "sd",
     "rc", "sv", "tsv", "vfb", "vfl", "as", "ss", "us", "ca", "club", "de",
     "la", "el", "the", "team", "esports", "gaming", "gg",
+    "hc", "hk", "ehc", "ifk", "ik", "pfk", "kf", "nk", "gk",
 })
 
 # Canonical team/franchise alias map (keys and values must be lowercase normalized)
@@ -219,6 +220,7 @@ _NATURALLY_TWO_WAY_SPORTS = frozenset(
         "baseball",
         "volleyball",
         "table_tennis",
+        "hockey",
     }
 )
 _SUBPERIOD_TERMS = (
@@ -476,7 +478,13 @@ def deterministic_verify_pair(
                             return "MATCHED", pair, 0.98, f"Deterministic half-point spread ({poly_line})"
             return "REJECTED", None, 0.99, "Spread sides do not form opposite-sign complement"
 
-    # 7. Naturally 2-Way Sports Moneyline (zero draw possibility: NBA, Tennis, MMA, Esports, NFL, MLB, etc.)
+    # 6b. Guard Hockey against 3-way regulation markets that can settle as Draw
+    if sport == "hockey" and poly_kind == "moneyline":
+        hockey_combined = f"{poly_text_raw} {sx_text_raw}"
+        if any(k in hockey_combined for k in ("3-way", "3 way", "regulation", "60 min", "draw")):
+            return "REJECTED", None, 0.99, "Hockey 3-way/regulation market cannot pair cleanly"
+
+    # 7. Naturally 2-Way Sports Moneyline (zero draw possibility: NBA, Tennis, MMA, Esports, NFL, MLB, 2-way Hockey, etc.)
     if poly_kind == "moneyline" and sport in _NATURALLY_TWO_WAY_SPORTS:
         p0, p1 = poly.outcomes[0], poly.outcomes[1]
         if p0.strip().lower() not in {"yes", "no"} and p1.strip().lower() not in {"yes", "no"}:
@@ -551,8 +559,12 @@ def _classify_sx_kind_and_line(m: SXBetMarket) -> tuple[str, float | None]:
     return "moneyline", None
 
 
-def _is_poly_market_eligible(m: PolymarketMarket, now_ts: float) -> bool:
-    if m.kickoff_ts <= now_ts:
+def _is_poly_market_eligible(
+    m: PolymarketMarket,
+    now_ts: float,
+    post_kickoff_track_sec: float = 14400.0,
+) -> bool:
+    if (now_ts - m.kickoff_ts) > post_kickoff_track_sec:
         return False
     # Exclude futures/long-dated season markets (>14 days out)
     if (m.kickoff_ts - now_ts) > 14 * 86400:
@@ -570,8 +582,12 @@ def _is_poly_market_eligible(m: PolymarketMarket, now_ts: float) -> bool:
     return True
 
 
-def _is_sx_market_eligible(m: SXBetMarket, now_ts: float) -> bool:
-    if m.kickoff_ts <= now_ts:
+def _is_sx_market_eligible(
+    m: SXBetMarket,
+    now_ts: float,
+    post_kickoff_track_sec: float = 14400.0,
+) -> bool:
+    if (now_ts - m.kickoff_ts) > post_kickoff_track_sec:
         return False
     if (m.kickoff_ts - now_ts) > 14 * 86400:
         return False
@@ -795,14 +811,15 @@ class HybridMatcher:
         self._gemini_cooldown_until: float = 0.0
 
     async def load_active_pairs(self, now_ts: float | None = None) -> list[MatchedPair]:
-        """Load active pre-match pairs from SQLite (and fall back to JSON if DB empty)."""
+        """Load active pre-match & in-play pairs from SQLite (and fall back to JSON if DB empty)."""
         now = now_ts if now_ts is not None else time.time()
+        min_keep_kickoff = now - self.settings.post_kickoff_track_sec
         await init_sqlite_db(self.settings.sqlite_db_path)
         pairs: list[MatchedPair] = []
 
         async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
-            # Prune already-started fixtures
-            await db.execute("DELETE FROM matched_pairs WHERE kickoff_ts <= ?", (now,))
+            # Prune fixtures well past end of in-play tracking window
+            await db.execute("DELETE FROM matched_pairs WHERE kickoff_ts <= ?", (min_keep_kickoff,))
             await db.commit()
             async with db.execute("SELECT payload_json FROM matched_pairs ORDER BY kickoff_ts ASC") as cursor:
                 async for (payload_json,) in cursor:
@@ -817,7 +834,7 @@ class HybridMatcher:
                 if isinstance(raw, list):
                     for item in raw:
                         pair = MatchedPair.model_validate(item)
-                        if pair.kickoff_ts > now:
+                        if pair.kickoff_ts > min_keep_kickoff:
                             pairs.append(pair)
             except Exception as exc:
                 logger.warning("Failed to load fallback matched_pairs.json: %s", exc)
@@ -901,11 +918,11 @@ class HybridMatcher:
             f"- Event Title: {poly.event_title}\n"
             f"- Question: {poly.question}\n"
             f"- Group Item Title: {poly.group_item_title}\n"
-            f"- Tags: {poly.sport_tags}\n"
+            f"- Country / League / Sport Tags: {poly.sport_tags} (slug={poly.event_slug})\n"
             f"- Kickoff Unix UTC: {int(poly.kickoff_ts)}\n"
             f"- Outcomes & Token IDs: {orjson.dumps(poly_outcomes).decode('utf-8')}\n\n"
             f"SX BET CANDIDATE:\n"
-            f"- Sport / League: {sx.sport_label} / {sx.league_label}\n"
+            f"- Sport / Country / League: {sx.sport_label} / {sx.league_label}\n"
             f"- Team One: {sx.team_one_name}\n"
             f"- Team Two: {sx.team_two_name}\n"
             f"- Market Hash: {sx.market_hash}\n"
@@ -1009,15 +1026,16 @@ class HybridMatcher:
         sx_markets: list[SXBetMarket],
         *,
         now_ts: float | None = None,
-        min_overlap: float = 0.65,
+        min_overlap: float = 0.55,
     ) -> list[tuple[PolymarketMarket, SXBetMarket, str]]:
         """Deterministically bucket & filter candidate pairs by ``(sport, kickoff_bucket ± 1h)``."""
         now = now_ts if now_ts is not None else time.time()
+        post_track = self.settings.post_kickoff_track_sec
         bucket_sec = self.settings.kickoff_bucket_sec
 
         sx_buckets: dict[tuple[str, int], list[SXBetMarket]] = defaultdict(list)
         for sx in sx_markets:
-            if not _is_sx_market_eligible(sx, now):
+            if not _is_sx_market_eligible(sx, now, post_kickoff_track_sec=post_track):
                 continue
             sport = canonicalize_sport([sx.sport_label, sx.league_label])
             b = int(sx.kickoff_ts // bucket_sec)
@@ -1025,7 +1043,7 @@ class HybridMatcher:
 
         candidates: list[tuple[PolymarketMarket, SXBetMarket, str]] = []
         for poly in poly_markets:
-            if not _is_poly_market_eligible(poly, now):
+            if not _is_poly_market_eligible(poly, now, post_kickoff_track_sec=post_track):
                 continue
             sport = canonicalize_sport(poly.sport_tags + [poly.event_slug, poly.event_title])
             b = int(poly.kickoff_ts // bucket_sec)
@@ -1079,9 +1097,14 @@ class HybridMatcher:
 
         poly_markets, sx_markets = await asyncio.gather(
             self.poly_client.fetch_prematch_binary_markets(
-                now_ts=now_ts, include_v2=self.settings.poly_gamma_include_v2
+                now_ts=now_ts,
+                include_v2=self.settings.poly_gamma_include_v2,
+                post_kickoff_track_sec=self.settings.post_kickoff_track_sec,
             ),
-            self.sx_client.fetch_active_prematch_markets(now_ts=now_ts),
+            self.sx_client.fetch_active_prematch_markets(
+                now_ts=now_ts,
+                post_kickoff_track_sec=self.settings.post_kickoff_track_sec,
+            ),
         )
         logger.info(
             "Matcher catalog fetched: %d Polymarket binary pre-match, %d SX Bet pre-match",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import sys
 import time
 from pathlib import Path
@@ -15,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config import Settings
 from executor import TradeExecutor
-from matcher import HybridMatcher, build_genai_client, canonicalize_sport, normalize_name
+from matcher import HybridMatcher, build_genai_client, canonicalize_sport, deterministic_verify_pair, init_sqlite_db, normalize_name
 from math_engine import evaluate_arb_fast
 from models import MatchedPair
 from scanner import ArbScanner
@@ -426,3 +427,98 @@ def test_tennis_set_handicap_rejects_sx_game_handicap() -> None:
     )
     vk_ou, pair_ou, _, _ = deterministic_verify_pair(pm_sets_ou, sx_sets_ou, "tennis")
     assert vk_ou == "MATCHED" and pair_ou is not None
+
+
+def test_hockey_two_way_and_inplay_tracking_until_end(tmp_path) -> None:
+    """Verify 2-way KHL/NL Hockey matches cleanly, 3-way regulation is rejected, and started games stay tracked."""
+    now = time.time()
+    pm_khl = PolymarketMarket(
+        event_id="ev_khl",
+        event_title="HC Spartak Moscow vs Torpedo Nizhny Novgorod",
+        event_slug="khl-spartak-torpedo",
+        sport_tags=["Hockey", "KHL", "Russia"],
+        market_id="pm_khl",
+        condition_id="0xkhl",
+        question="HC Spartak Moscow vs Torpedo Nizhny Novgorod",
+        group_item_title="",
+        outcomes=["Spartak Moscow", "Torpedo Nizhny Novgorod"],
+        clob_token_ids=["tok_spartak", "tok_torpedo"],
+        outcome_prices=[0.55, 0.45],
+        kickoff_ts=now - 1800,  # Already in-play (30m past kickoff)
+        neg_risk=False,
+    )
+    sx_khl = SXBetMarket(
+        event_id="sx_khl",
+        market_hash="0xsx_khl",
+        market_type=52,
+        sport_label="Hockey",
+        league_label="KHL",
+        team_one_name="Spartak Moscow",
+        team_two_name="Torpedo",
+        outcome_one_name="Spartak Moscow",
+        outcome_two_name="Torpedo",
+        outcome_void_name="NO_CONTEST",
+        line=None,
+        kickoff_ts=now - 1800,
+    )
+    vk_khl, pair_khl, _, _ = deterministic_verify_pair(pm_khl, sx_khl, "hockey")
+    assert vk_khl == "MATCHED" and pair_khl is not None
+    assert pair_khl.sx_side == 2
+    assert pair_khl.poly_token_id == "tok_spartak"
+
+    # Reject 3-way / regulation Hockey markets cleanly
+    pm_khl_3way = dataclasses.replace(pm_khl, question="HC Spartak Moscow vs Torpedo (3-Way Regulation)")
+    vk_3way, _, _, reason_3way = deterministic_verify_pair(pm_khl_3way, sx_khl, "hockey")
+    assert vk_3way == "REJECTED"
+    assert "3-way" in reason_3way.lower()
+
+    settings = Settings(
+        gemini_api_key="",
+        poly_fee_rate=0.05,
+        sx_win_fee=0.01,
+        min_net_margin=0.005,
+        post_kickoff_track_sec=14400.0,
+        sqlite_db_path=tmp_path / "db.sqlite",
+        matched_pairs_json_path=tmp_path / "pairs.json",
+        arbs_csv_path=tmp_path / "arbs.csv",
+        trades_csv_path=tmp_path / "trades.csv",
+    )
+
+    async def _check() -> None:
+        poly_c = PolymarketClient()
+        sx_c = SXBetClient()
+        try:
+            await init_sqlite_db(settings.sqlite_db_path)
+            matcher = HybridMatcher(settings, poly_c, sx_c)
+            candidates = matcher.find_candidate_pairs([pm_khl], [sx_khl], now_ts=now)
+            assert len(candidates) == 1
+            await matcher._save_decision_and_pair(
+                pair_id="pm_khl:0xsx_khl",
+                poly_market_id=pm_khl.market_id,
+                sx_market_hash=sx_khl.market_hash,
+                status="MATCHED",
+                confidence=0.98,
+                reason="test",
+                matched_pair=pair_khl,
+                now_ts=now,
+            )
+            loaded = await matcher.load_active_pairs(now_ts=now)
+            assert len(loaded) == 1
+
+            scanner = ArbScanner(settings, poly_c, sx_c)
+            scanner.update_pairs(loaded)
+            scanner._venue_ready["polymarket"] = True
+            scanner._venue_ready["sxbet"] = True
+            scanner.on_poly_tick("tok_spartak", 0.50, 20.0, now)
+            scanner.on_sx_tick("0xsx_khl", 2, 2.20, 20.0, now)
+            assert scanner.evaluate_arb("tok_spartak:0xsx_khl:2", now_ts=now) is True
+
+            # Past 4-hour post_kickoff_track_sec window -> stop evaluating & prune
+            expired_now = now + 20000.0
+            assert scanner.evaluate_arb("tok_spartak:0xsx_khl:2", now_ts=expired_now) is False
+            assert await matcher.load_active_pairs(now_ts=expired_now) == []
+        finally:
+            await poly_c.close()
+            await sx_c.close()
+
+    asyncio.run(_check())

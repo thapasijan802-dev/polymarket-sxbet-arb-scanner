@@ -52,6 +52,7 @@ class Settings(BaseModel):
     max_bailout_slippage_pct: float = Field(default=0.025, ge=0.0, le=0.25)
 
     matcher_interval_sec: int = Field(default=5, ge=1)
+    post_kickoff_track_sec: float = Field(default=14400.0, ge=0.0)
     stale_tick_max_diff_sec: float = Field(default=2.0, gt=0.0)
     heartbeat_timeout_sec: float = Field(default=15.0, gt=1.0)
     min_match_confidence: float = Field(default=0.95, ge=0.0, le=1.0)
@@ -127,6 +128,7 @@ def get_settings() -> Settings:
         min_depth_cushion_mult=_parse_float(os.getenv("MIN_DEPTH_CUSHION_MULT"), 2.0),
         max_bailout_slippage_pct=_parse_float(os.getenv("MAX_BAILOUT_SLIPPAGE_PCT"), 0.025),
         matcher_interval_sec=_parse_int(os.getenv("MATCHER_INTERVAL_SEC"), 5),
+        post_kickoff_track_sec=_parse_float(os.getenv("POST_KICKOFF_TRACK_SEC"), 14400.0),
         stale_tick_max_diff_sec=_parse_float(os.getenv("STALE_TICK_MAX_DIFF_SEC"), 2.0),
         heartbeat_timeout_sec=_parse_float(os.getenv("HEARTBEAT_TIMEOUT_SEC"), 15.0),
         min_match_confidence=_parse_float(os.getenv("MIN_MATCH_CONFIDENCE"), 0.95),

@@ -398,30 +398,37 @@ class PolymarketClient:
         max_pages: int = 20,
         gamma_version: str | None = None,
         include_v2: bool = True,
+        post_kickoff_track_sec: float = 14400.0,
+        include_extra_sport_tags: bool = True,
     ) -> list[PolymarketMarket]:
-        """Fetch active, pre-match, strictly 2-outcome Polymarket sports markets.
+        """Fetch active pre-match & in-play strictly 2-outcome Polymarket sports markets.
 
-        Queries standard Gamma events plus ``version=v2`` (when ``include_v2=True``)
-        and supports both ``clobTokenIds`` and V2 ``positionIds``.
+        Queries general sports plus parent sport/country/league tags (Soccer, Tennis, NBA,
+        Hockey/NHL/KHL, Esports, NFL, MMA, Cricket, MLB) to bypass Gamma's ``offset=2000``
+        limit on single tags, and supports both ``clobTokenIds`` and V2 ``positionIds``.
         """
         now = now_ts if now_ts is not None else time.time()
-        query_passes: list[tuple[str | None, str, int, int]] = [
-            (gamma_version, "id", max_pages, limit),
-            (gamma_version, "volume", min(4, max_pages), min(25, limit)),
+        query_passes: list[tuple[int, str | None, str, int, int]] = [
+            (self.sports_tag_id, gamma_version, "id", max_pages, limit),
+            (self.sports_tag_id, gamma_version, "volume", min(4, max_pages), min(25, limit)),
         ]
         if include_v2 and gamma_version != "v2":
-            query_passes.append(("v2", "id", min(5, max_pages), limit))
+            query_passes.append((self.sports_tag_id, "v2", "id", min(5, max_pages), limit))
+        if include_extra_sport_tags and self.sports_tag_id == 100639 and max_pages >= 10:
+            # Parent sport/league/country tags uncovered beyond offset=2000 on general sports tag
+            for extra_tag in (100350, 864, 745, 100088, 899, 102908, 64, 450, 279, 517, 100381):
+                query_passes.append((extra_tag, gamma_version, "id", min(6, max_pages), limit))
 
         results: list[PolymarketMarket] = []
         seen_markets: set[tuple[str, tuple[str, ...]]] = set()
 
         async def _fetch_gamma_page(
-            version_tag: str | None, order_field: str, page_limit: int, offset: int
+            tag_id: int, version_tag: str | None, order_field: str, page_limit: int, offset: int
         ) -> list[dict[str, Any]]:
             params: dict[str, Any] = {
                 "active": "true",
                 "closed": "false",
-                "tag_id": self.sports_tag_id,
+                "tag_id": tag_id,
                 "limit": page_limit,
                 "offset": offset,
                 "order": order_field,
@@ -430,6 +437,8 @@ class PolymarketClient:
             if version_tag:
                 params["version"] = version_tag
             resp = await self.http.get(f"{self.gamma_url}/events", params=params)
+            if resp.status_code == 422:
+                return []
             resp.raise_for_status()
             try:
                 events = orjson.loads(resp.content)
@@ -437,7 +446,7 @@ class PolymarketClient:
                 events = json.loads(resp.text)
             return events if isinstance(events, list) else []
 
-        for version_tag, order_field, page_cap, page_limit in query_passes:
+        for tag_id, version_tag, order_field, page_cap, page_limit in query_passes:
             batch_size = 5
             done_pass = False
             for start_page in range(0, page_cap, batch_size):
@@ -446,7 +455,7 @@ class PolymarketClient:
                 end_page = min(page_cap, start_page + batch_size)
                 page_lists = await asyncio.gather(
                     *(
-                        _fetch_gamma_page(version_tag, order_field, page_limit, p_idx * page_limit)
+                        _fetch_gamma_page(tag_id, version_tag, order_field, page_limit, p_idx * page_limit)
                         for p_idx in range(start_page, end_page)
                     )
                 )
@@ -460,7 +469,7 @@ class PolymarketClient:
                     for ev in events:
                         if not isinstance(ev, dict):
                             continue
-                        if ev.get("closed") or ev.get("archived") or ev.get("live") is True:
+                        if ev.get("closed") or ev.get("archived"):
                             continue
 
                         ev_kickoff = (
@@ -491,8 +500,8 @@ class PolymarketClient:
                                 or _parse_iso_timestamp(m.get("startTime"))
                                 or ev_kickoff
                             )
-                            # Strictly pre-match only (ignore live/started games or missing start time)
-                            if kickoff is None or kickoff <= now:
+                            # Track pre-match and active in-play games until game finish/track window
+                            if kickoff is None or (now - kickoff) > post_kickoff_track_sec:
                                 continue
 
                             outcomes = [str(o).strip() for o in _parse_json_list(m.get("outcomes"))]
