@@ -255,6 +255,31 @@ _SUBPERIOD_TERMS = (
 _SUBPERIOD_RE = re.compile(r"\b(1h|2h|1q|2q|3q|4q|q1|q2|q3|q4)\b", re.IGNORECASE)
 _SERIES_LEN_RE = re.compile(r"\b(bo1|bo3|bo5)\b", re.IGNORECASE)
 _SUBGROUP_RE = re.compile(r"\b(women|women's|wnba|u21|u20|u19|u18|u23|reserves|b team)\b|\(w\)", re.IGNORECASE)
+_PLAYER_PROP_KEYWORDS = (
+    "receptions o/u",
+    "receiving yards",
+    "rushing yards",
+    "passing yards",
+    "passing completions",
+    "passing tds",
+    "passing touchdowns",
+    "rush attempts",
+    "longest reception",
+    "longest rush",
+    "interceptions o/u",
+    "kicking points",
+    "anytime touchdown",
+    "first touchdown",
+    "assists o/u",
+    "rebounds o/u",
+    "points o/u",
+    "three pointers",
+    "blocks o/u",
+    "steals o/u",
+    "strikeouts o/u",
+    "home runs",
+    "fantasy points",
+)
 _GENERIC_TEAM_TOKENS = frozenset({
     "fc", "cf", "sc", "ac", "fk", "sk", "osc", "club", "team", "city", "united", "real",
     "del", "los", "las", "san", "van", "von", "csd", "cd", "ca", "atletico", "sporting",
@@ -391,6 +416,12 @@ def deterministic_verify_pair(
             return "REJECTED", None, 0.99, "Polymarket Team Total cannot pair against SX Bet Game Total"
 
     if poly_kind == "total" and poly_line is not None and sx_line is not None:
+        if (
+            sx.market_type in {995, 1196, 1200}
+            or any(kw in poly_text_raw or kw in sx_text_raw for kw in _PLAYER_PROP_KEYWORDS)
+            or not (o1_low.startswith(("over", "under")) and o2_low.startswith(("over", "under")))
+        ):
+            return "REJECTED", None, 0.99, "Player prop total cannot pair with game/different-player total"
         if abs(poly_line - sx_line) < 1e-6 and abs((poly_line % 1.0) - 0.5) < 1e-6:
             poly_lows = [o.strip().lower() for o in poly.outcomes]
             over_idx = next((i for i, o in enumerate(poly_lows) if o == "over" or o.startswith("over ")), None)
@@ -576,6 +607,9 @@ def _is_poly_market_eligible(
     # Exclude explicit draw markets (e.g. "Will Arsenal vs Chelsea end in a draw?")
     if "draw" in q_low and ("end in a draw" in q_low or "tie" in q_low or m.group_item_title.lower() == "draw"):
         return False
+    # Exclude player proposition O/U markets (receptions, receiving yards, completions, etc.)
+    if any(kw in q_low for kw in _PLAYER_PROP_KEYWORDS):
+        return False
     # Exclude whole-number spread/total lines where push can occur
     if _WHOLE_LINE_EXCL_RE.search(q_low):
         return False
@@ -593,12 +627,16 @@ def _is_sx_market_eligible(
         return False
     if not _is_half_or_binary_line(m.line):
         return False
-    # Exclude player/team proposition Yes-No markets (e.g. SX t=995 'Player Name - Yes / No')
-    if m.market_type == 995:
+    # Exclude all player/team proposition markets (t=995 Yes/No, t=1196/1200 Player O/U, or named Over/Under)
+    if m.market_type in {995, 1196, 1200}:
         return False
     # Exclude pure "Draw" or "Tie / Not tie" or player-prop markets
     o1 = m.outcome_one_name.strip().lower()
     o2 = m.outcome_two_name.strip().lower()
+    if any(kw in o1 or kw in o2 for kw in _PLAYER_PROP_KEYWORDS):
+        return False
+    if m.line is not None and ("over" in o1 or "under" in o1) and not o1.startswith(("over", "under")):
+        return False
     if o1 in {"draw", "tie"} or o2 in {"draw", "tie", "not tie"}:
         return False
     if o1.endswith(" - yes") or o2.endswith(" - no"):

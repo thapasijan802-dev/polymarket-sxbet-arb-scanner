@@ -531,18 +531,22 @@ class ArbExecutor:
             if taking > 1000:
                 taking /= 1e6
 
-            if order_id and (taking <= 0.0 or making <= 0.0):
-                try:
-                    info = client.get_order(order_id)
-                    if isinstance(info, dict):
-                        size_matched = float(info.get("size_matched") or 0.0)
-                        avg_px = float(info.get("price") or limit_price)
-                        if size_matched > 0.0:
-                            taking = size_matched
-                            making = size_matched * avg_px
-                            success = True
-                except Exception:
-                    pass
+            if order_id and (taking <= 0.0 or making <= 0.0 or not success):
+                for retry_idx in range(2):
+                    if retry_idx > 0:
+                        time.sleep(0.35)
+                    try:
+                        info = client.get_order(order_id)
+                        if isinstance(info, dict):
+                            size_matched = float(info.get("size_matched") or 0.0)
+                            avg_px = float(info.get("price") or limit_price)
+                            if size_matched > 0.0:
+                                taking = size_matched
+                                making = size_matched * avg_px
+                                success = True
+                                break
+                    except Exception:
+                        break
 
             fill_price = (making / taking) if taking > 0.0 and making > 0.0 else limit_price
             return {
@@ -607,6 +611,7 @@ class ArbExecutor:
     async def _submit_sx_fok(self, pair: MatchedPair, min_taker_odds: float, stake_usd: float) -> dict[str, Any]:
         """Submit EIP-712 signed SX Bet V3 FOK order to ``POST /orders-v3``."""
         meta = await self._fetch_sx_metadata()
+        submit_ts = time.time()
         payload = self.sign_sxbet_eip712(
             pair.sx_market_hash,
             pair.sx_side,
@@ -633,16 +638,32 @@ class ArbExecutor:
         rem_raw = float(outcome.get("remainingAmount") or order_info.get("remainingAmount") or 0.0)
         if rem_raw > 1000:
             rem_raw /= 1e6
-        fill_amt = float(outcome.get("filledAmount") or order_info.get("filledAmount") or order_info.get("fillAmount") or 0.0)
+        fill_amt = float(
+            outcome.get("filledAmount")
+            or order_info.get("filledAmount")
+            or order_info.get("fillAmount")
+            or order_info.get("matchedAmount")
+            or 0.0
+        )
         if fill_amt > 1000:
             fill_amt /= 1e6
-        if fill_amt <= 0.0 and outcome_state in {"FILLED", "MATCHED", "SUCCESS", "COMPLETE"}:
+        if fill_amt <= 0.0 and (
+            outcome_state in {"FILLED", "MATCHED", "SUCCESS", "COMPLETE"}
+            or (0.0 < rem_raw < stake_usd - 0.01)
+        ):
             fill_amt = max(0.0, stake_usd - rem_raw)
 
         filled = (
-            outcome_state not in {"CANCELLED", "CANCELED", "REJECTED", "FAILED", "EXPIRED", "UNMATCHED"}
-            and (outcome_state in {"FILLED", "MATCHED", "SUCCESS", "COMPLETE"} or fill_amt >= SX_EXCHANGE_MIN_USD - 1e-6)
-            and fill_amt > 0.0
+            fill_amt >= 0.01
+            and (
+                outcome_state not in {"REJECTED", "FAILED", "EXPIRED", "UNMATCHED"}
+                or fill_amt >= SX_EXCHANGE_MIN_USD - 1e-6
+            )
+            and (
+                outcome_state in {"FILLED", "MATCHED", "SUCCESS", "COMPLETE"}
+                or fill_amt >= SX_EXCHANGE_MIN_USD - 1e-6
+                or (0.0 < rem_raw < stake_usd - 0.01)
+            )
         )
         raw_pct = outcome.get("avgFillPercentageOdds") or order_info.get("avgFillPercentageOdds") or order_info.get("percentageOdds")
         if raw_pct:
@@ -650,6 +671,56 @@ class ArbExecutor:
             fill_odds = (1.0 / p_fill) if 0.0 < p_fill < 1.0 else min_taker_odds
         else:
             fill_odds = min_taker_odds
+
+        # Ground-truth reconciliation against /trades-v3 so delayed/partial on-chain fills are never misreported as missed
+        if not filled and self.settings.sx_safe_address:
+            try:
+                await asyncio.sleep(0.35)
+                tr_resp = await self.http.get(
+                    f"{self.settings.sx_api_url}/trades-v3",
+                    params={"bettor": self.settings.sx_safe_address},
+                    headers=headers,
+                )
+                if tr_resp.status_code == 200:
+                    tr_data = (tr_resp.json().get("data") or {})
+                    for tr in tr_data.get("trades") or []:
+                        if not isinstance(tr, dict):
+                            continue
+                        own_ids = [str(x) for x in (tr.get("ownOrderIds") or [])]
+                        same_order = bool(order_hash and order_hash in own_ids)
+                        same_mkt_side = (
+                            str(tr.get("marketHash") or "") == pair.sx_market_hash
+                            and bool(tr.get("isBettingOutcomeOne")) == (pair.sx_side == 1)
+                        )
+                        tr_ts = 0.0
+                        raw_bt = str(tr.get("betTime") or tr.get("createdAt") or "")
+                        if raw_bt:
+                            try:
+                                from datetime import datetime
+                                tr_ts = datetime.fromisoformat(raw_bt.replace("Z", "+00:00")).timestamp()
+                            except Exception:
+                                tr_ts = 0.0
+                        if same_order or (same_mkt_side and tr_ts >= submit_ts - 3.0):
+                            rec_amt = float(tr.get("totalStake") or 0.0)
+                            if rec_amt > 1000:
+                                rec_amt /= 1e6
+                            if rec_amt > 0.0:
+                                filled = True
+                                fill_amt = rec_amt
+                                w_pct = float(tr.get("weightedAverageOdds") or 0.0)
+                                p_tr = w_pct / 1e20 if w_pct > 1.0 else 0.0
+                                if 0.0 < p_tr < 1.0:
+                                    fill_odds = 1.0 / p_tr
+                                logger.warning(
+                                    "SX Bet /trades-v3 reconciled delayed/partial fill ($%.2f @ %.4f) for %s",
+                                    fill_amt,
+                                    fill_odds,
+                                    pair.sx_market_hash,
+                                )
+                                break
+            except Exception as exc:
+                logger.debug("SX /trades-v3 reconciliation skipped: %s", exc)
+
         cancel_reason = str(outcome.get("cancelReason") or outcome.get("error") or order_info.get("error") or "")
         if not filled and cancel_reason:
             logger.info("SX Bet /orders-v3 not filled (%s): %s", outcome_state, cancel_reason)

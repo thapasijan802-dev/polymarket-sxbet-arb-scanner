@@ -16,7 +16,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config import Settings
 from executor import TradeExecutor
-from matcher import HybridMatcher, build_genai_client, canonicalize_sport, deterministic_verify_pair, init_sqlite_db, normalize_name
+from matcher import (
+    HybridMatcher,
+    _is_poly_market_eligible,
+    _is_sx_market_eligible,
+    build_genai_client,
+    canonicalize_sport,
+    deterministic_verify_pair,
+    init_sqlite_db,
+    normalize_name,
+)
 from math_engine import evaluate_arb_fast
 from models import MatchedPair
 from scanner import ArbScanner
@@ -522,3 +531,56 @@ def test_hockey_two_way_and_inplay_tracking_until_end(tmp_path) -> None:
             await sx_c.close()
 
     asyncio.run(_check())
+
+
+def test_player_prop_ou_cross_match_blocked() -> None:
+    """Verify SX player prop O/U (e.g. t=1196) and Poly player props cannot pair with team totals or wrong players."""
+    now = time.time()
+    pm_team = PolymarketMarket(
+        event_id="ev_det",
+        event_title="Bears vs. Lions",
+        event_slug="nfl-chi-det",
+        sport_tags=["Football", "NFL"],
+        market_id="pm_det",
+        condition_id="0xdet",
+        question="Bears vs. Lions: O/U 24.5",
+        group_item_title="",
+        outcomes=["Over", "Under"],
+        clob_token_ids=["tok_o", "tok_u"],
+        outcome_prices=[0.4, 0.6],
+        kickoff_ts=now + 3600,
+        neg_risk=False,
+    )
+    pm_player = PolymarketMarket(
+        event_id="ev_det2",
+        event_title="Bears vs. Lions",
+        event_slug="nfl-chi-det",
+        sport_tags=["Football", "NFL"],
+        market_id="pm_p",
+        condition_id="0xp",
+        question="Evan Engram: Receptions O/U 4.5",
+        group_item_title="",
+        outcomes=["Over", "Under"],
+        clob_token_ids=["tok_po", "tok_pu"],
+        outcome_prices=[0.4, 0.6],
+        kickoff_ts=now + 3600,
+        neg_risk=False,
+    )
+    sx_player = SXBetMarket(
+        event_id="sx_det",
+        market_hash="0xsx_player",
+        market_type=1196,
+        sport_label="Football",
+        league_label="NFL",
+        team_one_name="Detroit Lions",
+        team_two_name="Chicago Bears",
+        outcome_one_name="Kalif Raymond Over 24.5",
+        outcome_two_name="Kalif Raymond Under 24.5",
+        outcome_void_name="NO_CONTEST",
+        line=24.5,
+        kickoff_ts=now + 3600,
+    )
+    assert _is_sx_market_eligible(sx_player, now) is False
+    assert _is_poly_market_eligible(pm_player, now) is False
+    vk, pair, _, _ = deterministic_verify_pair(pm_team, sx_player, "american_football")
+    assert vk == "REJECTED" and pair is None

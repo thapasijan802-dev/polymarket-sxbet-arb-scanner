@@ -786,6 +786,60 @@ def test_sxbet_v3_orders_array_payload_and_outcome_parsing(tmp_path: Path) -> No
         assert res_ok["order_hash"] == "0xord_fill"
         assert res_ok["stake_usd"] == pytest.approx(1.01)
         assert res_ok["fill_odds"] == pytest.approx(2.0)
+
+        # Delayed/reconciled on-chain fill via /trades-v3 even if /orders-v3 returned CANCELLED
+        def _sx_trades_reconcile(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/orders-v3":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": {
+                            "orders": [
+                                {
+                                    "orderId": "0xord_cancel",
+                                    "status": "SUBMITTED",
+                                    "outcome": {"state": "CANCELLED", "remainingAmount": "9210000", "cancelReason": "NO_LIQUIDITY"},
+                                }
+                            ]
+                        },
+                    },
+                )
+            if request.url.path == "/trades-v3":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": {
+                            "trades": [
+                                {
+                                    "marketHash": pair.sx_market_hash,
+                                    "isBettingOutcomeOne": False,
+                                    "ownOrderIds": ["0xord_cancel"],
+                                    "totalStake": "9210000",
+                                    "weightedAverageOdds": "47500001676167268702",
+                                }
+                            ]
+                        },
+                    },
+                )
+            return _sx_handler(request)
+
+        mode_flag["fill"] = False
+        ex_rec = ArbExecutor(
+            Settings(
+                sx_private_key=acct.key.hex(),
+                sx_safe_address=acct.address,
+                dry_run=False,
+                live_trading_enabled=True,
+            ),
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_sx_trades_reconcile)),
+        )
+        res_rec = await ex_rec._submit_sx_fok(pair, 2.10, 9.21)
+        await ex_rec.http.aclose()
+        assert res_rec["filled"] is True
+        assert res_rec["stake_usd"] == pytest.approx(9.21)
+        assert res_rec["fill_odds"] == pytest.approx(1.0 / 0.47500001676167268702, rel=1e-4)
         await client.aclose()
 
     asyncio.run(_run())
