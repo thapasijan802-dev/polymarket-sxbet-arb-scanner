@@ -360,6 +360,8 @@ class PolymarketClient:
         self._books: dict[str, _LocalTokenBook] = {}
         # Cache (min_order_size_shares, tick_size) per token_id from CLOB book responses
         self._constraints: dict[str, tuple[float, float]] = {}
+        self._sports_tag_cache: list[int] = []
+        self._sports_tag_cache_ts: float = 0.0
 
     def get_token_constraints(self, token_id: str) -> tuple[float, float]:
         """Return ``(min_order_size_shares, tick_size)`` for ``token_id`` (defaults ``(5.0, 0.01)``)."""
@@ -390,6 +392,35 @@ class PolymarketClient:
             if self.proxy_http is not self.http:
                 await self.proxy_http.aclose()
 
+    async def _get_dynamic_sports_tag_ids(self, now_ts: float) -> list[int]:
+        """Discover league/country primary tags from Gamma ``/sports`` (cached 1h)."""
+        if self._sports_tag_cache and (now_ts - self._sports_tag_cache_ts) < 3600.0:
+            return self._sports_tag_cache
+        discovered: list[int] = []
+        seen: set[int] = set()
+        try:
+            resp = await self.http.get(f"{self.gamma_url}/sports")
+            if resp.status_code == 200:
+                rows = orjson.loads(resp.content)
+                if isinstance(rows, list):
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        raw_tags = str(row.get("tags") or "")
+                        for part in raw_tags.split(","):
+                            part_s = part.strip()
+                            if part_s.isdigit():
+                                tid = int(part_s)
+                                if tid not in {1, self.sports_tag_id} and tid not in seen:
+                                    seen.add(tid)
+                                    discovered.append(tid)
+        except Exception:
+            return self._sports_tag_cache
+        if discovered:
+            self._sports_tag_cache = discovered
+            self._sports_tag_cache_ts = now_ts
+        return self._sports_tag_cache
+
     async def fetch_prematch_binary_markets(
         self,
         *,
@@ -404,8 +435,9 @@ class PolymarketClient:
         """Fetch active pre-match & in-play strictly 2-outcome Polymarket sports markets.
 
         Queries general sports plus parent sport/country/league tags (Soccer, Tennis, NBA,
-        Hockey/NHL/KHL, Esports, NFL, MMA, Cricket, MLB) to bypass Gamma's ``offset=2000``
-        limit on single tags, and supports both ``clobTokenIds`` and V2 ``positionIds``.
+        NCAAF/NCAAB, EPL/UCL/UEL/COL, Serie A/Bundesliga/Ligue 1/La Liga/Saudi/Swiss/Scottish/etc.,
+        Hockey/NHL/KHL/SHL, Esports CS2/Valorant/Dota2, NFL, MMA, Cricket, MLB) to bypass Gamma's
+        ``offset=2000`` limit on single tags, and supports both ``clobTokenIds`` and V2 ``positionIds``.
         """
         now = now_ts if now_ts is not None else time.time()
         query_passes: list[tuple[int, str | None, str, int, int]] = [
@@ -415,9 +447,24 @@ class PolymarketClient:
         if include_v2 and gamma_version != "v2":
             query_passes.append((self.sports_tag_id, "v2", "id", min(5, max_pages), limit))
         if include_extra_sport_tags and self.sports_tag_id == 100639 and max_pages >= 10:
-            # Parent sport/league/country tags uncovered beyond offset=2000 on general sports tag
-            for extra_tag in (100350, 864, 745, 100088, 899, 102908, 64, 450, 279, 517, 100381):
-                query_passes.append((extra_tag, gamma_version, "id", min(6, max_pages), limit))
+            # Parent sport tags (up to 6 pages) + targeted country/league tags (up to 2 pages each)
+            parent_tags = (100350, 864, 745, 100088, 899, 102908, 64, 450, 279, 517, 100381)
+            league_tags = (
+                100351, 101178, 100149, 306, 1234, 101787, 102763, 100618, 1494, 102070,
+                101735, 101772, 102650, 105704, 102872, 102643, 104319, 104930, 105931,
+                102562, 102448, 102870, 102593, 105242, 104388, 102669, 103095, 102906,
+                105938, 100780, 101672, 102366,
+            )
+            seen_extra: set[int] = {self.sports_tag_id}
+            for extra_tag in parent_tags:
+                if extra_tag not in seen_extra:
+                    seen_extra.add(extra_tag)
+                    query_passes.append((extra_tag, gamma_version, "id", min(6, max_pages), limit))
+            dynamic_tags = await self._get_dynamic_sports_tag_ids(now)
+            for extra_tag in (*league_tags, *dynamic_tags[:30]):
+                if extra_tag not in seen_extra:
+                    seen_extra.add(extra_tag)
+                    query_passes.append((extra_tag, gamma_version, "id", min(2, max_pages), limit))
 
         results: list[PolymarketMarket] = []
         seen_markets: set[tuple[str, tuple[str, ...]]] = set()

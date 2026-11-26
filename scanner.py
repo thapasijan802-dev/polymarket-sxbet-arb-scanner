@@ -775,10 +775,13 @@ class ArbScanner:
                 continue
             try:
                 t_sync = time.perf_counter()
+                sync_tasks: list[Any] = []
                 if market_hashes and self._venue_ready.get("sxbet"):
-                    await self.resync_sxbet(market_hashes)
+                    sync_tasks.append(self.resync_sxbet(market_hashes))
                 if token_ids and self._venue_ready.get("polymarket"):
-                    await self.resync_polymarket(token_ids)
+                    sync_tasks.append(self.resync_polymarket(token_ids))
+                if sync_tasks:
+                    await asyncio.gather(*sync_tasks)
                 elapsed = time.perf_counter() - t_sync
                 logger.info(
                     "Continuous price sync OK (%.1fs) | %d SX hashes & %d Poly tokens refreshed",

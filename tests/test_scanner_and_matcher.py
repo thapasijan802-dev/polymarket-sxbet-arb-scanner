@@ -23,6 +23,7 @@ from matcher import (
     build_genai_client,
     canonicalize_sport,
     deterministic_verify_pair,
+    normalize_name,
     init_sqlite_db,
     normalize_name,
     validate_canonical_pair,
@@ -725,3 +726,85 @@ def test_canonical_validator_rejects_stat_mismatches_and_non_opposing_sides() ->
     assert ok_ml_same is False and "non-opposing" in reason_ml_same.lower()
     ok_ml_opp, _ = validate_canonical_pair(pm_ml, sx_ml, poly_idx=0, sx_side=2)
     assert ok_ml_opp is True
+
+
+def test_team_and_city_normalization_for_cross_league_fixtures() -> None:
+    """Verify NBA Spurs vs EPL Tottenham separation, city aliases (Moskva->Moscow), and Esports xXx tags."""
+    now = time.time()
+
+    # 1. NBA Lakers vs. Spurs must NOT be poisoned into 'tottenham hotspur'
+    assert normalize_name("Spurs") == "spurs"
+    assert normalize_name("San Antonio Spurs") == "san antonio spurs"
+    pm_nba = PolymarketMarket(
+        event_id="ev_nba_sas",
+        event_title="Lakers vs. Spurs",
+        event_slug="nba-lal-sas",
+        sport_tags=["Basketball", "NBA"],
+        market_id="pm_nba_sas",
+        condition_id="0xnbasas",
+        question="Lakers vs. Spurs",
+        group_item_title="",
+        outcomes=["Lakers", "Spurs"],
+        clob_token_ids=["tok_lal", "tok_sas"],
+        outcome_prices=[0.48, 0.52],
+        kickoff_ts=now + 3600,
+        neg_risk=False,
+    )
+    sx_nba = SXBetMarket(
+        event_id="sx_nba_sas",
+        market_hash="0xsx_nba_sas",
+        market_type=226,
+        sport_label="Basketball",
+        league_label="NBA",
+        team_one_name="San Antonio Spurs",
+        team_two_name="L.A. Lakers",
+        outcome_one_name="San Antonio Spurs",
+        outcome_two_name="L.A. Lakers",
+        outcome_void_name="NO_CONTEST",
+        line=None,
+        kickoff_ts=now + 3600,
+    )
+    vk_nba, pair_nba, _, reason_nba = deterministic_verify_pair(pm_nba, sx_nba, "basketball")
+    assert vk_nba == "MATCHED", reason_nba
+    assert pair_nba is not None
+    # Poly outcome 0 ("Lakers") pairs with SX side 1 ("San Antonio Spurs")
+    assert pair_nba.poly_outcome == "Lakers"
+    assert pair_nba.sx_target_outcome_name == "San Antonio Spurs"
+
+    # 2. KHL Moskva -> Moscow token translation
+    assert normalize_name("CSKA Moskva") == "cska moscow"
+    pm_khl = PolymarketMarket(
+        event_id="ev_khl",
+        event_title="Spartak Moscow vs. CSKA Moscow",
+        event_slug="khl-spr-cska",
+        sport_tags=["Hockey", "KHL"],
+        market_id="pm_khl",
+        condition_id="0xkhl",
+        question="Spartak Moscow vs. CSKA Moscow",
+        group_item_title="",
+        outcomes=["Spartak Moscow", "CSKA Moscow"],
+        clob_token_ids=["tok_sp", "tok_cs"],
+        outcome_prices=[0.5, 0.5],
+        kickoff_ts=now + 3600,
+        neg_risk=False,
+    )
+    sx_khl = SXBetMarket(
+        event_id="sx_khl",
+        market_hash="0xsx_khl",
+        market_type=226,
+        sport_label="Hockey",
+        league_label="KHL",
+        team_one_name="HC Spartak Moscow",
+        team_two_name="CSKA Moskva",
+        outcome_one_name="HC Spartak Moscow",
+        outcome_two_name="CSKA Moskva",
+        outcome_void_name="NO_CONTEST",
+        line=None,
+        kickoff_ts=now + 3600,
+    )
+    ok_khl, reason_khl = validate_canonical_pair(pm_khl, sx_khl, poly_idx=0, sx_side=2)
+    assert ok_khl is True, reason_khl
+
+    # 3. Esports xXx wrapper stripping
+    assert normalize_name("xXxMasterProMegaTeamxXx") == "masterpromegateam"
+    assert normalize_name("MasterProMegaTeam") == "masterpromegateam"

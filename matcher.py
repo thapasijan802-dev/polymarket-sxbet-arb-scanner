@@ -39,8 +39,8 @@ TEAM_ALIASES: dict[str, str] = {
     "man utd": "manchester united",
     "man united": "manchester united",
     "man city": "manchester city",
-    "spurs": "tottenham hotspur",
     "tottenham": "tottenham hotspur",
+    "san antonio spurs": "san antonio spurs",
     "wolves": "wolverhampton wanderers",
     "wolverhampton": "wolverhampton wanderers",
     "psg": "paris saint germain",
@@ -84,6 +84,19 @@ _SPORT_CANONICAL: dict[str, str] = {
     "champions league": "soccer",
     "ucl": "soccer",
     "la liga": "soccer",
+    "europa league": "soccer",
+    "conference league": "soccer",
+    "j league": "soccer",
+    "j-league": "soccer",
+    "saudi": "soccer",
+    "swiss super league": "soccer",
+    "scottish premiership": "soccer",
+    "allsvenskan": "soccer",
+    "eliteserien": "soccer",
+    "primeira liga": "soccer",
+    "eredivisie": "soccer",
+    "k2-league": "soccer",
+    "k1-league": "soccer",
     "bundesliga": "soccer",
     "serie a": "soccer",
     "ligue 1": "soccer",
@@ -111,6 +124,7 @@ _SPORT_CANONICAL: dict[str, str] = {
     "valorant": "esports",
     "nhl": "hockey",
     "khl": "hockey",
+    "shl": "hockey",
     "hockey": "hockey",
     "ice hockey": "hockey",
     "mlb": "baseball",
@@ -136,13 +150,29 @@ _FUTURES_EXCL_KEYWORDS = (
 _LINE_NUM_RE = re.compile(r"(?:^|\s)([+-]?\d+(?:\.\d+)?)(?=\s|$|:)")
 
 
+_CITY_TOKEN_MAP: dict[str, str] = {
+    "moskva": "moscow",
+    "munchen": "munich",
+    "koln": "cologne",
+    "praha": "prague",
+    "wien": "vienna",
+    "lisboa": "lisbon",
+    "kobenhavn": "copenhagen",
+}
+
+
 def normalize_name(name: str) -> str:
-    """Normalize team/player names: ASCII-fold, lowercase, strip club affixes, apply alias map."""
+    """Normalize team/player names: ASCII-fold, lowercase, strip club affixes, apply city/alias maps."""
     folded = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
     # Collapse punctuated initialisms like "L.A." -> "LA" or "D.C." -> "DC" before splitting
     compact = re.sub(r"\b([a-zA-Z])\.([a-zA-Z])\.", r"\1\2", folded)
     cleaned = _NON_ALNUM_RE.sub(" ", compact.lower())
-    tokens = [tok for tok in _MULTI_SPACE_RE.sub(" ", cleaned).strip().split(" ") if tok and tok not in _STRIP_TOKENS]
+    cleaned = re.sub(r"\bxxx([a-z0-9]+)xxx\b", r"\1", cleaned)
+    tokens = [
+        _CITY_TOKEN_MAP.get(tok, tok)
+        for tok in _MULTI_SPACE_RE.sub(" ", cleaned).strip().split(" ")
+        if tok and tok not in _STRIP_TOKENS
+    ]
     joined = " ".join(tokens)
     return TEAM_ALIASES.get(joined, joined)
 
@@ -641,7 +671,9 @@ def validate_canonical_pair(
             p_raw = poly.outcomes[poly_idx]
             sx_t_raw = sx.outcome_one_name if sx_side == 1 else sx.outcome_two_name
             other_sx_raw = sx.outcome_two_name if sx_side == 1 else sx.outcome_one_name
-            if _team_match_score(p_raw, sx_t_raw) >= 0.3 or _team_match_score(p_raw, other_sx_raw) < 0.8:
+            score_same = _team_match_score(p_raw, sx_t_raw)
+            score_other = _team_match_score(p_raw, other_sx_raw)
+            if score_other < 0.8 or score_same >= score_other:
                 return False, f"Non-opposing moneyline outcomes ({p_raw} vs {sx_t_raw})"
 
     return True, "OK"
@@ -1388,16 +1420,36 @@ class HybridMatcher:
             return None
 
         max_retries = 2
-        fallback_model = "gemini-3.5-flash"
-        for attempt in range(max_retries + 1):
+        fallback_chain = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash")
+        tried_models: set[str] = set()
+
+        def _next_fallback(current: str) -> str | None:
+            for cand in fallback_chain:
+                if cand != current and cand not in tried_models:
+                    return cand
+            return None
+
+        attempt = 0
+        while attempt <= max_retries:
             await self._pacer.acquire()
+            tried_models.add(self._active_gemini_model)
             try:
                 return await asyncio.to_thread(_call, self._active_gemini_model)
             except Exception as exc:
                 err_str = str(exc)
                 if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                    delay = parse_retry_delay_sec(err_str, default_sec=60.0)
+                    nxt = _next_fallback(self._active_gemini_model)
+                    if delay > 65.0 and nxt is not None:
+                        logger.warning(
+                            "Gemini 429 long quota stall (%.1fs) on %s; failing over to %s",
+                            delay,
+                            self._active_gemini_model,
+                            nxt,
+                        )
+                        self._active_gemini_model = nxt
+                        continue
                     if attempt < max_retries:
-                        delay = parse_retry_delay_sec(err_str, default_sec=60.0)
                         logger.warning(
                             "Gemini 429 rate limit (%s vs %s); sleeping %.1fs before retry %d/%d",
                             poly.market_id,
@@ -1407,40 +1459,20 @@ class HybridMatcher:
                             max_retries,
                         )
                         await self._sleeper(delay)
+                        attempt += 1
                         continue
                     raise _GeminiRateLimitError(err_str) from exc
-                # Automatic fallback if configured model returns 404 NOT_FOUND
-                if "404" in err_str and self._active_gemini_model != fallback_model:
-                    logger.warning(
-                        "Model %s unavailable (%s); switching to %s",
-                        self._active_gemini_model,
-                        exc,
-                        fallback_model,
-                    )
-                    self._active_gemini_model = fallback_model
-                    try:
-                        return await asyncio.to_thread(_call, fallback_model)
-                    except Exception as fallback_exc:
-                        fb_str = str(fallback_exc)
-                        if "429" in fb_str or "RESOURCE_EXHAUSTED" in fb_str:
-                            if attempt < max_retries:
-                                delay = parse_retry_delay_sec(fb_str, default_sec=60.0)
-                                logger.warning(
-                                    "Gemini fallback 429; sleeping %.1fs before retry %d/%d",
-                                    delay,
-                                    attempt + 1,
-                                    max_retries,
-                                )
-                                await self._sleeper(delay)
-                                continue
-                            raise _GeminiRateLimitError(fb_str) from fallback_exc
+                if "404" in err_str or "NOT_FOUND" in err_str:
+                    nxt = _next_fallback(self._active_gemini_model)
+                    if nxt is not None:
                         logger.warning(
-                            "Gemini fallback call failed (%s vs %s): %s",
-                            poly.market_id,
-                            sx.market_hash,
-                            fallback_exc,
+                            "Model %s unavailable (%s); switching to %s",
+                            self._active_gemini_model,
+                            exc,
+                            nxt,
                         )
-                        return None
+                        self._active_gemini_model = nxt
+                        continue
                 logger.warning("Gemini match call failed (%s vs %s): %s", poly.market_id, sx.market_hash, exc)
                 return None
         return None
@@ -1517,7 +1549,7 @@ class HybridMatcher:
         self,
         *,
         drain: bool = False,
-        default_batch_cap: int = 20,
+        default_batch_cap: int = 40,
         max_hours_ahead: float | None = None,
     ) -> list[MatchedPair]:
         """Execute one full discovery + matching cycle and return all active verified pairs."""
