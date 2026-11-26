@@ -316,6 +316,8 @@ class DashboardState:
             pair = pair_map.get(mk)
             if not row.get("sx_target_outcome_name"):
                 row["sx_target_outcome_name"] = pair.sx_target_outcome_name if pair is not None else f"Side {row.get('sx_side', '?')}"
+            if not row.get("poly_question") and pair is not None:
+                row["poly_question"] = pair.poly_question
 
         rep = generate_report(self.settings)
         locked_pnl = sum(
@@ -497,7 +499,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="panel">
     <div class="panel-head">
       <h2>Executed Bets Ledger (Both Venues, Triggered vs. Bought Price &amp; P&amp;L)</h2>
-      <span id="exec-summary" class="mono" style="color:var(--muted);"></span>
+      <div class="controls">
+        <span id="exec-summary" class="mono" style="color:var(--muted);"></span>
+        <select id="exec-mode-filter" class="control" onchange="renderLast()" aria-label="Filter execution mode">
+          <option value="">All Modes</option>
+          <option value="LIVE">LIVE Only</option>
+          <option value="DRY_RUN">DRY_RUN Only</option>
+        </select>
+        <select id="exec-limit-select" class="control" onchange="renderLast()" aria-label="Show more executed bets">
+          <option value="10" selected>Show: 10 (Show More)</option>
+          <option value="25">Show: 25</option>
+          <option value="50">Show: 50</option>
+          <option value="99999">Show: All</option>
+        </select>
+      </div>
     </div>
     <table>
       <thead>
@@ -511,6 +526,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </thead>
       <tbody id="exec-body"></tbody>
     </table>
+    <div class="table-foot">
+      <span id="exec-count">Showing 0 of 0 bets</span>
+      <button id="exec-show-more-btn" class="more-btn" onclick="showMoreExecRows()" style="display:none;">Show More (+25)</button>
+    </div>
   </div>
 
   <div class="panel">
@@ -607,7 +626,17 @@ function render(s) {
   }).join('');
 
   document.getElementById('exec-summary').textContent = `Live Both-Filled: ${a.bets_both_filled_live || 0} | Live Placed: ${a.bets_placed_live || 0} | Total Log: ${a.total_executions || 0}`;
-  document.getElementById('exec-body').innerHTML = (s.executions || []).map(e => {
+  const execModeFilter = (document.getElementById('exec-mode-filter').value || '');
+  const execLimitVal = Number(document.getElementById('exec-limit-select').value || 10);
+  const execAll = (s.executions || []).filter(e => !execModeFilter || e.mode === execModeFilter);
+  const execRows = execAll.slice(0, execLimitVal);
+  document.getElementById('exec-count').textContent = `Showing ${execRows.length} of ${execAll.length} executed bets`;
+  const execMoreBtn = document.getElementById('exec-show-more-btn');
+  execMoreBtn.style.display = execAll.length > execRows.length ? 'inline-block' : 'none';
+  if (execAll.length > execRows.length) {
+    execMoreBtn.textContent = `Show More (${Math.min(25, execAll.length - execRows.length)} more)`;
+  }
+  document.getElementById('exec-body').innerHTML = execRows.map(e => {
     const stCls = (e.status === 'BOTH_FILLED' || e.status === 'BOTH_FILLED_RECOVERED') ? 'b-ok' : (e.status === 'UNHEDGED_CRITICAL' || e.status === 'GEOBLOCKED' ? 'b-bad' : 'b-warn');
     const polyFilled = Number(e.poly_usd_spent || 0) > 0;
     const sxFilled = Number(e.sx_stake_usd || 0) > 0;
@@ -618,9 +647,10 @@ function render(s) {
     const pnl = Number(e.expected_locked_profit_usd || 0);
     const pnlCls = pnl > 0 ? 'pos' : (pnl < 0 ? 'bad' : 'neg');
     const pnlSign = pnl > 0 ? '+' : (pnl < 0 ? '-' : '');
+    const qSub = e.poly_question ? `<div style="color:var(--muted);font-size:11px;">${e.poly_question}</div>` : '';
     return `<tr>
       <td><div class="mono">${fmtTs((e.trigger_ts_ms || 0) / 1000)} UTC</div><div><span class="badge b-warn">${e.mode}</span> <span style="color:var(--muted);font-size:11px;">${e.trade_id}</span></div></td>
-      <td>${e.event_name}</td>
+      <td><div>${e.event_name}</div>${qSub}</td>
       <td><span class="badge ${stCls}">${e.status}</span></td>
       <td class="mono">${polyBuyTxt}</td>
       <td class="mono">${sxBuyTxt}</td>
@@ -652,6 +682,13 @@ function showMoreRows() {
   const sel = document.getElementById('limit-select');
   const cur = Number(sel.value || 15);
   const nextVal = cur < 50 ? '50' : (cur < 100 ? '100' : (cur < 250 ? '250' : '99999'));
+  sel.value = nextVal;
+  renderLast();
+}
+function showMoreExecRows() {
+  const sel = document.getElementById('exec-limit-select');
+  const cur = Number(sel.value || 10);
+  const nextVal = cur < 25 ? '25' : (cur < 50 ? '50' : '99999');
   sel.value = nextVal;
   renderLast();
 }

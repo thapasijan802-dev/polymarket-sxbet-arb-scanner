@@ -420,6 +420,14 @@ def deterministic_verify_pair(
 
     # 6. Half-point Spreads / Asian Handicaps across all sports
     if poly_kind == "spread" and poly_line is not None and sx_line is not None:
+        if sport == "tennis":
+            pm_is_sets = "set handicap" in poly_text_raw or "sets" in poly_text_raw
+            pm_is_games = "game handicap" in poly_text_raw or "games" in poly_text_raw
+            sx_is_sets = "(sets)" in sx_text_raw or sx.market_type == 866
+            if pm_is_sets and not sx_is_sets:
+                return "REJECTED", None, 0.99, "Tennis unit mismatch: Polymarket Set Handicap vs SX Game Handicap"
+            if pm_is_games and sx_is_sets:
+                return "REJECTED", None, 0.99, "Tennis unit mismatch: Polymarket Game Handicap vs SX Set Handicap"
         if abs(poly_line - sx_line) < 1e-6 and abs((poly_line % 1.0) - 0.5) < 1e-6:
             for p_idx in (0, 1):
                 for sx_side_cand in (1, 2):

@@ -280,6 +280,8 @@ def test_dashboard_endpoints_snapshot_and_kill_switch(tmp_path: Path) -> None:
         assert "Polymarket" in html_resp.text
         assert "limit-select" in html_resp.text
         assert "Show: 15 (Show More)" in html_resp.text
+        assert "exec-limit-select" in html_resp.text
+        assert "exec-mode-filter" in html_resp.text
         assert "sport-filter" in html_resp.text
         assert "kpi-bets" in html_resp.text
 

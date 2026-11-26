@@ -320,3 +320,57 @@ def test_scanner_telemetry_top3_tightest_spreads_and_stale_counters(tmp_path: Pa
     snap2 = scanner.build_telemetry_snapshot(now_ts=t0 + 0.2)
     assert snap2["ticks_evaluated"] == 0
     assert snap2["ticks_stale_skipped"] == 0
+
+
+def test_tennis_set_handicap_rejects_sx_game_handicap() -> None:
+    from matcher import deterministic_verify_pair
+
+    now = 1_800_000_000.0
+    pm = PolymarketMarket(
+        event_id="ev_t1",
+        event_title="Semen Pankin vs Petr Bar Biryukov",
+        event_slug="tennis-pankin-biryukov",
+        sport_tags=["Tennis"],
+        market_id="pm_t1",
+        condition_id="0xt1",
+        question="Set Handicap: Semen Pankin (-1.5) vs Petr Bar Biryukov (+1.5)",
+        group_item_title="",
+        outcomes=["Semen Pankin", "Petr Bar Biryukov"],
+        clob_token_ids=["tok_p", "tok_b"],
+        outcome_prices=[0.4, 0.6],
+        kickoff_ts=now + 3600,
+        neg_risk=False,
+    )
+    sx_games = SXBetMarket(
+        event_id="sx_t1",
+        market_hash="0xsx_games",
+        market_type=201,
+        sport_label="Tennis",
+        league_label="ITF",
+        team_one_name="Semen Pankin",
+        team_two_name="Petr Bar Biryukov",
+        outcome_one_name="Semen Pankin +1.5",
+        outcome_two_name="Petr Bar Biryukov -1.5",
+        outcome_void_name="",
+        line=1.5,
+        kickoff_ts=now + 3600,
+    )
+    sx_sets = SXBetMarket(
+        event_id="sx_t1",
+        market_hash="0xsx_sets",
+        market_type=866,
+        sport_label="Tennis",
+        league_label="ITF",
+        team_one_name="Semen Pankin",
+        team_two_name="Petr Bar Biryukov",
+        outcome_one_name="Semen Pankin +1.5 (sets)",
+        outcome_two_name="Petr Bar Biryukov -1.5 (sets)",
+        outcome_void_name="",
+        line=1.5,
+        kickoff_ts=now + 3600,
+    )
+    vk_bad, _, _, rsn_bad = deterministic_verify_pair(pm, sx_games, "tennis")
+    assert vk_bad == "REJECTED"
+    assert "unit mismatch" in rsn_bad.lower()
+    vk_ok, pair_ok, _, _ = deterministic_verify_pair(pm, sx_sets, "tennis")
+    assert vk_ok == "MATCHED" and pair_ok is not None
