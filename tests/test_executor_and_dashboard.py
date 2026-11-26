@@ -306,6 +306,8 @@ def test_dashboard_endpoints_snapshot_and_kill_switch(tmp_path: Path) -> None:
         assert "log-cat-filter" in html_resp.text
         assert "price-chart-svg" in html_resp.text
         assert "chart-market-select" in html_resp.text
+        assert "chart-modal" in html_resp.text
+        assert "openMarketChartModal" in html_resp.text
         assert "sport-filter" in html_resp.text
         assert "kpi-bets" in html_resp.text
 

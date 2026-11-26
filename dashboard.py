@@ -417,7 +417,7 @@ class DashboardState:
                 "max_stake_per_leg_usd": self.settings.max_stake_per_leg_usd,
             },
             "markets": markets,
-            "price_history": self.scanner.get_price_history_snapshot([str(m.get("match_key") or "") for m in markets[:30]]),
+            "price_history": self.scanner.get_price_history_snapshot([str(m.get("match_key") or "") for m in markets[:100]]),
             "executions": executions,
             "transfers": self.transfers,
             "logs": LIVE_LOG_BUFFER.recent(150),
@@ -500,6 +500,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .log-ts { color: var(--muted); flex: 0 0 auto; }
     .log-msg { color: #dbe6f6; white-space: pre-wrap; word-break: break-word; }
     .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); margin-right: 6px; box-shadow: 0 0 6px var(--green); }
+    tr.mkt-row { cursor: pointer; transition: background 0.12s; }
+    tr.mkt-row:hover { background: rgba(59,130,246,0.10); }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(6,9,15,0.82); backdrop-filter: blur(3px); z-index: 9999; display: none; align-items: center; justify-content: center; padding: 16px; }
+    .modal-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; width: min(880px, 100%); padding: 16px 18px; box-shadow: 0 20px 50px rgba(0,0,0,0.65); }
   </style>
 </head>
 <body>
@@ -650,6 +654,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </table>
   </div>
 
+  <div id="chart-modal" class="modal-backdrop" onclick="if (event.target === this) closeMarketChartModal()">
+    <div class="modal-card">
+      <div class="panel-head">
+        <div>
+          <h2 id="modal-chart-title" style="margin:0;font-size:16px;">Live Market Price Chart</h2>
+          <div id="modal-chart-sub" class="mono" style="color:var(--muted);font-size:11.5px;margin-top:3px;"></div>
+        </div>
+        <button class="more-btn" onclick="closeMarketChartModal()">Close &times;</button>
+      </div>
+      <div id="modal-chart-stats" class="pills" style="margin-bottom:10px;"></div>
+      <svg id="modal-chart-svg" viewBox="0 0 820 220" style="width:100%;height:220px;background:#090d15;border:1px solid var(--border);border-radius:8px;display:block;"></svg>
+    </div>
+  </div>
+
 <script>
 let lastSnap = null;
 function fmtTs(ts) { return ts ? new Date(ts * 1000).toISOString().slice(5, 16).replace('T', ' ') : '--'; }
@@ -715,7 +733,7 @@ function render(s) {
     const mCls = m.net_margin_pct > 0 ? 'pos' : 'neg';
     const elBadge = m.micro_eligible ? '<span class="badge b-ok">YES</span>' : `<span class="badge b-warn" title="${m.micro_reason}">NO</span>`;
     const frBadge = m.is_non_stale ? '<span class="badge b-ok">SYNC</span>' : `<span class="badge b-warn">SKEW ${m.skew_sec.toFixed(1)}s</span>`;
-    return `<tr style="cursor:pointer;" onclick="selectChartMarket('${m.match_key}')" title="Click to plot live Polymarket & SX Bet prices">
+    return `<tr class="mkt-row" onclick="openMarketChartModal('${m.match_key}')" title="Click to open Live Polymarket & SX Bet Price Chart">
       <td><div>${m.event_title}</div><div style="color:var(--muted);font-size:11px;">${fmtTs(m.kickoff_ts)} UTC</div></td>
       <td>${m.sport} / ${m.league || 'N/A'} (t=${m.sx_market_type})</td>
       <td class="mono">${m.poly_outcome} @ ${m.poly_ask.toFixed(4)} (${m.poly_size.toFixed(1)}sh)</td>
@@ -795,43 +813,29 @@ function render(s) {
   }).join('') : '<tr><td colspan="6" style="color:var(--muted);">No recent pUSD / SX Rollup transfers in lookback window</td></tr>';
 }
 let selectedChartKey = '';
-function selectChartMarket(mk) {
+let chartModalOpen = false;
+function openMarketChartModal(mk) {
   selectedChartKey = mk;
+  chartModalOpen = true;
   const sel = document.getElementById('chart-market-select');
   if (sel) sel.value = mk;
+  const modal = document.getElementById('chart-modal');
+  if (modal) modal.style.display = 'flex';
   renderLast();
 }
+function closeMarketChartModal() {
+  chartModalOpen = false;
+  const modal = document.getElementById('chart-modal');
+  if (modal) modal.style.display = 'none';
+}
+document.addEventListener('keydown', ev => { if (ev.key === 'Escape' && chartModalOpen) closeMarketChartModal(); });
+function selectChartMarket(mk) { openMarketChartModal(mk); }
 function onChartSelectChange() {
   const sel = document.getElementById('chart-market-select');
   selectedChartKey = sel ? sel.value : '';
   renderLast();
 }
-function renderPriceChart(s, filteredRows) {
-  const mkts = (s.markets || []).filter(m => m.poly_ask > 0 && m.sx_odds > 1).slice(0, 30);
-  const sel = document.getElementById('chart-market-select');
-  if (!sel) return;
-  if (!mkts.length) {
-    sel.innerHTML = '<option value="">Waiting for quoted markets...</option>';
-    document.getElementById('chart-stats').innerHTML = '';
-    document.getElementById('price-chart-svg').innerHTML = '<text x="410" y="90" fill="#8b9bb4" font-size="13" text-anchor="middle">Waiting for dual-venue live quotes...</text>';
-    return;
-  }
-  const curValid = mkts.some(m => m.match_key === selectedChartKey);
-  if (!curValid) {
-    const firstFilt = (filteredRows || []).find(m => m.poly_ask > 0 && m.sx_odds > 1);
-    selectedChartKey = (firstFilt ? firstFilt.match_key : mkts[0].match_key);
-  }
-  sel.innerHTML = mkts.map(m => `<option value="${m.match_key}" ${m.match_key === selectedChartKey ? 'selected' : ''}>${m.event_title} (${m.sport} | Eff ${m.eff_cost.toFixed(4)})</option>`).join('');
-  const m = mkts.find(x => x.match_key === selectedChartKey) || mkts[0];
-  const pts = ((s.price_history || {})[m.match_key]) || [{ts: s.ts, poly_ask: m.poly_ask, sx_odds: m.sx_odds, sx_prob: 1.0 / m.sx_odds, eff_cost: m.eff_cost}];
-  const marginCls = m.net_margin_pct > 0 ? 'ok' : 'warn';
-  document.getElementById('chart-meta').textContent = `${m.poly_question || m.event_title} | Points: ${pts.length}`;
-  document.getElementById('chart-stats').innerHTML = `
-    <span class="pill" style="color:#60a5fa;border-color:rgba(96,165,250,0.45);">Polymarket (${m.poly_outcome}): $${m.poly_ask.toFixed(4)} (${m.poly_size.toFixed(1)}sh)</span>
-    <span class="pill" style="color:#fbbf24;border-color:rgba(251,191,36,0.45);">SX Bet (${m.sx_target_outcome_name}): ${m.sx_odds.toFixed(4)} (Impl ${(100/m.sx_odds).toFixed(2)}% | $${m.sx_size.toFixed(2)})</span>
-    <span class="pill ${marginCls}">Eff Cost: ${m.eff_cost.toFixed(4)} (Net ${m.net_margin_pct >= 0 ? '+' : ''}${m.net_margin_pct.toFixed(2)}%)</span>
-  `;
-
+function _buildChartSvgHtml(m, pts, tsNow) {
   const W = 820, H = 175, padL = 46, padR = 14, padT = 18, padB = 22;
   const plotW = W - padL - padR, plotH = H - padT - padB;
   const vals = pts.flatMap(p => [p.poly_ask, p.sx_prob, p.eff_cost, 1.0]);
@@ -845,10 +849,10 @@ function renderPriceChart(s, filteredRows) {
   const effLine = pts.map((p, i) => `${xPx(i)},${yPx(p.eff_cost)}`).join(' ');
   const y100 = yPx(1.0);
   const yMid = yPx((minY + maxY) / 2);
-  const tStart = new Date((pts[0].ts || s.ts) * 1000).toISOString().slice(11, 19) + 'Z';
-  const tEnd = new Date((pts[pts.length - 1].ts || s.ts) * 1000).toISOString().slice(11, 19) + 'Z';
+  const tStart = new Date((pts[0].ts || tsNow) * 1000).toISOString().slice(11, 19) + 'Z';
+  const tEnd = new Date((pts[pts.length - 1].ts || tsNow) * 1000).toISOString().slice(11, 19) + 'Z';
   const lastP = pts[pts.length - 1];
-  document.getElementById('price-chart-svg').innerHTML = `
+  return `
     <line x1="${padL}" y1="${y100}" x2="${W - padR}" y2="${y100}" stroke="#10b981" stroke-dasharray="4 4" stroke-width="1.2" opacity="0.85"/>
     <text x="4" y="${Number(y100) + 4}" fill="#10b981" font-size="10">1.000</text>
     <line x1="${padL}" y1="${yMid}" x2="${W - padR}" y2="${yMid}" stroke="#1f293d" stroke-width="1"/>
@@ -869,6 +873,39 @@ function renderPriceChart(s, filteredRows) {
     <text x="${padL}" y="${H - 5}" fill="#8b9bb4" font-size="10">${tStart}</text>
     <text x="${W - padR}" y="${H - 5}" fill="#8b9bb4" font-size="10" text-anchor="end">${tEnd}</text>
   `;
+}
+function renderPriceChart(s, filteredRows) {
+  const allQuoted = (s.markets || []).filter(m => m.poly_ask > 0 && m.sx_odds > 1);
+  const mkts = allQuoted.slice(0, 100);
+  const sel = document.getElementById('chart-market-select');
+  if (!sel) return;
+  if (!mkts.length) {
+    sel.innerHTML = '<option value="">Waiting for quoted markets...</option>';
+    document.getElementById('chart-stats').innerHTML = '';
+    document.getElementById('price-chart-svg').innerHTML = '<text x="410" y="90" fill="#8b9bb4" font-size="13" text-anchor="middle">Waiting for dual-venue live quotes...</text>';
+    return;
+  }
+  const m = allQuoted.find(x => x.match_key === selectedChartKey) || (filteredRows || []).find(m => m.poly_ask > 0 && m.sx_odds > 1) || mkts[0];
+  selectedChartKey = m.match_key;
+  sel.innerHTML = mkts.map(x => `<option value="${x.match_key}" ${x.match_key === selectedChartKey ? 'selected' : ''}>${x.event_title} (${x.sport} | Eff ${x.eff_cost.toFixed(4)})</option>`).join('');
+  const pts = ((s.price_history || {})[m.match_key]) || [{ts: s.ts, poly_ask: m.poly_ask, sx_odds: m.sx_odds, sx_prob: 1.0 / m.sx_odds, eff_cost: m.eff_cost}];
+  const marginCls = m.net_margin_pct > 0 ? 'ok' : 'warn';
+  const statsHtml = `
+    <span class="pill" style="color:#60a5fa;border-color:rgba(96,165,250,0.45);">Polymarket (${m.poly_outcome}): $${m.poly_ask.toFixed(4)} (${m.poly_size.toFixed(1)}sh)</span>
+    <span class="pill" style="color:#fbbf24;border-color:rgba(251,191,36,0.45);">SX Bet (${m.sx_target_outcome_name}): ${m.sx_odds.toFixed(4)} (Impl ${(100/m.sx_odds).toFixed(2)}% | $${m.sx_size.toFixed(2)})</span>
+    <span class="pill ${marginCls}">Eff Cost: ${m.eff_cost.toFixed(4)} (Net ${m.net_margin_pct >= 0 ? '+' : ''}${m.net_margin_pct.toFixed(2)}%)</span>
+  `;
+  const svgHtml = _buildChartSvgHtml(m, pts, s.ts);
+  document.getElementById('chart-meta').textContent = `${m.poly_question || m.event_title} | Points: ${pts.length}`;
+  document.getElementById('chart-stats').innerHTML = statsHtml;
+  document.getElementById('price-chart-svg').innerHTML = svgHtml;
+
+  if (chartModalOpen) {
+    document.getElementById('modal-chart-title').textContent = `${m.event_title} (${m.sport} / ${m.league || 'N/A'})`;
+    document.getElementById('modal-chart-sub').textContent = `${m.poly_question || m.event_title} | Kickoff: ${fmtTs(m.kickoff_ts)} UTC | Points: ${pts.length}`;
+    document.getElementById('modal-chart-stats').innerHTML = statsHtml;
+    document.getElementById('modal-chart-svg').innerHTML = svgHtml;
+  }
 }
 
 function renderLast() { if (lastSnap) render(lastSnap); }
