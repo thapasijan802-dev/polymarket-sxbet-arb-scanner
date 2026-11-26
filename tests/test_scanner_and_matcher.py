@@ -359,8 +359,8 @@ def test_tennis_set_handicap_rejects_sx_game_handicap() -> None:
         league_label="ITF",
         team_one_name="Semen Pankin",
         team_two_name="Petr Bar Biryukov",
-        outcome_one_name="Semen Pankin +1.5",
-        outcome_two_name="Petr Bar Biryukov -1.5",
+        outcome_one_name="Semen Pankin -1.5",
+        outcome_two_name="Petr Bar Biryukov +1.5",
         outcome_void_name="",
         line=1.5,
         kickoff_ts=now + 3600,
@@ -373,8 +373,8 @@ def test_tennis_set_handicap_rejects_sx_game_handicap() -> None:
         league_label="ITF",
         team_one_name="Semen Pankin",
         team_two_name="Petr Bar Biryukov",
-        outcome_one_name="Semen Pankin +1.5 (sets)",
-        outcome_two_name="Petr Bar Biryukov -1.5 (sets)",
+        outcome_one_name="Semen Pankin -1.5 (sets)",
+        outcome_two_name="Petr Bar Biryukov +1.5 (sets)",
         outcome_void_name="",
         line=1.5,
         kickoff_ts=now + 3600,
@@ -384,6 +384,16 @@ def test_tennis_set_handicap_rejects_sx_game_handicap() -> None:
     assert "unit mismatch" in rsn_bad.lower()
     vk_ok, pair_ok, _, _ = deterministic_verify_pair(pm, sx_sets, "tennis")
     assert vk_ok == "MATCHED" and pair_ok is not None
+    assert pair_ok.sx_target_outcome_name == "Petr Bar Biryukov +1.5 (sets)"
+
+    # Reversed-sign handicap (where both legs end up same sign -1.5 / +1.5) must be REJECTED
+    sx_sets_rev = dataclasses.replace(
+        sx_sets,
+        outcome_one_name="Semen Pankin +1.5 (sets)",
+        outcome_two_name="Petr Bar Biryukov -1.5 (sets)",
+    )
+    vk_rev, pair_rev, _, _ = deterministic_verify_pair(pm, sx_sets_rev, "tennis")
+    assert vk_rev == "REJECTED" and pair_rev is None
 
     # Verify Tennis Total Sets ("Over 2.5" / "Under 2.5") matches SX t=165 (sets), rejects t=166 (games),
     # and SX t=995 player props are filtered out.
@@ -584,3 +594,50 @@ def test_player_prop_ou_cross_match_blocked() -> None:
     assert _is_poly_market_eligible(pm_player, now) is False
     vk, pair, _, _ = deterministic_verify_pair(pm_team, sx_player, "american_football")
     assert vk == "REJECTED" and pair is None
+
+    # Generic colon player prop ('Aaron Rodgers: Passing Attempts O/U 31.5') must never match game totals
+    pm_pa = dataclasses.replace(pm_player, question="Aaron Rodgers: Passing Attempts O/U 31.5")
+    sx_game_ou = dataclasses.replace(
+        sx_player,
+        market_hash="0xsx_game_ou",
+        market_type=28,
+        outcome_one_name="Over 31.5",
+        outcome_two_name="Under 31.5",
+        line=31.5,
+    )
+    assert _is_poly_market_eligible(pm_pa, now) is False
+    vk_pa, pair_pa, _, _ = deterministic_verify_pair(pm_pa, sx_game_ou, "american_football")
+    assert vk_pa == "REJECTED" and pair_pa is None
+
+    # Abbreviated multi-signed spread ('Map Handicap: HT (-1.5) vs XMETA (+1.5)') must reject same-sign '-1.5' trap!
+    pm_ht = PolymarketMarket(
+        event_id="ev_ht",
+        event_title="Hype Tech vs XMETA",
+        event_slug="cs2-ht-xmeta",
+        sport_tags=["Esports"],
+        market_id="pm_ht",
+        condition_id="0xht",
+        question="Map Handicap: HT (-1.5) vs XMETA (+1.5)",
+        group_item_title="",
+        outcomes=["Hype Tech", "XMETA"],
+        clob_token_ids=["tok_ht", "tok_xm"],
+        outcome_prices=[0.4, 0.6],
+        kickoff_ts=now + 3600,
+        neg_risk=False,
+    )
+    sx_xm_minus = SXBetMarket(
+        event_id="sx_ht",
+        market_hash="0xsx_ht",
+        market_type=342,
+        sport_label="Esports",
+        league_label="CS2",
+        team_one_name="Hype Tech",
+        team_two_name="XMETA",
+        outcome_one_name="Hype Tech +1.5",
+        outcome_two_name="XMETA -1.5",
+        outcome_void_name="NO_CONTEST",
+        line=1.5,
+        kickoff_ts=now + 3600,
+    )
+    vk_ht, pair_ht, _, _ = deterministic_verify_pair(pm_ht, sx_xm_minus, "esports")
+    assert vk_ht == "REJECTED" and pair_ht is None

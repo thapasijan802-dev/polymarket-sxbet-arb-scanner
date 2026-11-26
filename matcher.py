@@ -176,30 +176,33 @@ def _is_half_or_binary_line(line: float | None) -> bool:
 _SPREAD_TERM_RE = re.compile(r"([+-]\d+\.5)\b")
 
 
+def _has_colon_subject_prop(question: str) -> bool:
+    """Return True for Polymarket 'Player/Team Name: Stat O/U X.5' questions lacking 'vs' before ':'."""
+    q_low = question.strip().lower()
+    if any(kw in q_low for kw in _PLAYER_PROP_KEYWORDS):
+        return True
+    if ":" in q_low and ("o/u" in q_low or "over/under" in q_low):
+        prefix = q_low.split(":", 1)[0].strip()
+        if "vs" not in prefix and not prefix.startswith(
+            ("games total", "match total", "total", "set ", "map ", "1st ", "2nd ", "3rd ", "4th ", "o/u")
+        ):
+            return True
+    return False
+
+
 def validate_spread_complement(poly_question: str, poly_outcome: str, sx_target_outcome: str) -> bool:
     """Ensure spread legs back opposite teams with opposite-sign equal-magnitude lines."""
     q_low = poly_question.lower()
     if "spread" not in q_low and "handicap" not in q_low and not _SPREAD_TERM_RE.search(poly_outcome):
         return True
 
-    poly_sign_match = _SPREAD_TERM_RE.search(poly_outcome) or _SPREAD_TERM_RE.search(poly_question)
     sx_sign_match = _SPREAD_TERM_RE.search(sx_target_outcome)
-    if not poly_sign_match or not sx_sign_match:
+    if not sx_sign_match:
         return False
-
-    poly_line = float(poly_sign_match.group(1))
     sx_line = float(sx_sign_match.group(1))
-    # If Polymarket question specifies team A (-1.5) and poly_outcome is opponent team B,
-    # flip poly_line sign to match poly_outcome's actual handicap.
-    q_team_part = normalize_name(_SPREAD_TERM_RE.sub("", poly_question.replace("Spread:", "").replace("spread:", "")))
     out_team = normalize_name(_SPREAD_TERM_RE.sub("", poly_outcome))
-    if out_team and q_team_part and out_team not in q_team_part and out_team not in {"yes", "no"}:
-        poly_line = -poly_line
-
-    if abs(poly_line + sx_line) > 1e-6:
-        return False
-
     sx_team = normalize_name(_SPREAD_TERM_RE.sub("", sx_target_outcome))
+
     if out_team and sx_team:
         if out_team == sx_team:
             return False
@@ -207,6 +210,52 @@ def validate_spread_complement(poly_question: str, poly_outcome: str, sx_target_
         sx_toks = {t for t in sx_team.split() if len(t) >= 3}
         if out_toks and sx_toks and (out_toks <= sx_toks or sx_toks <= out_toks):
             return False
+
+    q_clean = re.sub(r"^(?:map\s+handicap|set\s+handicap|handicap|spread)\s*:\s*", "", poly_question.strip(), flags=re.IGNORECASE)
+    q_all_signs = _SPREAD_TERM_RE.findall(q_clean)
+    poly_out_sign = _SPREAD_TERM_RE.search(poly_outcome)
+
+    # Multi-signed question (e.g. "Map Handicap: HT (-1.5) vs XMETA (+1.5)")
+    if len(q_all_signs) >= 2 and "vs" in q_clean.lower():
+        halves = re.split(r"\bvs\.?\b", q_clean, maxsplit=1, flags=re.IGNORECASE)
+        parsed_halves: list[tuple[str, float]] = []
+        for h in halves:
+            hm = _SPREAD_TERM_RE.search(h)
+            if hm:
+                parsed_halves.append((_SPREAD_TERM_RE.sub("", h).strip(), float(hm.group(1))))
+        if len(parsed_halves) == 2:
+            # Verify sx_target agrees with the sign listed for SX's team on Polymarket
+            # (Note: Poly leg + SX leg form a hedge iff SX's team sign matches SX's own target sign AND is opposite Poly's team sign)
+            s_sx0 = _team_match_score(sx_target_outcome, parsed_halves[0][0]) if sx_team else 0.0
+            s_sx1 = _team_match_score(sx_target_outcome, parsed_halves[1][0]) if sx_team else 0.0
+            s_p0 = _team_match_score(poly_outcome, parsed_halves[0][0]) if out_team else 0.0
+            s_p1 = _team_match_score(poly_outcome, parsed_halves[1][0]) if out_team else 0.0
+            # Require unambiguous team-to-half alignment and exact sign agreement
+            if s_sx0 >= 0.75 and s_sx1 < 0.3:
+                if abs(sx_line - parsed_halves[0][1]) > 1e-6:
+                    return False
+                poly_line = float(poly_out_sign.group(1)) if poly_out_sign else parsed_halves[1][1]
+                return abs(poly_line + sx_line) <= 1e-6 and s_p0 < 0.3
+            if s_sx1 >= 0.75 and s_sx0 < 0.3:
+                if abs(sx_line - parsed_halves[1][1]) > 1e-6:
+                    return False
+                poly_line = float(poly_out_sign.group(1)) if poly_out_sign else parsed_halves[0][1]
+                return abs(poly_line + sx_line) <= 1e-6 and s_p1 < 0.3
+            return False
+
+    poly_sign_match = poly_out_sign or _SPREAD_TERM_RE.search(poly_question)
+    if not poly_sign_match:
+        return False
+
+    poly_line = float(poly_sign_match.group(1))
+    # If Polymarket question specifies single team A (-1.5) and poly_outcome is opponent team B,
+    # flip poly_line sign to match poly_outcome's actual handicap.
+    q_team_part = normalize_name(_SPREAD_TERM_RE.sub("", poly_question.replace("Spread:", "").replace("spread:", "")))
+    if out_team and q_team_part and out_team not in q_team_part and out_team not in {"yes", "no"}:
+        poly_line = -poly_line
+
+    if abs(poly_line + sx_line) > 1e-6:
+        return False
     return True
 
 
@@ -418,7 +467,8 @@ def deterministic_verify_pair(
     if poly_kind == "total" and poly_line is not None and sx_line is not None:
         if (
             sx.market_type in {995, 1196, 1200}
-            or any(kw in poly_text_raw or kw in sx_text_raw for kw in _PLAYER_PROP_KEYWORDS)
+            or _has_colon_subject_prop(poly.question)
+            or any(kw in sx_text_raw for kw in _PLAYER_PROP_KEYWORDS)
             or not (o1_low.startswith(("over", "under")) and o2_low.startswith(("over", "under")))
         ):
             return "REJECTED", None, 0.99, "Player prop total cannot pair with game/different-player total"
@@ -607,8 +657,8 @@ def _is_poly_market_eligible(
     # Exclude explicit draw markets (e.g. "Will Arsenal vs Chelsea end in a draw?")
     if "draw" in q_low and ("end in a draw" in q_low or "tie" in q_low or m.group_item_title.lower() == "draw"):
         return False
-    # Exclude player proposition O/U markets (receptions, receiving yards, completions, etc.)
-    if any(kw in q_low for kw in _PLAYER_PROP_KEYWORDS):
+    # Exclude player proposition O/U markets (receptions, receiving yards, passing attempts, etc.)
+    if _has_colon_subject_prop(m.question):
         return False
     # Exclude whole-number spread/total lines where push can occur
     if _WHOLE_LINE_EXCL_RE.search(q_low):
