@@ -387,8 +387,15 @@ def deterministic_verify_pair(
     if poly_kind == "total" and poly_line is not None and sx_line is not None:
         if abs(poly_line - sx_line) < 1e-6 and abs((poly_line % 1.0) - 0.5) < 1e-6:
             poly_lows = [o.strip().lower() for o in poly.outcomes]
-            if "over" in poly_lows and "under" in poly_lows:
-                p_idx = poly_lows.index("over")
+            over_idx = next((i for i, o in enumerate(poly_lows) if o == "over" or o.startswith("over ")), None)
+            under_idx = next((i for i, o in enumerate(poly_lows) if o == "under" or o.startswith("under ")), None)
+            if over_idx is not None and under_idx is not None:
+                if sport == "tennis":
+                    pm_is_sets = "total sets" in poly_text_raw or "sets o/u" in poly_text_raw
+                    sx_is_sets = "(sets)" in sx_text_raw or sx.market_type == 165
+                    if pm_is_sets != sx_is_sets:
+                        return "REJECTED", None, 0.99, "Tennis total unit mismatch (sets vs games)"
+                p_idx = over_idx
                 sx_side: int | None = 2 if "under" in o2_low else (1 if "under" in o1_low else None)
                 if sx_side in (1, 2):
                     sx_target = sx.outcome_one_name if sx_side == 1 else sx.outcome_two_name
@@ -566,10 +573,15 @@ def _is_sx_market_eligible(m: SXBetMarket, now_ts: float) -> bool:
         return False
     if not _is_half_or_binary_line(m.line):
         return False
-    # Exclude pure "Draw" or "Tie / Not tie" markets
+    # Exclude player/team proposition Yes-No markets (e.g. SX t=995 'Player Name - Yes / No')
+    if m.market_type == 995:
+        return False
+    # Exclude pure "Draw" or "Tie / Not tie" or player-prop markets
     o1 = m.outcome_one_name.strip().lower()
     o2 = m.outcome_two_name.strip().lower()
     if o1 in {"draw", "tie"} or o2 in {"draw", "tie", "not tie"}:
+        return False
+    if o1.endswith(" - yes") or o2.endswith(" - no"):
         return False
     return True
 
@@ -776,6 +788,7 @@ class HybridMatcher:
         self._pacer = pacer or AsyncRpmPacer(rpm=settings.gemini_rpm_limit)
         self._sleeper = sleeper
         self._active_gemini_model: str = settings.gemini_model
+        self._gemini_cooldown_until: float = 0.0
 
     async def load_active_pairs(self, now_ts: float | None = None) -> list[MatchedPair]:
         """Load active pre-match pairs from SQLite (and fall back to JSON if DB empty)."""
@@ -1149,6 +1162,14 @@ class HybridMatcher:
 
         if batch_candidates and self._genai_client is None:
             logger.warning("GEMINI_API_KEY not configured; skipping %d ambiguous candidates", len(batch_candidates))
+        elif batch_candidates and time.time() < self._gemini_cooldown_until:
+            rem = int(self._gemini_cooldown_until - time.time())
+            logger.info(
+                "Gemini 429 cooldown active (%ds remaining); skipping %d ambiguous candidates this cycle (deterministic matching still ran)",
+                rem,
+                len(batch_candidates),
+            )
+            batch_candidates = []
 
         # Strictly pace Gemini verification requests (1 at a time via AsyncRpmPacer)
         sem = asyncio.Semaphore(1)
@@ -1167,8 +1188,9 @@ class HybridMatcher:
                     verdict = await self._verify_with_gemini_raise_429(poly, sx)
                 except _GeminiRateLimitError:
                     if not quota_exhausted.is_set():
+                        self._gemini_cooldown_until = time.time() + 300.0
                         logger.warning(
-                            "Gemini 429 quota persisted after retries; pausing remaining %d candidates",
+                            "Gemini 429 quota persisted after retries; entering 300s cooldown and pausing remaining %d candidates",
                             batch_total - stats["queried"],
                         )
                         quota_exhausted.set()

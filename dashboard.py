@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import csv
 import logging
 import secrets
 import sqlite3
+import threading
 import time
 from typing import Any
 
@@ -23,6 +25,57 @@ from scanner import ArbScanner
 from venues.polymarket import PUSD_CONTRACT_ADDRESS
 
 logger = logging.getLogger(__name__)
+
+
+class LiveLogHandler(logging.Handler):
+    """Thread-safe ring buffer capturing bot search/price/execution logs for the live dashboard."""
+
+    def __init__(self, maxlen: int = 200) -> None:
+        super().__init__(level=logging.INFO)
+        self._buf: deque[dict[str, Any]] = deque(maxlen=maxlen)
+        self._lock = threading.Lock()
+        self.last_search_ts: float | None = None
+        self.last_price_ts: float | None = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        name = record.name or ""
+        if name.startswith("httpx") or name.startswith("httpcore") or name.startswith("uvicorn"):
+            return
+        msg = record.getMessage()
+        if "matcher" in name or "Starting periodic market discovery" in msg:
+            cat = "SEARCH"
+            self.last_search_ts = record.created
+        elif "scanner" in name or "venues." in name or "price sync" in msg.lower():
+            cat = "PRICE"
+            self.last_price_ts = record.created
+        elif "executor" in name:
+            cat = "TRADE"
+        else:
+            cat = "SYSTEM"
+        entry = {
+            "ts": float(record.created),
+            "level": record.levelname,
+            "logger": name,
+            "category": cat,
+            "msg": msg[:420],
+        }
+        with self._lock:
+            self._buf.appendleft(entry)
+
+    def recent(self, limit: int = 120) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._buf)[:limit]
+
+
+LIVE_LOG_BUFFER = LiveLogHandler(maxlen=200)
+
+
+def install_live_log_handler() -> LiveLogHandler:
+    """Attach ``LIVE_LOG_BUFFER`` once to the root logger."""
+    root = logging.getLogger()
+    if LIVE_LOG_BUFFER not in root.handlers:
+        root.addHandler(LIVE_LOG_BUFFER)
+    return LIVE_LOG_BUFFER
 
 TRANSFER_TOPIC0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 POLYGON_LOGS_RPC_URL = "https://polygon-bor-rpc.publicnode.com"
@@ -364,6 +417,11 @@ class DashboardState:
             "markets": markets,
             "executions": executions,
             "transfers": self.transfers,
+            "logs": LIVE_LOG_BUFFER.recent(150),
+            "log_meta": {
+                "last_search_ts": LIVE_LOG_BUFFER.last_search_ts,
+                "last_price_ts": LIVE_LOG_BUFFER.last_price_ts,
+            },
             "wallets": {
                 "poly_funder": self.settings.poly_funder_address,
                 "sx_safe": self.settings.sx_safe_address,
@@ -433,6 +491,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .b-warn { background: rgba(245,158,11,0.15); color: var(--amber); }
     .b-bad { background: rgba(239,68,68,0.15); color: var(--red); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .log-screen { background: #090d15; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; max-height: 210px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.48; }
+    .log-row { display: flex; gap: 8px; border-bottom: 1px solid rgba(31,41,61,0.45); padding: 3px 0; align-items: baseline; }
+    .log-row:last-child { border-bottom: 0; }
+    .log-ts { color: var(--muted); flex: 0 0 auto; }
+    .log-msg { color: #dbe6f6; white-space: pre-wrap; word-break: break-word; }
+    .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); margin-right: 6px; box-shadow: 0 0 6px var(--green); }
   </style>
 </head>
 <body>
@@ -455,6 +519,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="kpi"><div class="label">Live / Dry P&amp;L</div><div id="kpi-pnl" class="val mono">$0.00 / $0.00</div></div>
     <div class="kpi"><div class="label">Peak Net ROI</div><div id="kpi-roi" class="val">N/A</div></div>
     <div class="kpi"><div class="label">Median Lifespan</div><div id="kpi-life" class="val">N/A</div></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h2><span class="dot"></span>Live Bot Activity Logs (Market Search &amp; Price Tracking)</h2>
+      <div class="controls">
+        <span id="log-heartbeat" class="mono" style="color:var(--muted);">Search: -- | Price Sync: --</span>
+        <select id="log-cat-filter" class="control" onchange="renderLast()" aria-label="Filter log category">
+          <option value="">All Activity</option>
+          <option value="SEARCH">Market Search</option>
+          <option value="PRICE">Price Tracking</option>
+          <option value="TRADE">Trades &amp; Guards</option>
+        </select>
+        <select id="log-limit-select" class="control" onchange="renderLast()" aria-label="Show more log lines">
+          <option value="12" selected>Show: 12 Lines</option>
+          <option value="30">Show: 30 Lines</option>
+          <option value="80">Show: 80 Lines</option>
+          <option value="200">Show: All</option>
+        </select>
+      </div>
+    </div>
+    <div id="live-logs-box" class="log-screen">Waiting for live engine logs...</div>
   </div>
 
   <div class="panel">
@@ -663,6 +749,20 @@ function render(s) {
 
   const w = s.wallets || {};
   document.getElementById('wallets-note').textContent = `Poly: ${(w.poly_funder || '--').slice(0,10)} | SX Safe: ${(w.sx_safe || '--').slice(0,10)}`;
+
+  const lm = s.log_meta || {};
+  const fmtTimeOnly = ts => ts ? new Date(ts * 1000).toISOString().slice(11, 19) + 'Z' : '--';
+  document.getElementById('log-heartbeat').textContent = `Last Market Search: ${fmtTimeOnly(lm.last_search_ts)} | Last Price Sync: ${fmtTimeOnly(lm.last_price_ts)}`;
+  const logCat = (document.getElementById('log-cat-filter').value || '');
+  const logLim = Number(document.getElementById('log-limit-select').value || 12);
+  const logAll = (s.logs || []).filter(l => !logCat || l.category === logCat);
+  const logRows = logAll.slice(0, logLim);
+  const logsEl = document.getElementById('live-logs-box');
+  logsEl.innerHTML = logRows.length ? logRows.map(l => {
+    const cCls = l.level === 'ERROR' || l.level === 'CRITICAL' ? 'b-bad' : (l.level === 'WARNING' ? 'b-warn' : (l.category === 'SEARCH' ? 'b-ok' : 'b-warn'));
+    const txt = String(l.msg || '').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return `<div class="log-row"><span class="log-ts">${fmtTimeOnly(l.ts)}</span><span class="badge ${cCls}">${l.category}</span><span class="log-msg">${txt}</span></div>`;
+  }).join('') : '<div style="color:var(--muted);">No live engine logs matching filter yet...</div>';
   const trows = s.transfers || [];
   document.getElementById('transfers-body').innerHTML = trows.length ? trows.map(t => {
     const tCls = t.direction === 'DEPOSIT' ? 'b-ok' : 'b-bad';

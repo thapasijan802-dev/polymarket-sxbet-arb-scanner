@@ -31,6 +31,8 @@ def _install_fast_event_loop() -> str:
 
 
 def _configure_logging(level_name: str) -> None:
+    from dashboard import install_live_log_handler
+
     level = getattr(logging, level_name.upper(), logging.INFO)
     logging.basicConfig(
         level=level,
@@ -39,6 +41,7 @@ def _configure_logging(level_name: str) -> None:
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    install_live_log_handler()
 
 
 async def _matcher_loop(
@@ -56,6 +59,7 @@ async def _matcher_loop(
             pass
 
         try:
+            logging.getLogger("arb_scanner.main").info("Starting periodic market discovery scan across Polymarket & SX Bet...")
             pairs = await matcher.run_once(drain=False, default_batch_cap=8)
             scanner.update_pairs(pairs)
         except asyncio.CancelledError:

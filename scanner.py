@@ -740,10 +740,18 @@ class ArbScanner:
             if not token_ids and not market_hashes:
                 continue
             try:
+                t_sync = time.perf_counter()
                 if market_hashes and self._venue_ready.get("sxbet"):
                     await self.resync_sxbet(market_hashes)
                 if token_ids and self._venue_ready.get("polymarket"):
                     await self.resync_polymarket(token_ids)
+                elapsed = time.perf_counter() - t_sync
+                logger.info(
+                    "Continuous price sync OK (%.1fs) | %d SX hashes & %d Poly tokens refreshed",
+                    elapsed,
+                    len(market_hashes),
+                    len(token_ids),
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

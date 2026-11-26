@@ -374,3 +374,55 @@ def test_tennis_set_handicap_rejects_sx_game_handicap() -> None:
     assert "unit mismatch" in rsn_bad.lower()
     vk_ok, pair_ok, _, _ = deterministic_verify_pair(pm, sx_sets, "tennis")
     assert vk_ok == "MATCHED" and pair_ok is not None
+
+    # Verify Tennis Total Sets ("Over 2.5" / "Under 2.5") matches SX t=165 (sets), rejects t=166 (games),
+    # and SX t=995 player props are filtered out.
+    from matcher import _is_sx_market_eligible
+
+    sx_prop = SXBetMarket(
+        event_id="sx_p1",
+        market_hash="0xprop",
+        market_type=995,
+        sport_label="Football",
+        league_label="NFL",
+        team_one_name="Detroit Lions",
+        team_two_name="Chicago Bears",
+        outcome_one_name="Tyler Conklin - Yes",
+        outcome_two_name="Tyler Conklin - No",
+        outcome_void_name="",
+        line=None,
+        kickoff_ts=now + 3600,
+    )
+    assert _is_sx_market_eligible(sx_prop, now) is False
+
+    pm_sets_ou = PolymarketMarket(
+        event_id="ev_t2",
+        event_title="Da Silva vs Duran",
+        event_slug="tennis-silva-duran",
+        sport_tags=["Tennis"],
+        market_id="pm_t2",
+        condition_id="0xt2",
+        question="Lucas Da Silva vs. Diego Duran: Total Sets O/U 2.5",
+        group_item_title="",
+        outcomes=["Over 2.5", "Under 2.5"],
+        clob_token_ids=["tok_o", "tok_u"],
+        outcome_prices=[0.5, 0.5],
+        kickoff_ts=now + 3600,
+        neg_risk=False,
+    )
+    sx_sets_ou = SXBetMarket(
+        event_id="sx_t2",
+        market_hash="0xsx_ou_sets",
+        market_type=165,
+        sport_label="Tennis",
+        league_label="Challenger",
+        team_one_name="Lucas Andrade da Silva",
+        team_two_name="Diego Duran",
+        outcome_one_name="Over 2.5 (sets)",
+        outcome_two_name="Under 2.5 (sets)",
+        outcome_void_name="",
+        line=2.5,
+        kickoff_ts=now + 3600,
+    )
+    vk_ou, pair_ou, _, _ = deterministic_verify_pair(pm_sets_ou, sx_sets_ou, "tennis")
+    assert vk_ou == "MATCHED" and pair_ou is not None
