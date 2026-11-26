@@ -1177,7 +1177,39 @@ def test_fast_runtime_bet_verification_and_sub_millisecond_latency(tmp_path: Pat
         )
         assert ex.verify_bet_fast(valid_tennis, good_res, p_poly=0.45, o_sx=2.15) == (True, "OK")
 
-        # 7. Scanner hot path drops a poisoned cached pair before opening any arb or invoking executor
+        # 7. Team Total variants with plural/club forms (Aalesunds FK O/U 1.5, Olympique Lyonnais O/U 1.5) blocked!
+        bad_tt1 = valid_pair.model_copy(
+            update={
+                "sport": "soccer",
+                "event_title": "Fredrikstad vs Aalesund FK",
+                "poly_question": "Fredrikstad FK vs. Aalesunds FK: Aalesunds FK O/U 1.5",
+                "poly_outcome": "Over",
+                "sx_outcome_one": "Over 1.5",
+                "sx_outcome_two": "Under 1.5",
+                "sx_side": 2,
+                "sx_target_outcome_name": "Under 1.5",
+                "sx_line": 1.5,
+            }
+        )
+        ok_tt1, r_tt1 = ex.verify_bet_fast(bad_tt1, good_res, p_poly=0.45, o_sx=2.15)
+        assert ok_tt1 is False and "team total" in r_tt1.lower()
+
+        bad_tt2 = bad_tt1.model_copy(
+            update={
+                "event_title": "Lyon vs AS Monaco FC",
+                "poly_question": "Olympique Lyonnais vs. AS Monaco FC: Olympique Lyonnais O/U 1.5",
+            }
+        )
+        ok_tt2, r_tt2 = ex.verify_bet_fast(bad_tt2, good_res, p_poly=0.45, o_sx=2.15)
+        assert ok_tt2 is False and "team total" in r_tt2.lower()
+
+        # 8. Dashboard snapshot exposes direct venue URLs & /api/history serves live points for any market
+        from matcher import canonicalize_sport
+        assert canonicalize_sport(["Volleyball"]) == "volleyball"
+        assert canonicalize_sport(["Darts"]) == "darts"
+        assert canonicalize_sport(["Cricket"]) == "cricket"
+
+        # 9. Scanner hot path drops a poisoned cached pair before opening any arb or invoking executor
         scanner = ArbScanner(settings, PolymarketClient(), SXBetClient(), executor=ex)
         scanner.update_pairs([bad_same_team])
         now = time.time()

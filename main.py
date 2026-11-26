@@ -55,7 +55,7 @@ async def _matcher_loop(
     while not stop_event.is_set():
         try:
             logging.getLogger("matcher").info("Continuous 24/7 catalog discovery scan starting...")
-            pairs = await matcher.run_once(drain=False, default_batch_cap=8)
+            pairs = await matcher.run_once(drain=False, default_batch_cap=25)
             scanner.update_pairs(pairs)
         except asyncio.CancelledError:
             raise

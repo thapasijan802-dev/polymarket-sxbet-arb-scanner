@@ -38,6 +38,7 @@ class MatchedPair(BaseModel):
     poly_question: str
     poly_outcome: str
     poly_token_id: str
+    poly_event_slug: str = ""
 
     # SX Bet leg (complementary outcome to poly_outcome)
     sx_event_id: str

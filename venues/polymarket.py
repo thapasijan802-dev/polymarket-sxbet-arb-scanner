@@ -447,13 +447,13 @@ class PolymarketClient:
         if include_v2 and gamma_version != "v2":
             query_passes.append((self.sports_tag_id, "v2", "id", min(5, max_pages), limit))
         if include_extra_sport_tags and self.sports_tag_id == 100639 and max_pages >= 10:
-            # Parent sport tags (up to 6 pages) + targeted country/league tags (up to 2 pages each)
-            parent_tags = (100350, 864, 745, 100088, 899, 102908, 64, 450, 279, 517, 100381)
+            # Parent sport tags (up to 6 pages) + targeted country/league/specialty tags (up to 2 pages each)
+            parent_tags = (100350, 864, 745, 100088, 899, 102908, 64, 450, 279, 517, 100381, 21, 100219, 102193, 102897, 102393)
             league_tags = (
                 100351, 101178, 100149, 306, 1234, 101787, 102763, 100618, 1494, 102070,
                 101735, 101772, 102650, 105704, 102872, 102643, 104319, 104930, 105931,
                 102562, 102448, 102870, 102593, 105242, 104388, 102669, 103095, 102906,
-                105938, 100780, 101672, 102366,
+                105938, 100780, 101672, 102366, 104073, 103805, 103811, 105941, 105942,
             )
             seen_extra: set[int] = {self.sports_tag_id}
             for extra_tag in parent_tags:
@@ -461,7 +461,7 @@ class PolymarketClient:
                     seen_extra.add(extra_tag)
                     query_passes.append((extra_tag, gamma_version, "id", min(6, max_pages), limit))
             dynamic_tags = await self._get_dynamic_sports_tag_ids(now)
-            for extra_tag in (*league_tags, *dynamic_tags[:30]):
+            for extra_tag in (*league_tags, *dynamic_tags[:80]):
                 if extra_tag not in seen_extra:
                     seen_extra.add(extra_tag)
                     query_passes.append((extra_tag, gamma_version, "id", min(2, max_pages), limit))

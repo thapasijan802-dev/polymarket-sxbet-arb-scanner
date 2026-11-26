@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import logging
 import time
 from typing import Any
+from urllib.parse import quote_plus
 
 import aiosqlite
 import httpx
@@ -41,6 +42,34 @@ CSV_HEADERS = [
     "stake_sx_usd",
     "expected_profit_usd",
 ]
+
+_SX_SPORT_SLUGS: dict[str, str] = {
+    "basketball": "basketball",
+    "soccer": "soccer",
+    "tennis": "tennis",
+    "american_football": "football",
+    "hockey": "hockey",
+    "esports": "esports",
+    "baseball": "baseball",
+    "mma": "mma",
+    "boxing": "boxing",
+    "cricket": "cricket",
+    "darts": "darts",
+    "rugby": "rugby",
+    "golf": "golf",
+    "crypto": "crypto",
+}
+
+
+def build_venue_urls(pair: MatchedPair) -> tuple[str, str]:
+    """Return direct browser URLs for ``(polymarket_url, sxbet_url)``."""
+    if pair.poly_event_slug:
+        poly_url = f"https://polymarket.com/event/{pair.poly_event_slug}"
+    else:
+        poly_url = f"https://polymarket.com/search?_q={quote_plus(pair.poly_question or pair.event_title)}"
+    sx_slug = _SX_SPORT_SLUGS.get(pair.sport, "")
+    sx_url = f"https://sx.bet/{sx_slug}" if sx_slug else "https://sx.bet"
+    return poly_url, sx_url
 
 
 @dataclass(slots=True)
@@ -569,7 +598,7 @@ class ArbScanner:
             return
         hist = self._price_history.get(match_key)
         if hist is None:
-            hist = deque(maxlen=90)
+            hist = deque(maxlen=240)
             self._price_history[match_key] = hist
         if hist:
             last = hist[-1]
@@ -609,6 +638,7 @@ class ArbScanner:
         rows: list[tuple[tuple[int, float, float], dict[str, Any]]] = []
 
         for mk, pair in self._pairs.items():
+            poly_url, sx_url = build_venue_urls(pair)
             entry = self.LIVE_BOOK.get(mk)
             if not entry:
                 rows.append(
@@ -623,6 +653,8 @@ class ArbScanner:
                             "sx_market_type": pair.sx_market_type,
                             "poly_question": pair.poly_question,
                             "poly_outcome": pair.poly_outcome,
+                            "poly_url": poly_url,
+                            "sx_url": sx_url,
                             "poly_ask": 0.0,
                             "poly_size": 0.0,
                             "sx_target_outcome_name": pair.sx_target_outcome_name,
@@ -660,6 +692,8 @@ class ArbScanner:
                             "sx_market_type": pair.sx_market_type,
                             "poly_question": pair.poly_question,
                             "poly_outcome": pair.poly_outcome,
+                            "poly_url": poly_url,
+                            "sx_url": sx_url,
                             "poly_ask": p_poly,
                             "poly_size": poly_size,
                             "sx_target_outcome_name": pair.sx_target_outcome_name,
@@ -700,6 +734,7 @@ class ArbScanner:
                 o_sx=o_sx,
                 sx_size_usd=sx_size,
                 res=res,
+                max_total_stake_usd=self.settings.max_total_stake_usd,
                 max_stake_per_leg_usd=self.settings.max_stake_per_leg_usd,
                 poly_min_order_size=min_shares,
                 poly_tick_size=tick_size,
@@ -717,6 +752,8 @@ class ArbScanner:
                         "sx_market_type": pair.sx_market_type,
                         "poly_question": pair.poly_question,
                         "poly_outcome": pair.poly_outcome,
+                        "poly_url": poly_url,
+                        "sx_url": sx_url,
                         "poly_ask": p_poly,
                         "poly_size": poly_size,
                         "sx_target_outcome_name": pair.sx_target_outcome_name,

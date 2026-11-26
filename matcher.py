@@ -122,6 +122,9 @@ _SPORT_CANONICAL: dict[str, str] = {
     "dota": "esports",
     "dota 2": "esports",
     "valorant": "esports",
+    "starcraft": "esports",
+    "rainbow six": "esports",
+    "honor of kings": "esports",
     "nhl": "hockey",
     "khl": "hockey",
     "shl": "hockey",
@@ -129,6 +132,24 @@ _SPORT_CANONICAL: dict[str, str] = {
     "ice hockey": "hockey",
     "mlb": "baseball",
     "baseball": "baseball",
+    "volleyball": "volleyball",
+    "table tennis": "table_tennis",
+    "badminton": "badminton",
+    "cricket": "cricket",
+    "ipl": "cricket",
+    "t20": "cricket",
+    "darts": "darts",
+    "boxing": "boxing",
+    "rugby": "rugby",
+    "rugby union": "rugby",
+    "rugby league": "rugby",
+    "handball": "handball",
+    "chess": "chess",
+    "snooker": "snooker",
+    "afl": "afl",
+    "golf": "golf",
+    "crypto": "crypto",
+    "bitcoin": "crypto",
     "football": "soccer",
 }
 
@@ -158,6 +179,7 @@ _CITY_TOKEN_MAP: dict[str, str] = {
     "wien": "vienna",
     "lisboa": "lisbon",
     "kobenhavn": "copenhagen",
+    "leukosias": "nicosia",
 }
 
 
@@ -300,6 +322,12 @@ _NATURALLY_TWO_WAY_SPORTS = frozenset(
         "baseball",
         "volleyball",
         "table_tennis",
+        "badminton",
+        "cricket",
+        "darts",
+        "boxing",
+        "chess",
+        "snooker",
         "hockey",
     }
 )
@@ -612,6 +640,36 @@ _OU_QUESTION_LINE_RE = re.compile(
     r"(?:o/u|over/under|total\s*(?:goals|points|games|sets|maps|kills)?)\s*[:=]?\s*(\d+\.\d+)",
     re.IGNORECASE,
 )
+_TOTAL_MARKER_RE = re.compile(r"\b(?:o/u|over/under|over|under|total|totals)\b", re.IGNORECASE)
+_TOTAL_ALLOWED_WORDS = frozenset({
+    "over", "under", "total", "totals", "goals", "goal", "points", "point",
+    "games", "game", "sets", "set", "maps", "map", "kills", "kill", "rounds", "round",
+    "corners", "corner", "cards", "card", "shots", "shot", "assists", "assist",
+    "match", "full", "half", "quarter", "period", "innings", "inning",
+    "1st", "2nd", "3rd", "4th", "5th", "incl", "inc", "ot", "overtime",
+    "reg", "regular", "regulation", "time", "only", "both", "teams", "combined",
+    "scored", "will", "there", "more", "than", "less", "o", "u",
+    "fc", "fk", "cf", "sc", "ac", "afc", "sk", "bc", "hc", "ec",
+})
+
+
+def _is_polymarket_team_total(poly_question: str, group_item_title: str = "") -> bool:
+    """Return True if a Polymarket O/U question targets a single team total rather than full-game total."""
+    q_sfx = poly_question.split(":", 1)[1].strip() if ":" in poly_question else ""
+    candidates = [c for c in (q_sfx, group_item_title.strip()) if c]
+    if not candidates and "team total" in poly_question.lower():
+        return True
+    for cand in candidates:
+        low = cand.lower()
+        if "team total" in low:
+            return True
+        if "vs" not in low and _TOTAL_MARKER_RE.search(low):
+            folded = unicodedata.normalize("NFKD", low).encode("ascii", "ignore").decode("ascii")
+            words = re.findall(r"[a-z]{3,}", folded)
+            leftover = [w for w in words if w not in _TOTAL_ALLOWED_WORDS]
+            if leftover:
+                return True
+    return False
 
 
 def validate_matched_pair_fast(
@@ -690,15 +748,8 @@ def validate_matched_pair_fast(
         q_line_m = _OU_QUESTION_LINE_RE.search(pair.poly_question)
         if q_line_m is not None and abs(float(q_line_m.group(1)) - abs(pair.sx_line)) > 1e-6:
             return False, f"Numeric line mismatch ({q_line_m.group(1)} vs {pair.sx_line})"
-        if ":" in pair.poly_question:
-            q_sfx = pair.poly_question.split(":", 1)[1]
-            ev_a, ev_b = _split_event_teams(pair.event_title)
-            if "vs" not in q_sfx.lower() and ev_a and ev_b:
-                sfx_toks = set(normalize_name(q_sfx).split())
-                t1_toks = _distinctive_tokens(ev_a)
-                t2_toks = _distinctive_tokens(ev_b)
-                if bool(t1_toks & sfx_toks) ^ bool(t2_toks & sfx_toks):
-                    return False, "Polymarket Team Total cannot pair with Game Total"
+        if _is_polymarket_team_total(pair.poly_question):
+            return False, "Polymarket Team Total cannot pair with Game Total"
         return True, "OK"
 
     if pair.sx_line is not None and not allow_spreads:
@@ -782,6 +833,8 @@ def validate_canonical_pair(
     if pc.market_type in {"GAME_TOTAL", "SPREAD"}:
         if pc.line is None or sc.line is None or abs(pc.line - sc.line) > 1e-6:
             return False, f"Numeric line mismatch ({pc.line} vs {sc.line})"
+    if pc.market_type == "GAME_TOTAL" and _is_polymarket_team_total(poly.question, poly.group_item_title):
+        return False, "Polymarket Team Total cannot pair with Game Total"
 
     # 5. Strictly opposing outcomes
     if pc.market_type == "GAME_TOTAL" or (pc.market_type == "PLAYER_PROP" and pc.outcome_side in {"OVER", "UNDER"}):
@@ -892,6 +945,7 @@ def deterministic_verify_pair(
                     poly_question=poly.question,
                     poly_outcome=poly.outcomes[yes_idx],
                     poly_token_id=poly.clob_token_ids[yes_idx],
+                    poly_event_slug=poly.event_slug,
                     sx_event_id=sx.event_id,
                     sx_market_hash=sx.market_hash,
                     sx_market_type=sx.market_type,
@@ -921,14 +975,8 @@ def deterministic_verify_pair(
         return "AMBIGUOUS", None, 0.0, ""
 
     # 5. Half-point Totals (Over/Under .5) across all sports (strictly Game Total, NEVER Team Total)
-    if poly_kind == "total":
-        q_suffix = poly.question.split(":", 1)[1] if ":" in poly.question else poly.question
-        suffix_toks = set(normalize_name(q_suffix).split())
-        grp_toks = set(normalize_name(poly.group_item_title).split())
-        has_t1_sfx, has_t2_sfx = bool(t1_toks & suffix_toks), bool(t2_toks & suffix_toks)
-        has_t1_grp, has_t2_grp = bool(t1_toks & grp_toks), bool(t2_toks & grp_toks)
-        if ((has_t1_sfx ^ has_t2_sfx) and "vs" not in q_suffix.lower()) or (has_t1_grp ^ has_t2_grp):
-            return "REJECTED", None, 0.99, "Polymarket Team Total cannot pair against SX Bet Game Total"
+    if poly_kind == "total" and _is_polymarket_team_total(poly.question, poly.group_item_title):
+        return "REJECTED", None, 0.99, "Polymarket Team Total cannot pair against SX Bet Game Total"
 
     if poly_kind == "total" and poly_line is not None and sx_line is not None:
         if (
@@ -964,6 +1012,7 @@ def deterministic_verify_pair(
                         poly_question=poly.question,
                         poly_outcome=poly.outcomes[p_idx],
                         poly_token_id=poly.clob_token_ids[p_idx],
+                        poly_event_slug=poly.event_slug,
                         sx_event_id=sx.event_id,
                         sx_market_hash=sx.market_hash,
                         sx_market_type=sx.market_type,
@@ -1020,6 +1069,7 @@ def deterministic_verify_pair(
                                 poly_question=poly.question,
                                 poly_outcome=poly.outcomes[p_idx],
                                 poly_token_id=poly.clob_token_ids[p_idx],
+                                poly_event_slug=poly.event_slug,
                                 sx_event_id=sx.event_id,
                                 sx_market_hash=sx.market_hash,
                                 sx_market_type=sx.market_type,
@@ -1081,6 +1131,7 @@ def deterministic_verify_pair(
                     poly_question=poly.question,
                     poly_outcome=p0,
                     poly_token_id=poly.clob_token_ids[0],
+                    poly_event_slug=poly.event_slug,
                     sx_event_id=sx.event_id,
                     sx_market_hash=sx.market_hash,
                     sx_market_type=sx.market_type,
@@ -1867,6 +1918,7 @@ class HybridMatcher:
                         poly_question=poly.question,
                         poly_outcome=poly_outcome,
                         poly_token_id=verdict.poly_token_id,
+                        poly_event_slug=poly.event_slug,
                         sx_event_id=sx.event_id,
                         sx_market_hash=sx.market_hash,
                         sx_market_type=sx.market_type,

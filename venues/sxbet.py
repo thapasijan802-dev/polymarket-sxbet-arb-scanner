@@ -227,8 +227,10 @@ class SXBetClient:
     ) -> list[SXBetMarket]:
         """Concurrently fetch active pre-match & in-play SX Bet markets across all 2-way & sports IDs (~5x faster)."""
         now = now_ts if now_ts is not None else time.time()
-        # 1=Basketball, 2=Hockey, 3=Baseball, 5=Soccer, 6=Tennis, 7=MMA, 8=Football(NFL/NCAAF), 9=Esports, 13=Boxing
-        sport_ids = (1, 2, 3, 5, 6, 7, 8, 9, 13)
+        # Fetch ALL active 2-way/binary SX Bet sports & markets (Basketball, Hockey, Baseball, Golf,
+        # Soccer, Tennis, MMA, Football, Esports, Novelty, Rugby Union/League, Boxing, Crypto, Cricket,
+        # Economics, Politics, Entertainment, Olympics, Athletics, AFL, InplayLIVE, Darts)
+        sport_ids = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 20, 21, 22, 26, 28, 30)
         per_sport_cap = max(25, min(120, max_pages))
         batches = await asyncio.gather(
             *(
