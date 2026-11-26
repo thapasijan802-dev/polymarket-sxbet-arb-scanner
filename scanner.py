@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
+from collections import defaultdict, deque
 import csv
 from dataclasses import dataclass
 import logging
@@ -95,6 +95,8 @@ class ArbScanner:
         self._event_queue: asyncio.Queue[ArbEvent] = asyncio.Queue(maxsize=10_000)
         self._alert_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=1_000)
         self._http_alert_client: httpx.AsyncClient | None = None
+        # In-memory live dual-venue price history per match_key for dashboard charting
+        self._price_history: dict[str, deque[dict[str, float]]] = {}
 
     def update_pairs(self, pairs: list[MatchedPair]) -> None:
         """Hot-swap active matched pairs without dropping running WebSocket streams."""
@@ -120,6 +122,7 @@ class ArbScanner:
             if stale_mk not in new_pairs:
                 self._close_arb_window(stale_mk, time.time())
                 self.LIVE_BOOK.pop(stale_mk, None)
+                self._price_history.pop(stale_mk, None)
 
         self._pairs = new_pairs
         self._poly_index = new_poly_idx
@@ -268,6 +271,7 @@ class ArbScanner:
             min_net_margin=self.settings.min_net_margin,
             max_cap_usd=self.settings.max_cap_usd,
         )
+        self._record_price_point(match_key, ts, p_poly, o_sx, res.p_total)
 
         if not res.is_arb:
             self._close_arb_window(match_key, ts)
@@ -536,6 +540,36 @@ class ArbScanner:
             "top_spreads": top3,
         }
 
+    def _record_price_point(self, match_key: str, ts: float, p_poly: float, o_sx: float, eff_cost: float) -> None:
+        if p_poly <= 0.0 or o_sx <= 1.0:
+            return
+        hist = self._price_history.get(match_key)
+        if hist is None:
+            hist = deque(maxlen=90)
+            self._price_history[match_key] = hist
+        if hist:
+            last = hist[-1]
+            if (ts - last["ts"]) < 2.0 and abs(last["eff_cost"] - eff_cost) < 0.0005 and abs(last["poly_ask"] - p_poly) < 0.0005:
+                return
+        hist.append(
+            {
+                "ts": round(ts, 2),
+                "poly_ask": round(p_poly, 4),
+                "sx_odds": round(o_sx, 4),
+                "sx_prob": round(1.0 / o_sx, 4),
+                "eff_cost": round(eff_cost, 4),
+            }
+        )
+
+    def get_price_history_snapshot(self, match_keys: list[str]) -> dict[str, list[dict[str, float]]]:
+        """Return lightweight in-memory dual-venue price series for selected dashboard markets."""
+        out: dict[str, list[dict[str, float]]] = {}
+        for mk in match_keys:
+            hist = self._price_history.get(mk)
+            if hist:
+                out[mk] = list(hist)
+        return out
+
     def peek_counters(self) -> dict[str, int]:
         """Return current tick counters without resetting them (for dashboard polling)."""
         return {
@@ -786,7 +820,7 @@ class ArbScanner:
         tg_task = asyncio.create_task(self._telegram_worker(stop_event), name="telegram_worker")
         telemetry_task = asyncio.create_task(self._telemetry_loop(stop_event), name="telemetry_worker")
         rest_refresh_task = asyncio.create_task(
-            self._periodic_rest_refresh_loop(stop_event, interval_sec=30.0),
+            self._periodic_rest_refresh_loop(stop_event, interval_sec=15.0),
             name="rest_refresh_worker",
         )
 

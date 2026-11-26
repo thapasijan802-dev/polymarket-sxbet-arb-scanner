@@ -42,14 +42,15 @@ class LiveLogHandler(logging.Handler):
         if name.startswith("httpx") or name.startswith("httpcore") or name.startswith("uvicorn"):
             return
         msg = record.getMessage()
-        if "matcher" in name or "Starting periodic market discovery" in msg:
+        low_msg = msg.lower()
+        if "matcher" in name or "market discovery" in low_msg or "catalog" in low_msg:
             cat = "SEARCH"
             self.last_search_ts = record.created
-        elif "scanner" in name or "venues." in name or "price sync" in msg.lower():
-            cat = "PRICE"
-            self.last_price_ts = record.created
         elif "executor" in name:
             cat = "TRADE"
+        elif "scanner" in name or "venues." in name or "price sync" in low_msg:
+            cat = "PRICE"
+            self.last_price_ts = record.created
         else:
             cat = "SYSTEM"
         entry = {
@@ -416,6 +417,7 @@ class DashboardState:
                 "max_stake_per_leg_usd": self.settings.max_stake_per_leg_usd,
             },
             "markets": markets,
+            "price_history": self.scanner.get_price_history_snapshot([str(m.get("match_key") or "") for m in markets[:30]]),
             "executions": executions,
             "transfers": self.transfers,
             "logs": LIVE_LOG_BUFFER.recent(150),
@@ -542,6 +544,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
     </div>
     <div id="live-logs-box" class="log-screen">Waiting for live engine logs...</div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h2>Live Dual-Platform Price Chart (Polymarket vs SX Bet)</h2>
+      <div class="controls">
+        <span id="chart-meta" class="mono" style="color:var(--muted);">Select a fixture below or click any market row</span>
+        <select id="chart-market-select" class="control" style="max-width:340px;" onchange="onChartSelectChange()" aria-label="Select market for price chart"></select>
+      </div>
+    </div>
+    <div id="chart-stats" class="pills" style="margin-bottom:8px;"></div>
+    <svg id="price-chart-svg" viewBox="0 0 820 175" style="width:100%;height:175px;background:#090d15;border:1px solid var(--border);border-radius:8px;display:block;"></svg>
   </div>
 
   <div class="panel">
@@ -701,7 +715,7 @@ function render(s) {
     const mCls = m.net_margin_pct > 0 ? 'pos' : 'neg';
     const elBadge = m.micro_eligible ? '<span class="badge b-ok">YES</span>' : `<span class="badge b-warn" title="${m.micro_reason}">NO</span>`;
     const frBadge = m.is_non_stale ? '<span class="badge b-ok">SYNC</span>' : `<span class="badge b-warn">SKEW ${m.skew_sec.toFixed(1)}s</span>`;
-    return `<tr>
+    return `<tr style="cursor:pointer;" onclick="selectChartMarket('${m.match_key}')" title="Click to plot live Polymarket & SX Bet prices">
       <td><div>${m.event_title}</div><div style="color:var(--muted);font-size:11px;">${fmtTs(m.kickoff_ts)} UTC</div></td>
       <td>${m.sport} / ${m.league || 'N/A'} (t=${m.sx_market_type})</td>
       <td class="mono">${m.poly_outcome} @ ${m.poly_ask.toFixed(4)} (${m.poly_size.toFixed(1)}sh)</td>
@@ -764,6 +778,7 @@ function render(s) {
     const txt = String(l.msg || '').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     return `<div class="log-row"><span class="log-ts">${fmtTimeOnly(l.ts)}</span><span class="badge ${cCls}">${l.category}</span><span class="log-msg">${txt}</span></div>`;
   }).join('') : '<div style="color:var(--muted);">No live engine logs matching filter yet...</div>';
+  renderPriceChart(s, rowsAll);
   const trows = s.transfers || [];
   document.getElementById('transfers-body').innerHTML = trows.length ? trows.map(t => {
     const tCls = t.direction === 'DEPOSIT' ? 'b-ok' : 'b-bad';
@@ -779,6 +794,83 @@ function render(s) {
     </tr>`;
   }).join('') : '<tr><td colspan="6" style="color:var(--muted);">No recent pUSD / SX Rollup transfers in lookback window</td></tr>';
 }
+let selectedChartKey = '';
+function selectChartMarket(mk) {
+  selectedChartKey = mk;
+  const sel = document.getElementById('chart-market-select');
+  if (sel) sel.value = mk;
+  renderLast();
+}
+function onChartSelectChange() {
+  const sel = document.getElementById('chart-market-select');
+  selectedChartKey = sel ? sel.value : '';
+  renderLast();
+}
+function renderPriceChart(s, filteredRows) {
+  const mkts = (s.markets || []).filter(m => m.poly_ask > 0 && m.sx_odds > 1).slice(0, 30);
+  const sel = document.getElementById('chart-market-select');
+  if (!sel) return;
+  if (!mkts.length) {
+    sel.innerHTML = '<option value="">Waiting for quoted markets...</option>';
+    document.getElementById('chart-stats').innerHTML = '';
+    document.getElementById('price-chart-svg').innerHTML = '<text x="410" y="90" fill="#8b9bb4" font-size="13" text-anchor="middle">Waiting for dual-venue live quotes...</text>';
+    return;
+  }
+  const curValid = mkts.some(m => m.match_key === selectedChartKey);
+  if (!curValid) {
+    const firstFilt = (filteredRows || []).find(m => m.poly_ask > 0 && m.sx_odds > 1);
+    selectedChartKey = (firstFilt ? firstFilt.match_key : mkts[0].match_key);
+  }
+  sel.innerHTML = mkts.map(m => `<option value="${m.match_key}" ${m.match_key === selectedChartKey ? 'selected' : ''}>${m.event_title} (${m.sport} | Eff ${m.eff_cost.toFixed(4)})</option>`).join('');
+  const m = mkts.find(x => x.match_key === selectedChartKey) || mkts[0];
+  const pts = ((s.price_history || {})[m.match_key]) || [{ts: s.ts, poly_ask: m.poly_ask, sx_odds: m.sx_odds, sx_prob: 1.0 / m.sx_odds, eff_cost: m.eff_cost}];
+  const marginCls = m.net_margin_pct > 0 ? 'ok' : 'warn';
+  document.getElementById('chart-meta').textContent = `${m.poly_question || m.event_title} | Points: ${pts.length}`;
+  document.getElementById('chart-stats').innerHTML = `
+    <span class="pill" style="color:#60a5fa;border-color:rgba(96,165,250,0.45);">Polymarket (${m.poly_outcome}): $${m.poly_ask.toFixed(4)} (${m.poly_size.toFixed(1)}sh)</span>
+    <span class="pill" style="color:#fbbf24;border-color:rgba(251,191,36,0.45);">SX Bet (${m.sx_target_outcome_name}): ${m.sx_odds.toFixed(4)} (Impl ${(100/m.sx_odds).toFixed(2)}% | $${m.sx_size.toFixed(2)})</span>
+    <span class="pill ${marginCls}">Eff Cost: ${m.eff_cost.toFixed(4)} (Net ${m.net_margin_pct >= 0 ? '+' : ''}${m.net_margin_pct.toFixed(2)}%)</span>
+  `;
+
+  const W = 820, H = 175, padL = 46, padR = 14, padT = 18, padB = 22;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const vals = pts.flatMap(p => [p.poly_ask, p.sx_prob, p.eff_cost, 1.0]);
+  let minY = Math.max(0.0, Math.min(...vals) - 0.05);
+  let maxY = Math.min(1.25, Math.max(...vals) + 0.05);
+  if (maxY - minY < 0.1) { maxY = minY + 0.1; }
+  const yPx = v => (padT + (maxY - v) / (maxY - minY) * plotH).toFixed(1);
+  const xPx = i => (padL + (pts.length <= 1 ? plotW * 0.5 : (i / (pts.length - 1)) * plotW)).toFixed(1);
+  const polyLine = pts.map((p, i) => `${xPx(i)},${yPx(p.poly_ask)}`).join(' ');
+  const sxLine = pts.map((p, i) => `${xPx(i)},${yPx(p.sx_prob)}`).join(' ');
+  const effLine = pts.map((p, i) => `${xPx(i)},${yPx(p.eff_cost)}`).join(' ');
+  const y100 = yPx(1.0);
+  const yMid = yPx((minY + maxY) / 2);
+  const tStart = new Date((pts[0].ts || s.ts) * 1000).toISOString().slice(11, 19) + 'Z';
+  const tEnd = new Date((pts[pts.length - 1].ts || s.ts) * 1000).toISOString().slice(11, 19) + 'Z';
+  const lastP = pts[pts.length - 1];
+  document.getElementById('price-chart-svg').innerHTML = `
+    <line x1="${padL}" y1="${y100}" x2="${W - padR}" y2="${y100}" stroke="#10b981" stroke-dasharray="4 4" stroke-width="1.2" opacity="0.85"/>
+    <text x="4" y="${Number(y100) + 4}" fill="#10b981" font-size="10">1.000</text>
+    <line x1="${padL}" y1="${yMid}" x2="${W - padR}" y2="${yMid}" stroke="#1f293d" stroke-width="1"/>
+    <text x="4" y="${Number(yMid) + 4}" fill="#8b9bb4" font-size="10">${((minY + maxY)/2).toFixed(2)}</text>
+    <text x="4" y="${padT + 8}" fill="#8b9bb4" font-size="10">${maxY.toFixed(2)}</text>
+    <text x="4" y="${H - padB}" fill="#8b9bb4" font-size="10">${minY.toFixed(2)}</text>
+    ${pts.length > 1 ? `
+      <polyline fill="none" stroke="#60a5fa" stroke-width="2" points="${polyLine}"/>
+      <polyline fill="none" stroke="#fbbf24" stroke-width="2" points="${sxLine}"/>
+      <polyline fill="none" stroke="#e5edf8" stroke-width="2.2" points="${effLine}"/>
+    ` : ''}
+    <circle cx="${xPx(pts.length - 1)}" cy="${yPx(lastP.poly_ask)}" r="3.5" fill="#60a5fa"/>
+    <circle cx="${xPx(pts.length - 1)}" cy="${yPx(lastP.sx_prob)}" r="3.5" fill="#fbbf24"/>
+    <circle cx="${xPx(pts.length - 1)}" cy="${yPx(lastP.eff_cost)}" r="4" fill="${lastP.eff_cost < 1.0 ? '#10b981' : '#e5edf8'}"/>
+    <text x="${padL}" y="13" fill="#60a5fa" font-size="10.5">&#9632; Poly Ask</text>
+    <text x="${padL + 85}" y="13" fill="#fbbf24" font-size="10.5">&#9632; SX Implied</text>
+    <text x="${padL + 180}" y="13" fill="#e5edf8" font-size="10.5">&#9632; Eff Cost (&lt;1.00 = Arb)</text>
+    <text x="${padL}" y="${H - 5}" fill="#8b9bb4" font-size="10">${tStart}</text>
+    <text x="${W - padR}" y="${H - 5}" fill="#8b9bb4" font-size="10" text-anchor="end">${tEnd}</text>
+  `;
+}
+
 function renderLast() { if (lastSnap) render(lastSnap); }
 function showMoreRows() {
   const sel = document.getElementById('limit-select');

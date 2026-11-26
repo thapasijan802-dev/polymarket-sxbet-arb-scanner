@@ -50,22 +50,23 @@ async def _matcher_loop(
     interval_sec: int,
     stop_event: asyncio.Event,
 ) -> None:
-    """Periodically refresh active markets and push verified 2-way pairs into RAM."""
+    """Continuously 24/7 refresh active catalogs and push verified 2-way pairs into RAM."""
+    pause_sec = max(1.0, float(min(interval_sec, 10)))
     while not stop_event.is_set():
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
-            break
-        except asyncio.TimeoutError:
-            pass
-
-        try:
-            logging.getLogger("arb_scanner.main").info("Starting periodic market discovery scan across Polymarket & SX Bet...")
+            logging.getLogger("matcher").info("Continuous 24/7 catalog discovery scan starting...")
             pairs = await matcher.run_once(drain=False, default_batch_cap=8)
             scanner.update_pairs(pairs)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logging.getLogger(__name__).exception("Periodic matcher cycle failed: %s", exc)
+            logging.getLogger(__name__).exception("Continuous matcher cycle failed: %s", exc)
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=pause_sec)
+            break
+        except asyncio.TimeoutError:
+            pass
 
 
 async def _dashboard_loop(

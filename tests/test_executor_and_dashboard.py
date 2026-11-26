@@ -304,6 +304,8 @@ def test_dashboard_endpoints_snapshot_and_kill_switch(tmp_path: Path) -> None:
         assert "exec-mode-filter" in html_resp.text
         assert "live-logs-box" in html_resp.text
         assert "log-cat-filter" in html_resp.text
+        assert "price-chart-svg" in html_resp.text
+        assert "chart-market-select" in html_resp.text
         assert "sport-filter" in html_resp.text
         assert "kpi-bets" in html_resp.text
 
@@ -313,6 +315,8 @@ def test_dashboard_endpoints_snapshot_and_kill_switch(tmp_path: Path) -> None:
         assert "bets_placed_live" in snap["analytics"]
         assert "bets_both_filled_live" in snap["analytics"]
         assert isinstance(snap.get("logs"), list)
+        assert isinstance(snap.get("price_history"), dict)
+        assert pair.match_key in snap["price_history"]
         assert snap["status"]["mode"] == "DRY RUN"
         assert snap["status"]["geoblock"] == "ALLOWED"
         assert snap["status"]["poly_usdc"] == pytest.approx(1.50)
