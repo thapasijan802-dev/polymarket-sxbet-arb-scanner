@@ -343,6 +343,7 @@ class DashboardState:
                 pass
 
         await self.refresh_transfers()
+        self.executor.update_cached_balances(self.balances.get("poly_usdc"), self.balances.get("sx_usdc"))
         return self.balances
 
     def build_snapshot(self) -> dict[str, Any]:
@@ -572,7 +573,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <tr>
           <th>Event &amp; Kickoff (UTC)</th><th>Sport / Type</th><th>Polymarket Side &amp; Ask</th>
           <th>SX Bet Side &amp; Odds</th><th>Eff Cost</th><th>Net Margin</th><th>Max Exec</th>
-          <th>$1.50 Eligible?</th><th>Freshness</th>
+          <th>Eligible? ($1+)</th><th>Freshness</th>
         </tr>
       </thead>
       <tbody id="markets-body"></tbody>

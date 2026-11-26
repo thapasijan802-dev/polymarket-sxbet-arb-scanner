@@ -252,7 +252,10 @@ _SUBPERIOD_TERMS = (
 _SUBPERIOD_RE = re.compile(r"\b(1h|2h|1q|2q|3q|4q|q1|q2|q3|q4)\b", re.IGNORECASE)
 _SERIES_LEN_RE = re.compile(r"\b(bo1|bo3|bo5)\b", re.IGNORECASE)
 _SUBGROUP_RE = re.compile(r"\b(women|women's|wnba|u21|u20|u19|u18|u23|reserves|b team)\b|\(w\)", re.IGNORECASE)
-_GENERIC_TEAM_TOKENS = frozenset({"fc", "cf", "sc", "ac", "fk", "sk", "osc", "club", "team", "city", "united", "real"})
+_GENERIC_TEAM_TOKENS = frozenset({
+    "fc", "cf", "sc", "ac", "fk", "sk", "osc", "club", "team", "city", "united", "real",
+    "del", "los", "las", "san", "van", "von", "csd", "cd", "ca", "atletico", "sporting",
+})
 
 
 def _distinctive_tokens(name: str) -> set[str]:

@@ -153,6 +153,7 @@ async def run_engine(
             logger.info("Polymarket collateral check: %s", poly_col)
         except Exception as exc:
             logger.warning("Polymarket startup allowance refresh failed: %s", exc)
+    await executor.warm_up()
 
     logger.info(
         "Starting 2-Way Sports Arb Engine | MODE=%s | max_stake_per_leg=$%.2f | min_margin=%.4f | dashboard=%s",

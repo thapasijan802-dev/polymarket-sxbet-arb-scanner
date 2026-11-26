@@ -104,6 +104,26 @@ def test_micro_bankroll_sizing_and_min_order_rejection() -> None:
     assert plan_min_shares.eligible is False
     assert "SKIP_MIN_SIZE_OR_BUDGET" in plan_min_shares.reason
 
+    # Uncapped per-leg sizing (max_stake_per_leg_usd=0.0): asymmetric $1.00+ legs allowed and strictly profitable
+    res_asym = evaluate_arb_fast(p_poly=0.58, poly_size_shares=100.0, o_sx=2.80, sx_size_usd=100.0)
+    assert res_asym.is_arb is True
+    plan_asym = size_micro_bankroll_trade(
+        p_poly=0.58,
+        poly_size_shares=100.0,
+        o_sx=2.80,
+        sx_size_usd=100.0,
+        res=res_asym,
+        max_stake_per_leg_usd=0.0,
+        poly_min_order_size=1.0,
+        poly_tick_size=0.01,
+        max_poly_wallet_usd=20.0,
+        max_sx_wallet_usd=20.0,
+    )
+    assert plan_asym.eligible is True
+    assert plan_asym.poly_usd_spend >= 1.50
+    assert plan_asym.sx_stake_usd >= 1.00
+    assert plan_asym.expected_profit_usd > 0.0
+
 
 def test_geoblock_startup_guard_forces_dry_run_and_logs(tmp_path: Path) -> None:
     settings = Settings(

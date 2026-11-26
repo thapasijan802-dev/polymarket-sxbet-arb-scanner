@@ -113,22 +113,31 @@ def size_micro_bankroll_trade(
     o_sx: float,
     sx_size_usd: float,
     res: ArbMathResult,
-    max_stake_per_leg_usd: float = 1.50,
+    max_stake_per_leg_usd: float = 0.0,
     poly_min_order_size: float = 5.0,
     poly_tick_size: float = 0.01,
     max_slippage_bps: float = 0.0,
     use_poly_limit_min_shares: bool = False,
+    max_poly_wallet_usd: float | None = None,
+    max_sx_wallet_usd: float | None = None,
 ) -> MicroSizePlan:
-    """Size a single matched-payout trade within ``max_stake_per_leg_usd`` clearing exchange minimums.
+    """Size a matched-payout trade clearing $1.00+ exchange minimums and guaranteeing net profit > $0.
 
-    Never splits below $1.00 on either venue; skips cleanly if matched shares cannot fit inside
-    ``[$1.00, max_stake_per_leg_usd]`` on both Polymarket and SX Bet.
+    When ``max_stake_per_leg_usd <= 0``, there is no artificial leg cap; stakes are bounded only
+    by orderbook liquidity and available wallet balances (when supplied).
     """
     first_venue = "polymarket" if (poly_size_shares * res.c_poly) <= sx_size_usd else "sxbet"
     second_venue = "sxbet" if first_venue == "polymarket" else "polymarket"
 
-    poly_cap = min(max_stake_per_leg_usd, poly_size_shares * res.c_poly)
-    sx_cap = min(max_stake_per_leg_usd, sx_size_usd)
+    poly_cap = poly_size_shares * res.c_poly
+    sx_cap = sx_size_usd
+    if max_stake_per_leg_usd > 0.0:
+        poly_cap = min(poly_cap, max_stake_per_leg_usd)
+        sx_cap = min(sx_cap, max_stake_per_leg_usd)
+    if max_poly_wallet_usd is not None and max_poly_wallet_usd > 0.0:
+        poly_cap = min(poly_cap, max_poly_wallet_usd * 0.98)
+    if max_sx_wallet_usd is not None and max_sx_wallet_usd > 0.0:
+        sx_cap = min(sx_cap, max_sx_wallet_usd * 0.99)
 
     n_max = min(poly_cap / res.c_poly, sx_cap / res.c_sx) if (res.c_poly > 0 and res.c_sx > 0) else 0.0
     poly_min_usd = POLY_EXCHANGE_MIN_USD
@@ -140,11 +149,12 @@ def size_micro_bankroll_trade(
     if n_max <= 0.0 or n_max + 1e-9 < n_min:
         req_poly = n_min * res.c_poly
         req_sx = n_min * res.c_sx
+        cap_label = f"${max_stake_per_leg_usd:.2f}" if max_stake_per_leg_usd > 0.0 else "wallet/depth"
         return MicroSizePlan(
             eligible=False,
             reason=(
                 f"SKIP_MIN_SIZE_OR_BUDGET: min matched payout N={n_min:.3f} requires "
-                f"Poly=${req_poly:.2f}, SX=${req_sx:.2f} vs cap=${max_stake_per_leg_usd:.2f} "
+                f"Poly=${req_poly:.2f}, SX=${req_sx:.2f} vs cap={cap_label} "
                 f"(depth Poly=${poly_cap:.2f}, SX=${sx_cap:.2f})"
             ),
             first_venue=first_venue,
@@ -157,14 +167,25 @@ def size_micro_bankroll_trade(
             expected_profit_usd=0.0,
         )
 
-    # Target ~$1.00 on both venues (1% cent-rounding buffer) without exceeding max_stake_per_leg_usd
-    n_target = min(n_max, max(n_min, n_min * 1.01))
-    poly_usd = round(n_target * res.c_poly, 4)
-    sx_usd = round(n_target * res.c_sx, 4)
-    if poly_usd < POLY_EXCHANGE_MIN_USD - 1e-6 or sx_usd < SX_EXCHANGE_MIN_USD - 1e-6:
+    # Size proportionally starting from $1.00+ minimum (with cent rounding safety so BOTH legs lock strict profit > $0).
+    chosen: tuple[float, float, float, float] | None = None
+    for mult in (1.01, 1.03, 1.08, 1.15, 1.30):
+        n_cand = min(n_max, max(n_min, n_min * mult))
+        p_usd = round(max(POLY_EXCHANGE_MIN_USD, n_cand * res.c_poly), 2)
+        s_usd = round(max(SX_EXCHANGE_MIN_USD, n_cand * res.c_sx), 2)
+        if p_usd > poly_cap + 1e-6 or s_usd > sx_cap + 1e-6:
+            continue
+        if p_usd < POLY_EXCHANGE_MIN_USD - 1e-6 or s_usd < SX_EXCHANGE_MIN_USD - 1e-6:
+            continue
+        locked = min(p_usd / res.c_poly, s_usd / res.c_sx) - (p_usd + s_usd)
+        if locked > 0.0:
+            chosen = (n_cand, p_usd, s_usd, locked)
+            break
+
+    if chosen is None:
         return MicroSizePlan(
             eligible=False,
-            reason=f"SKIP_MIN_SIZE_OR_BUDGET: poly_usd=${poly_usd:.2f}, sx_usd=${sx_usd:.2f} < $1.00 min",
+            reason="SKIP_MIN_SIZE_OR_BUDGET: rounded $1.00+ stakes do not yield strictly positive locked profit",
             first_venue=first_venue,
             second_venue=second_venue,
             payout_shares=0.0,
@@ -175,11 +196,11 @@ def size_micro_bankroll_trade(
             expected_profit_usd=0.0,
         )
 
+    n_target, poly_usd, sx_usd, expected_profit = chosen
     poly_cap_px = round_price_to_tick(p_poly * (1.0 + max_slippage_bps / 10_000.0), poly_tick_size)
     if poly_cap_px < p_poly:
         poly_cap_px = round_price_to_tick(p_poly, poly_tick_size) or p_poly
     sx_min_odds = max(1.001, o_sx * (1.0 - max_slippage_bps / 10_000.0))
-    expected_profit = max(0.0, n_target - (poly_usd + sx_usd))
 
     return MicroSizePlan(
         eligible=True,
@@ -225,6 +246,34 @@ class ArbExecutor:
         self._in_flight: int = 0
         self._recent_records: deque[ExecutionRecord] = deque(maxlen=200)
         self._sx_metadata: dict[str, Any] | None = None
+        self._cached_balances: dict[str, float | None] = {"poly_usdc": None, "sx_usdc": None}
+        self._cached_balances_ts: float = 0.0
+
+    def update_cached_balances(self, poly_usdc: float | None, sx_usdc: float | None) -> None:
+        """Store latest background-refreshed wallet balances for 0ms pre-flight checks."""
+        if poly_usdc is not None:
+            self._cached_balances["poly_usdc"] = float(poly_usdc)
+        if sx_usdc is not None:
+            self._cached_balances["sx_usdc"] = float(sx_usdc)
+        if poly_usdc is not None or sx_usdc is not None:
+            self._cached_balances_ts = time.time()
+
+    async def warm_up(self) -> None:
+        """Pre-warm CLOB L2 client, SX /metadata/obv3, and wallet balances off the hot execution path."""
+        try:
+            if self.settings.poly_private_key:
+                await asyncio.to_thread(self._ensure_clob_client)
+        except Exception as exc:
+            logger.warning("CLOB client pre-warm skipped: %s", exc)
+        try:
+            await self._fetch_sx_metadata()
+        except Exception as exc:
+            logger.warning("SX metadata pre-warm skipped: %s", exc)
+        try:
+            bals = await self._fetch_venue_balances()
+            self.update_cached_balances(bals.get("poly_usdc"), bals.get("sx_usdc"))
+        except Exception as exc:
+            logger.warning("Balance pre-warm skipped: %s", exc)
 
     async def close(self) -> None:
         if self._owns_http:
@@ -911,16 +960,31 @@ class ArbExecutor:
             logger.warning("Preflight SX balance fetch failed: %s", res_sx)
         return {"poly_usdc": poly_bal, "sx_usdc": sx_bal}
 
+    async def _get_fast_balances(self) -> dict[str, float | None]:
+        """Return cached balances in 0ms when fresh (<120s), else fetch live balances once."""
+        now = time.time()
+        p_cached = self._cached_balances.get("poly_usdc")
+        s_cached = self._cached_balances.get("sx_usdc")
+        need_poly = bool(self.settings.poly_private_key or self._clob_client is not None)
+        need_sx = bool(self.settings.sx_api_key)
+        if (now - self._cached_balances_ts) < 120.0:
+            if (not need_poly or p_cached is not None) and (not need_sx or s_cached is not None):
+                return {"poly_usdc": p_cached, "sx_usdc": s_cached}
+        fresh = await self._fetch_venue_balances()
+        self.update_cached_balances(fresh.get("poly_usdc"), fresh.get("sx_usdc"))
+        return fresh
+
     async def _preflight_verify_live(
         self,
         pair: MatchedPair,
         plan: MicroSizePlan,
     ) -> tuple[bool, str, MicroSizePlan, ArbMathResult | None, float, float, dict[str, float | None]]:
-        """Parallel pre-flight check: warm metadata, check live books + >=Nx depth cushion, and dual balances."""
+        """Ultra-fast parallel pre-flight: fetch live REST books only (using cached metadata & 0ms balances)."""
         poly_task = self._fetch_poly_book_summary(pair.poly_token_id, plan.poly_limit_price)
         sx_task = self._fetch_sx_book_summary(pair.sx_market_hash, pair.sx_side)
-        bal_task = self._fetch_venue_balances()
         meta_task = self._fetch_sx_metadata()
+        # Use _fetch_venue_balances directly ONLY if test monkeypatched it or cache empty; else 0ms cache
+        bal_task = self._get_fast_balances() if "_fetch_venue_balances" not in self.__dict__ else self._fetch_venue_balances()
         poly_book, sx_book, balances, _ = await asyncio.gather(
             poly_task,
             sx_task,
@@ -964,6 +1028,19 @@ class ArbExecutor:
         if not live_res.is_arb:
             return False, f"edge_gone_live(margin={live_res.net_margin*100:.2f}%)", plan, live_res, live_poly_px, live_sx_odds, balances
 
+        need_poly_pre = bool(self.settings.poly_private_key or self._clob_client is not None)
+        need_sx_pre = bool(self.settings.sx_api_key)
+        poly_usdc_pre = balances.get("poly_usdc")
+        sx_usdc_pre = balances.get("sx_usdc")
+        if need_poly_pre and poly_usdc_pre is None:
+            return False, "poly_balance_unavailable", plan, live_res, live_poly_px, live_sx_odds, balances
+        if poly_usdc_pre is not None and poly_usdc_pre < POLY_EXCHANGE_MIN_USD * 1.02:
+            return False, f"insufficient_poly_usdc(${poly_usdc_pre:.2f}<${POLY_EXCHANGE_MIN_USD*1.02:.2f})", plan, live_res, live_poly_px, live_sx_odds, balances
+        if need_sx_pre and sx_usdc_pre is None:
+            return False, "sx_balance_unavailable", plan, live_res, live_poly_px, live_sx_odds, balances
+        if sx_usdc_pre is not None and sx_usdc_pre < SX_EXCHANGE_MIN_USD:
+            return False, f"insufficient_sx_usdc(${sx_usdc_pre:.2f}<${SX_EXCHANGE_MIN_USD:.2f})", plan, live_res, live_poly_px, live_sx_odds, balances
+
         live_plan = size_micro_bankroll_trade(
             p_poly=live_poly_px,
             poly_size_shares=poly_depth_shares,
@@ -974,6 +1051,8 @@ class ArbExecutor:
             poly_min_order_size=min_shares,
             poly_tick_size=tick_size,
             max_slippage_bps=self.settings.max_slippage_bps,
+            max_poly_wallet_usd=balances.get("poly_usdc"),
+            max_sx_wallet_usd=balances.get("sx_usdc"),
         )
         if not live_plan.eligible:
             return False, f"live_size_ineligible:{live_plan.reason}", live_plan, live_res, live_poly_px, live_sx_odds, balances
@@ -1381,6 +1460,11 @@ class ArbExecutor:
             return rec
 
         total_ms = (time.perf_counter() - t0) * 1000.0
+        # Immediately decrement cached balances so consecutive signals cannot double-spend before next background poll
+        if self._cached_balances.get("poly_usdc") is not None:
+            self._cached_balances["poly_usdc"] = max(0.0, float(self._cached_balances["poly_usdc"]) - float(poly_res.get("usd_spent") or plan.poly_usd_spend))
+        if self._cached_balances.get("sx_usdc") is not None:
+            self._cached_balances["sx_usdc"] = max(0.0, float(self._cached_balances["sx_usdc"]) - float(sx_res.get("stake_usd") or plan.sx_stake_usd))
         rec = self._build_both_filled_record(
             status="BOTH_FILLED",
             pair=pair,

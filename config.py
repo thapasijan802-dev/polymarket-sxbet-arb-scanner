@@ -44,7 +44,7 @@ class Settings(BaseModel):
     sx_win_fee: float = Field(default=0.01, ge=0.0, le=0.5)
     min_net_margin: float = Field(default=0.005, ge=0.0, le=0.5)
     max_cap_usd: float = Field(default=500.0, gt=0.0)
-    max_stake_per_leg_usd: float = Field(default=1.50, gt=0.0)
+    max_stake_per_leg_usd: float = Field(default=0.0, ge=0.0)
     max_concurrent_live_trades: int = Field(default=1, ge=1)
     max_slippage_bps: float = Field(default=0.0, ge=0.0)
     preflight_live_enabled: bool = Field(default=True)
@@ -120,7 +120,7 @@ def get_settings() -> Settings:
         sx_win_fee=_parse_float(os.getenv("SX_WIN_FEE"), 0.01),
         min_net_margin=_parse_float(os.getenv("MIN_NET_MARGIN"), 0.005),
         max_cap_usd=_parse_float(os.getenv("MAX_CAP_USD"), 500.0),
-        max_stake_per_leg_usd=_parse_float(os.getenv("MAX_STAKE_PER_LEG_USD"), 1.50),
+        max_stake_per_leg_usd=_parse_float(os.getenv("MAX_STAKE_PER_LEG_USD"), 0.0),
         max_concurrent_live_trades=_parse_int(os.getenv("MAX_CONCURRENT_LIVE_TRADES"), 1),
         max_slippage_bps=_parse_float(os.getenv("MAX_SLIPPAGE_BPS"), 0.0),
         preflight_live_enabled=_parse_bool(os.getenv("PREFLIGHT_LIVE_ENABLED"), True),
