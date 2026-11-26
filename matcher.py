@@ -434,13 +434,16 @@ def _extract_player_prop_details(text: str) -> tuple[str, str]:
             break
     player = ""
     if ":" in low:
-        prefix = text.split(":", 1)[0].strip()
-        pref_low = prefix.lower()
-        if "vs" not in pref_low and not pref_low.startswith(
-            ("games total", "match total", "total", "set ", "map ", "1st ", "2nd ", "3rd ", "4th ", "spread", "handicap", "o/u")
+        prefix, _, suffix = low.partition(":")
+        pref_low = prefix.strip()
+        if (
+            not re.search(r"\b(?:vs\.?|v\.?)\b|@", low)
+            and not pref_low.startswith(
+                ("games total", "match total", "total", "set ", "map ", "1st ", "2nd ", "3rd ", "4th ", "spread", "handicap", "o/u")
+            )
         ):
-            player = normalize_name(prefix)
-            if not detected_stat and ("o/u" in low or "over" in low):
+            player = normalize_name(text.split(":", 1)[0].strip())
+            if not detected_stat and re.search(r"\b(?:o/u|over/under|over|under)\b", suffix):
                 detected_stat = "OTHER_PLAYER_PROP"
     if not detected_stat:
         return "", ""

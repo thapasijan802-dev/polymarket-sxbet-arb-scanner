@@ -1161,7 +1161,23 @@ def test_fast_runtime_bet_verification_and_sub_millisecond_latency(tmp_path: Pat
         ok_nonarb, reason_nonarb = ex.verify_bet_fast(valid_pair, good_res, p_poly=0.52, o_sx=1.95)
         assert ok_nonarb is False and "no_raw_arb" in reason_nonarb
 
-        # 6. Scanner hot path drops a poisoned cached pair before opening any arb or invoking executor
+        # 6. Legitimate tennis tournament colon title containing surname substring "Over" (Overbeck) must PASS!
+        valid_tennis = valid_pair.model_copy(
+            update={
+                "sport": "tennis",
+                "league": "Playford Challenger ATP",
+                "event_title": "Dane Sweeny vs Carl Emil Overbeck",
+                "poly_question": "Playford: Dane Sweeny vs Carl Overbeck",
+                "poly_outcome": "Dane Sweeny",
+                "sx_outcome_one": "Dane Sweeny",
+                "sx_outcome_two": "Carl Emil Overbeck",
+                "sx_side": 2,
+                "sx_target_outcome_name": "Carl Emil Overbeck",
+            }
+        )
+        assert ex.verify_bet_fast(valid_tennis, good_res, p_poly=0.45, o_sx=2.15) == (True, "OK")
+
+        # 7. Scanner hot path drops a poisoned cached pair before opening any arb or invoking executor
         scanner = ArbScanner(settings, PolymarketClient(), SXBetClient(), executor=ex)
         scanner.update_pairs([bad_same_team])
         now = time.time()
