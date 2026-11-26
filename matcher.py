@@ -605,6 +605,130 @@ def parse_sx_canonical(sx: SXBetMarket, *, sx_side: int = 1) -> CanonicalMarket:
     )
 
 
+_OU_QUESTION_LINE_RE = re.compile(
+    r"(?:o/u|over/under|total\s*(?:goals|points|games|sets|maps|kills)?)\s*[:=]?\s*(\d+\.\d+)",
+    re.IGNORECASE,
+)
+
+
+def validate_matched_pair_fast(
+    pair: MatchedPair,
+    *,
+    allow_player_props: bool = False,
+    allow_spreads: bool = False,
+) -> tuple[bool, str]:
+    """Zero-I/O, microsecond-level runtime safety gate validating a ``MatchedPair`` before order submission."""
+    if pair.sx_side not in (1, 2) or not pair.poly_token_id or not pair.sx_market_hash:
+        return False, "Missing venue token/market identifier or invalid sx_side"
+    if not pair.sport or pair.sport == "other":
+        return False, f"Invalid canonical sport ({pair.sport!r})"
+
+    expected_sx = pair.sx_outcome_one if pair.sx_side == 1 else pair.sx_outcome_two
+    if normalize_name(pair.sx_target_outcome_name) != normalize_name(expected_sx):
+        return False, f"SX side target mismatch ({pair.sx_target_outcome_name!r} != {expected_sx!r})"
+
+    q_low = pair.poly_question.lower()
+    o1_low = pair.sx_outcome_one.strip().lower()
+    o2_low = pair.sx_outcome_two.strip().lower()
+    p_out_low = pair.poly_outcome.strip().lower()
+    sx_t_low = pair.sx_target_outcome_name.strip().lower()
+
+    if not allow_player_props:
+        prop_stat, _ = _extract_player_prop_details(f"{pair.poly_question} {pair.sx_outcome_one} {pair.sx_outcome_two}")
+        if (
+            pair.sx_market_type in {995, 1196, 1200}
+            or prop_stat
+            or _has_colon_subject_prop(pair.poly_question)
+            or any(kw in q_low or kw in o1_low or kw in o2_low for kw in _PLAYER_PROP_KEYWORDS)
+        ):
+            return False, "Player props are disabled by strict matching policy"
+
+    if not allow_spreads:
+        is_spread = (
+            "spread" in q_low
+            or "handicap" in q_low
+            or bool(_SPREAD_TERM_RE.search(pair.poly_outcome))
+            or (pair.sx_line is not None and not o1_low.startswith(("over", "under")) and not o2_low.startswith(("over", "under")))
+        )
+        if is_spread:
+            return False, "Spreads are disabled (restricted to 2-way Moneyline and Game Totals)"
+
+    sx_text_raw = f"{o1_low} {o2_low}"
+    for term in _SUBPERIOD_TERMS:
+        if (term in q_low) != (term in sx_text_raw):
+            return False, f"Settlement scope mismatch on {term!r}"
+    if set(_SUBPERIOD_RE.findall(q_low)) != set(_SUBPERIOD_RE.findall(sx_text_raw)):
+        return False, "Quarter/half/series period mismatch"
+    poly_series = set(_SERIES_LEN_RE.findall(q_low))
+    sx_series = set(_SERIES_LEN_RE.findall(sx_text_raw))
+    if poly_series and sx_series and poly_series != sx_series:
+        return False, "Esports series format mismatch"
+    poly_sub = set(_SUBGROUP_RE.findall(q_low))
+    sx_sub = set(_SUBGROUP_RE.findall(f"{pair.event_title} {pair.league}".lower()))
+    if poly_sub != sx_sub:
+        return False, "Gender/youth/reserve subgroup mismatch"
+
+    is_poly_ou = p_out_low == "over" or p_out_low == "under" or p_out_low.startswith(("over ", "under "))
+    is_sx_ou = pair.sx_line is not None and (o1_low.startswith(("over", "under")) or o2_low.startswith(("over", "under")))
+
+    if is_poly_ou or is_sx_ou:
+        if not (is_poly_ou and is_sx_ou) or pair.sx_line is None:
+            return False, "market_type mismatch (Total vs non-Total)"
+        p_side = "OVER" if "over" in p_out_low else "UNDER"
+        s_side = "OVER" if "over" in sx_t_low else ("UNDER" if "under" in sx_t_low else "")
+        if {p_side, s_side} != {"OVER", "UNDER"}:
+            return False, f"Non-opposing Over/Under sides ({pair.poly_outcome} vs {pair.sx_target_outcome_name})"
+        if not _is_half_or_binary_line(pair.sx_line):
+            return False, f"Whole/quarter total line rejected ({pair.sx_line})"
+        p_stat = _canonical_total_stat_type(pair.sport, pair.poly_question)
+        s_stat = _canonical_total_stat_type(pair.sport, f"{pair.sx_outcome_one} {pair.sx_outcome_two}", pair.sx_market_type)
+        if p_stat != s_stat:
+            return False, f"stat_type mismatch ({p_stat} vs {s_stat})"
+        q_line_m = _OU_QUESTION_LINE_RE.search(pair.poly_question)
+        if q_line_m is not None and abs(float(q_line_m.group(1)) - abs(pair.sx_line)) > 1e-6:
+            return False, f"Numeric line mismatch ({q_line_m.group(1)} vs {pair.sx_line})"
+        if ":" in pair.poly_question:
+            q_sfx = pair.poly_question.split(":", 1)[1]
+            ev_a, ev_b = _split_event_teams(pair.event_title)
+            if "vs" not in q_sfx.lower() and ev_a and ev_b:
+                sfx_toks = set(normalize_name(q_sfx).split())
+                t1_toks = _distinctive_tokens(ev_a)
+                t2_toks = _distinctive_tokens(ev_b)
+                if bool(t1_toks & sfx_toks) ^ bool(t2_toks & sfx_toks):
+                    return False, "Polymarket Team Total cannot pair with Game Total"
+        return True, "OK"
+
+    if pair.sx_line is not None and not allow_spreads:
+        return False, f"Unexpected numeric line on moneyline ({pair.sx_line})"
+
+    # Moneyline verification
+    if o1_low.startswith("not ") or o2_low.startswith("not "):
+        if p_out_low != "yes" or not sx_t_low.startswith("not "):
+            return False, f"Invalid double-chance complement ({pair.poly_outcome} vs {pair.sx_target_outcome_name})"
+        target_t = re.sub(r"\(.*?\)", "", sx_t_low[4:]).strip()
+        if not target_t or _team_match_score(pair.poly_question, target_t) < 0.7:
+            return False, "Soccer Yes/Not team alignment mismatch"
+        return True, "OK"
+
+    if p_out_low in {"yes", "no", "draw", "tie"} or sx_t_low in {"yes", "no", "draw", "tie"}:
+        return False, f"Non-team binary/draw moneyline rejected ({pair.poly_outcome} vs {pair.sx_target_outcome_name})"
+
+    ev_a, ev_b = _split_event_teams(pair.event_title)
+    if not ev_a or not ev_b:
+        return False, f"Cannot verify both teams from event_title ({pair.event_title!r})"
+    direct_ev = _team_match_score(pair.sx_outcome_one, ev_a) >= 0.75 and _team_match_score(pair.sx_outcome_two, ev_b) >= 0.75
+    swapped_ev = _team_match_score(pair.sx_outcome_one, ev_b) >= 0.75 and _team_match_score(pair.sx_outcome_two, ev_a) >= 0.75
+    if not (direct_ev or swapped_ev):
+        return False, f"Event team mismatch ({pair.event_title!r} vs {pair.sx_outcome_one!r}/{pair.sx_outcome_two!r})"
+
+    other_sx = pair.sx_outcome_two if pair.sx_side == 1 else pair.sx_outcome_one
+    score_same = _team_match_score(pair.poly_outcome, pair.sx_target_outcome_name)
+    score_other = _team_match_score(pair.poly_outcome, other_sx)
+    if score_other < 0.75 or score_same >= score_other:
+        return False, f"Non-opposing moneyline outcomes ({pair.poly_outcome} vs {pair.sx_target_outcome_name})"
+    return True, "OK"
+
+
 def validate_canonical_pair(
     poly: PolymarketMarket,
     sx: SXBetMarket,

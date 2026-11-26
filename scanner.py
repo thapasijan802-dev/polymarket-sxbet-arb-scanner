@@ -15,6 +15,7 @@ import httpx
 
 from config import Settings
 from executor import TradeExecutor, size_micro_bankroll_trade
+from matcher import validate_matched_pair_fast
 from math_engine import evaluate_arb_fast
 from models import ArbEvent, MatchedPair
 from venues.polymarket import PolymarketClient
@@ -97,6 +98,8 @@ class ArbScanner:
         self._http_alert_client: httpx.AsyncClient | None = None
         # In-memory live dual-venue price history per match_key for dashboard charting
         self._price_history: dict[str, deque[dict[str, float]]] = {}
+        # Pre-verified O(1) pair identity cache so hot-path trigger adds ~0.1us overhead
+        self._verified_pair_cache: dict[str, tuple[bool, str]] = {}
 
     def update_pairs(self, pairs: list[MatchedPair]) -> None:
         """Hot-swap active matched pairs without dropping running WebSocket streams."""
@@ -104,9 +107,15 @@ class ArbScanner:
         new_poly_idx: dict[str, list[str]] = defaultdict(list)
         new_sx_idx: dict[tuple[str, int], list[str]] = defaultdict(list)
 
+        new_verified_cache: dict[str, tuple[bool, str]] = {}
         for mk, pair in new_pairs.items():
             new_poly_idx[pair.poly_token_id].append(mk)
             new_sx_idx[(pair.sx_market_hash, pair.sx_side)].append(mk)
+            new_verified_cache[mk] = validate_matched_pair_fast(
+                pair,
+                allow_player_props=self.settings.enable_player_props,
+                allow_spreads=self.settings.enable_spreads,
+            )
             if mk not in self.LIVE_BOOK:
                 self.LIVE_BOOK[mk] = {
                     "poly_ask": 0.0,
@@ -127,6 +136,7 @@ class ArbScanner:
         self._pairs = new_pairs
         self._poly_index = new_poly_idx
         self._sx_index = new_sx_idx
+        self._verified_pair_cache = new_verified_cache
 
     def get_poly_token_ids(self) -> list[str]:
         return list(self._poly_index.keys())
@@ -274,6 +284,20 @@ class ArbScanner:
         self._record_price_point(match_key, ts, p_poly, o_sx, res.p_total)
 
         if not res.is_arb:
+            self._close_arb_window(match_key, ts)
+            return False
+
+        # Ultra-fast O(1) RAM identity check (~0.1us cached) before opening arb or triggering orders
+        cached_ok = self._verified_pair_cache.get(match_key)
+        if cached_ok is None:
+            cached_ok = validate_matched_pair_fast(
+                pair,
+                allow_player_props=self.settings.enable_player_props,
+                allow_spreads=self.settings.enable_spreads,
+            )
+            self._verified_pair_cache[match_key] = cached_ok
+        if not cached_ok[0]:
+            logger.warning("HOT_PATH_PAIR_REJECTED | %s | %s", pair.event_title, cached_ok[1])
             self._close_arb_window(match_key, ts)
             return False
 

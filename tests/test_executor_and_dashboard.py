@@ -1084,3 +1084,101 @@ def test_equal_payout_3usd_hard_cap_min_2pct_margin_and_dedup_lock(tmp_path: Pat
         await ex2.close()
 
     asyncio.run(_run_dedup())
+
+
+def test_fast_runtime_bet_verification_and_sub_millisecond_latency(tmp_path: Path) -> None:
+    """Verify sub-millisecond RAM sanity check blocks bad/non-arb pairs with zero order latency penalty."""
+    settings = Settings(
+        dry_run=False,
+        live_trading_enabled=True,
+        min_net_margin=0.02,
+        preflight_live_enabled=False,
+        sqlite_db_path=tmp_path / "fast_verify.db",
+        trades_csv_path=tmp_path / "fast_verify_trades.csv",
+        arbs_csv_path=tmp_path / "fast_verify_arbs.csv",
+    )
+    valid_pair = _sample_pair()
+    good_res = evaluate_arb_fast(p_poly=0.45, poly_size_shares=100.0, o_sx=2.15, sx_size_usd=100.0)
+    assert good_res.is_arb is True
+
+    async def _run() -> None:
+        ex = ArbExecutor(settings, poly_constraints_fn=lambda _t: (1.0, 0.01))
+        poly_mock = AsyncMock()
+        sx_mock = AsyncMock()
+
+        # 1. Valid pair passes & cached lookup runs in < 50 microseconds per call
+        assert ex.verify_bet_fast(valid_pair, good_res, p_poly=0.45, o_sx=2.15)[0] is True
+        t0 = time.perf_counter()
+        for _ in range(1000):
+            ok_loop, _ = ex.verify_bet_fast(valid_pair, good_res, p_poly=0.45, o_sx=2.15)
+            assert ok_loop is True
+        avg_us = ((time.perf_counter() - t0) * 1_000_000.0) / 1000.0
+        assert avg_us < 50.0, f"Cached verification too slow: {avg_us:.2f}us"
+
+        # 2. Same-team non-opposing Moneyline ("Lakers" vs "Lakers") blocked cleanly before any order
+        bad_same_team = valid_pair.model_copy(update={"sx_side": 1, "sx_target_outcome_name": "Lakers"})
+        with (
+            patch.object(ex, "_submit_poly_fok", poly_mock),
+            patch.object(ex, "_submit_sx_fok", sx_mock),
+        ):
+            rec_same = await ex.on_arb_signal(bad_same_team, good_res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.15, sx_size_usd=100.0)
+        assert rec_same is not None and rec_same.status == "PREFLIGHT_ABORT_SAFE"
+        assert "non-opposing" in rec_same.notes.lower()
+        assert poly_mock.await_count == 0 and sx_mock.await_count == 0
+
+        # 3. Line mismatch on Totals (220.5 vs 224.5) blocked cleanly
+        bad_line = valid_pair.model_copy(
+            update={
+                "poly_question": "Lakers vs Celtics: O/U 220.5",
+                "poly_outcome": "Over",
+                "sx_outcome_one": "Over 224.5",
+                "sx_outcome_two": "Under 224.5",
+                "sx_side": 2,
+                "sx_target_outcome_name": "Under 224.5",
+                "sx_line": 224.5,
+            }
+        )
+        ok_line, reason_line = ex.verify_bet_fast(bad_line, good_res, p_poly=0.45, o_sx=2.15)
+        assert ok_line is False and "line mismatch" in reason_line.lower()
+
+        # 4. Player prop leakage ("Evan Engram: Receptions O/U 4.5") blocked cleanly
+        bad_prop = valid_pair.model_copy(
+            update={
+                "poly_question": "Evan Engram: Receptions O/U 4.5",
+                "poly_outcome": "Over",
+                "sx_outcome_one": "Evan Engram Over 4.5",
+                "sx_outcome_two": "Evan Engram Under 4.5",
+                "sx_side": 2,
+                "sx_target_outcome_name": "Evan Engram Under 4.5",
+                "sx_line": 4.5,
+                "sx_market_type": 1196,
+            }
+        )
+        ok_prop, reason_prop = ex.verify_bet_fast(bad_prop, good_res, p_poly=0.45, o_sx=2.15)
+        assert ok_prop is False and "player props" in reason_prop.lower()
+
+        # 5. Non-arbitrage prices rejected instantaneously even with a valid pair
+        ok_nonarb, reason_nonarb = ex.verify_bet_fast(valid_pair, good_res, p_poly=0.52, o_sx=1.95)
+        assert ok_nonarb is False and "no_raw_arb" in reason_nonarb
+
+        # 6. Scanner hot path drops a poisoned cached pair before opening any arb or invoking executor
+        scanner = ArbScanner(settings, PolymarketClient(), SXBetClient(), executor=ex)
+        scanner.update_pairs([bad_same_team])
+        now = time.time()
+        scanner.LIVE_BOOK[bad_same_team.match_key].update(
+            {
+                "poly_ask": 0.45,
+                "poly_size": 100.0,
+                "poly_ts": now,
+                "sx_odds": 2.15,
+                "sx_size": 100.0,
+                "sx_ts": now,
+            }
+        )
+        scanner._venue_ready["polymarket"] = True
+        scanner._venue_ready["sxbet"] = True
+        assert scanner.evaluate_arb(bad_same_team.match_key, now_ts=now) is False
+
+        await ex.close()
+
+    asyncio.run(_run())

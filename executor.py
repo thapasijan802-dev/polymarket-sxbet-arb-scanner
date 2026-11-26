@@ -19,6 +19,7 @@ from eth_account.messages import encode_typed_data
 import httpx
 
 from config import Settings
+from matcher import validate_matched_pair_fast
 from math_engine import ArbMathResult, compute_poly_effective_cost, compute_sx_effective_cost, evaluate_arb_fast
 from models import ExecutionRecord, MatchedPair
 
@@ -287,6 +288,8 @@ class ArbExecutor:
         self._cached_balances: dict[str, float | None] = {"poly_usdc": None, "sx_usdc": None}
         self._cached_balances_ts: float = 0.0
         self._dedup_locks: dict[str, float] = {}
+        self._dedup_hydrated: bool = False
+        self._pair_verify_cache: dict[tuple[Any, ...], tuple[bool, str]] = {}
 
     @staticmethod
     def canonical_lock_key(pair: MatchedPair) -> str:
@@ -305,9 +308,59 @@ class ArbExecutor:
         line_key = f"{abs(pair.sx_line):.3f}" if pair.sx_line is not None else "ML"
         return f"{canon_ev}:{mkt_type}:{line_key}"
 
+    def verify_bet_fast(
+        self,
+        pair: MatchedPair,
+        res: ArbMathResult,
+        *,
+        p_poly: float,
+        o_sx: float,
+    ) -> tuple[bool, str]:
+        """Sub-millisecond RAM verification that both legs target the same market and form a net arb."""
+        if p_poly <= 0.0 or p_poly >= 1.0 or o_sx <= 1.0:
+            return False, f"invalid_live_prices(p_poly={p_poly},o_sx={o_sx})"
+        raw_implied = p_poly + (1.0 / o_sx)
+        if raw_implied >= 1.0:
+            return False, f"no_raw_arb(implied={raw_implied:.4f}>=1.0)"
+        if (
+            not res.is_arb
+            or res.p_total > (1.0 - self.settings.min_net_margin + 1e-9)
+            or (res.net_margin + 1e-9) < self.settings.min_net_margin
+        ):
+            return False, f"insufficient_net_arb_margin({res.net_margin*100:.2f}%)"
+
+        cache_key = (
+            pair.match_key,
+            pair.poly_question,
+            pair.poly_outcome,
+            pair.sx_market_hash,
+            pair.sx_outcome_one,
+            pair.sx_outcome_two,
+            pair.sx_side,
+            pair.sx_target_outcome_name,
+            pair.sx_line,
+            pair.sx_market_type,
+            pair.sport,
+            pair.event_title,
+            self.settings.enable_player_props,
+            self.settings.enable_spreads,
+        )
+        cached = self._pair_verify_cache.get(cache_key)
+        if cached is None:
+            cached = validate_matched_pair_fast(
+                pair,
+                allow_player_props=self.settings.enable_player_props,
+                allow_spreads=self.settings.enable_spreads,
+            )
+            if len(self._pair_verify_cache) >= 10_000:
+                self._pair_verify_cache.clear()
+            self._pair_verify_cache[cache_key] = cached
+        return cached
+
     async def clear_dedup_locks(self) -> None:
         """Clear in-memory and SQLite deduplication locks (primarily for tests/reset)."""
         self._dedup_locks.clear()
+        self._dedup_hydrated = False
         try:
             async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
                 await db.execute("DELETE FROM execution_locks")
@@ -324,6 +377,8 @@ class ArbExecutor:
         mem_exp = self._dedup_locks.get(lock_key, 0.0)
         if mem_exp > now:
             return True
+        if self._dedup_hydrated:
+            return False
         try:
             self.settings.sqlite_db_path.parent.mkdir(parents=True, exist_ok=True)
             async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
@@ -331,12 +386,13 @@ class ArbExecutor:
                     "CREATE TABLE IF NOT EXISTS execution_locks (lock_key TEXT PRIMARY KEY, locked_until_ts REAL NOT NULL, trade_id TEXT NOT NULL, created_ts REAL NOT NULL)"
                 )
                 async with db.execute(
-                    "SELECT locked_until_ts FROM execution_locks WHERE lock_key = ?", (lock_key,)
+                    "SELECT lock_key, locked_until_ts FROM execution_locks WHERE locked_until_ts > ?", (now,)
                 ) as cur:
-                    row = await cur.fetchone()
-                    if row and float(row[0]) > now:
-                        self._dedup_locks[lock_key] = float(row[0])
-                        return True
+                    rows = await cur.fetchall()
+                    for rk, r_exp in rows:
+                        self._dedup_locks[str(rk)] = float(r_exp)
+                self._dedup_hydrated = True
+                return self._dedup_locks.get(lock_key, 0.0) > now
         except Exception as exc:
             logger.debug("Dedup lock SQLite read fallback: %s", exc)
         return False
@@ -928,6 +984,38 @@ class ArbExecutor:
             await self.persist_record(rec)
             return rec
 
+        t_v0 = time.perf_counter()
+        fast_ok, fast_reason = self.verify_bet_fast(pair, res, p_poly=p_poly, o_sx=o_sx)
+        verify_us = (time.perf_counter() - t_v0) * 1_000_000.0
+        if not fast_ok:
+            logger.critical(
+                "FAST_BET_VERIFY_ABORT (%.1fus) | %s | Poly='%s' (%s) vs SX='%s' | %s",
+                verify_us,
+                pair.event_title,
+                pair.poly_question,
+                pair.poly_outcome,
+                pair.sx_target_outcome_name,
+                fast_reason,
+            )
+            rec = ExecutionRecord(
+                trade_id=trade_id,
+                mode=mode,  # type: ignore[arg-type]
+                match_key=pair.match_key,
+                event_name=pair.event_title,
+                status="PREFLIGHT_ABORT_SAFE",
+                trigger_ts_ms=trigger_ms,
+                total_exec_ms=verify_us / 1000.0,
+                poly_side=pair.poly_outcome,
+                intended_poly_price=p_poly,
+                sx_side=pair.sx_side,
+                intended_sx_odds=o_sx,
+                intended_eff_cost=res.p_total,
+                intended_net_margin_pct=res.net_margin * 100.0,
+                notes=f"Fast runtime verification blocked order ({verify_us:.1f}us): {fast_reason}",
+            )
+            await self.persist_record(rec)
+            return rec
+
         if await self.is_dedup_locked(pair):
             lock_key = self.canonical_lock_key(pair)
             logger.info("DEDUP_LOCKED | Skipping %s (%s) inside %ds cooldown", pair.event_title, lock_key, self.settings.dedup_lock_sec)
@@ -1038,6 +1126,9 @@ class ArbExecutor:
         self._assert_live_allowed()
         p_poly = res.c_poly - res.poly_fee
         o_sx = 1.0 + ((1.0 / res.c_sx) - 1.0) / max(1e-9, (1.0 - self.settings.sx_win_fee))
+        fast_ok, fast_reason = self.verify_bet_fast(pair, res, p_poly=p_poly, o_sx=o_sx)
+        if not fast_ok:
+            return {"status": "PREFLIGHT_ABORT_SAFE", "reason": fast_reason}
         min_shares, tick_size = self._poly_constraints_fn(pair.poly_token_id)
         plan = size_micro_bankroll_trade(
             p_poly=p_poly,
@@ -1261,6 +1352,10 @@ class ArbExecutor:
         )
         if not live_res.is_arb:
             return False, f"edge_gone_live(margin={live_res.net_margin*100:.2f}%)", plan, live_res, live_poly_px, live_sx_odds, balances
+
+        live_ok, live_fast_reason = self.verify_bet_fast(pair, live_res, p_poly=live_poly_px, o_sx=live_sx_odds)
+        if not live_ok:
+            return False, f"fast_verify_live_abort:{live_fast_reason}", plan, live_res, live_poly_px, live_sx_odds, balances
 
         need_poly_pre = bool(self.settings.poly_private_key or self._clob_client is not None)
         need_sx_pre = bool(self.settings.sx_api_key)
