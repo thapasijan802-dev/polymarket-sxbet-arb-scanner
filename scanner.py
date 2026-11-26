@@ -727,7 +727,7 @@ class ArbScanner:
             except asyncio.TimeoutError:
                 self.log_telemetry_snapshot()
 
-    async def _periodic_rest_refresh_loop(self, stop_event: asyncio.Event, interval_sec: float = 20.0) -> None:
+    async def _periodic_rest_refresh_loop(self, stop_event: asyncio.Event, interval_sec: float = 30.0) -> None:
         """Continuously re-snapshot active matched books via REST so quiet markets stay fresh across both venues."""
         while not stop_event.is_set():
             try:
@@ -740,10 +740,13 @@ class ArbScanner:
             if not token_ids and not market_hashes:
                 continue
             try:
-                if token_ids:
-                    await self.resync_polymarket(token_ids)
-                if market_hashes:
-                    await self.resync_sxbet(market_hashes)
+                tasks = []
+                if token_ids and self._venue_ready.get("polymarket"):
+                    tasks.append(self.resync_polymarket(token_ids))
+                if market_hashes and self._venue_ready.get("sxbet"):
+                    tasks.append(self.resync_sxbet(market_hashes))
+                if tasks:
+                    await asyncio.gather(*tasks)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

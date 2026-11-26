@@ -236,7 +236,7 @@ class SXBetClient:
         return side1, side2, version
 
     async def fetch_orderbooks_snapshots(
-        self, market_hashes: list[str], *, concurrency: int = 16
+        self, market_hashes: list[str], *, concurrency: int = 32
     ) -> dict[str, tuple[tuple[float, float] | None, tuple[float, float] | None]]:
         """Concurrently fetch REST snapshots for all matched marketHashes."""
         unique_hashes = list(dict.fromkeys(h for h in market_hashes if h))
@@ -395,6 +395,10 @@ class SXBetClient:
                 continue
 
             try:
+                # Resync REST snapshots BEFORE opening Centrifugo WS so slow snapshot fetches
+                # never trigger Centrifugo close 3502 (registered stale) before `connect` handshake.
+                self.reset_versions()
+                await on_resync(market_hashes)
                 token = await self._fetch_realtime_token()
                 if not token:
                     raise RuntimeError("SX Bet realtime-token-v3 returned empty token")
@@ -405,9 +409,7 @@ class SXBetClient:
                     close_timeout=5.0,
                     max_size=16 * 1024 * 1024,
                 ) as ws:
-                    logger.info("SX Bet Centrifugo WS connected; resyncing %d markets", len(market_hashes))
-                    self.reset_versions()
-                    await on_resync(market_hashes)
+                    logger.info("SX Bet Centrifugo WS connected; subscribing to %d markets", len(market_hashes))
 
                     cmd_id = 1
                     connect_payload: dict[str, Any] = {"id": cmd_id, "connect": {"token": token}}
@@ -416,12 +418,18 @@ class SXBetClient:
                     logger.debug("SX Bet Centrifugo connect reply: %s", connect_reply)
 
                     sub_id_to_channel: dict[int, str] = {}
+                    # Batch subscribe commands in newline-delimited frames so Centrifugo processes fast
+                    batch_lines: list[str] = []
                     for mh in market_hashes:
                         cmd_id += 1
                         channel = f"orderbook_v3:{mh}"
                         sub_id_to_channel[cmd_id] = channel
-                        sub_cmd = {"id": cmd_id, "subscribe": {"channel": channel}}
-                        await ws.send(orjson.dumps(sub_cmd).decode("utf-8"))
+                        batch_lines.append(orjson.dumps({"id": cmd_id, "subscribe": {"channel": channel}}).decode("utf-8"))
+                        if len(batch_lines) >= 100:
+                            await ws.send("\n".join(batch_lines))
+                            batch_lines.clear()
+                    if batch_lines:
+                        await ws.send("\n".join(batch_lines))
 
                     backoff = 1.0
                     subscribed = set(market_hashes)
@@ -466,16 +474,20 @@ class SXBetClient:
                         current_hashes = set(get_market_hashes())
                         new_hashes = sorted(current_hashes - subscribed)
                         if new_hashes:
-                            await on_resync(new_hashes)
+                            asyncio.create_task(on_resync(new_hashes))
+                            batch_new: list[str] = []
                             for mh in new_hashes:
                                 cmd_id += 1
                                 channel = f"orderbook_v3:{mh}"
                                 sub_id_to_channel[cmd_id] = channel
-                                await ws.send(
-                                    orjson.dumps({"id": cmd_id, "subscribe": {"channel": channel}}).decode(
-                                        "utf-8"
-                                    )
+                                batch_new.append(
+                                    orjson.dumps({"id": cmd_id, "subscribe": {"channel": channel}}).decode("utf-8")
                                 )
+                                if len(batch_new) >= 100:
+                                    await ws.send("\n".join(batch_new))
+                                    batch_new.clear()
+                            if batch_new:
+                                await ws.send("\n".join(batch_new))
                             subscribed.update(new_hashes)
 
             except asyncio.CancelledError:
