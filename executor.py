@@ -784,8 +784,8 @@ class ArbExecutor:
         )
 
     async def _fetch_poly_book_summary(self, token_id: str, max_ask_price: float | None = None) -> dict[str, Any]:
-        """Fetch live Polymarket CLOB orderbook summary via proxy."""
-        resp = await self.poly_http.get(
+        """Fetch live Polymarket public CLOB orderbook summary directly (without burning paid proxy quota)."""
+        resp = await self.http.get(
             f"{self.settings.poly_clob_api_url}/book",
             params={"token_id": token_id},
         )

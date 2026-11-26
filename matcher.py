@@ -775,6 +775,7 @@ class HybridMatcher:
         )
         self._pacer = pacer or AsyncRpmPacer(rpm=settings.gemini_rpm_limit)
         self._sleeper = sleeper
+        self._active_gemini_model: str = settings.gemini_model
 
     async def load_active_pairs(self, now_ts: float | None = None) -> list[MatchedPair]:
         """Load active pre-match pairs from SQLite (and fall back to JSON if DB empty)."""
@@ -928,10 +929,11 @@ class HybridMatcher:
             return None
 
         max_retries = 2
+        fallback_model = "gemini-3.5-flash"
         for attempt in range(max_retries + 1):
             await self._pacer.acquire()
             try:
-                return await asyncio.to_thread(_call, self.settings.gemini_model)
+                return await asyncio.to_thread(_call, self._active_gemini_model)
             except Exception as exc:
                 err_str = str(exc)
                 if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
@@ -948,15 +950,17 @@ class HybridMatcher:
                         await self._sleeper(delay)
                         continue
                     raise _GeminiRateLimitError(err_str) from exc
-                # Automatic fallback if a configured legacy model (e.g., gemini-2.5-flash) returns 404 NOT_FOUND
-                if "404" in err_str and self.settings.gemini_model != "gemini-3-flash-preview":
+                # Automatic fallback if configured model returns 404 NOT_FOUND
+                if "404" in err_str and self._active_gemini_model != fallback_model:
                     logger.warning(
-                        "Model %s unavailable (%s); falling back to gemini-3-flash-preview",
-                        self.settings.gemini_model,
+                        "Model %s unavailable (%s); switching to %s",
+                        self._active_gemini_model,
                         exc,
+                        fallback_model,
                     )
+                    self._active_gemini_model = fallback_model
                     try:
-                        return await asyncio.to_thread(_call, "gemini-3-flash-preview")
+                        return await asyncio.to_thread(_call, fallback_model)
                     except Exception as fallback_exc:
                         fb_str = str(fallback_exc)
                         if "429" in fb_str or "RESOURCE_EXHAUSTED" in fb_str:

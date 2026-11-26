@@ -270,7 +270,8 @@ class DashboardState:
             except Exception:
                 pass
 
-        if self.settings.poly_private_key:
+        if self.settings.poly_private_key and (now - getattr(self, "_last_poly_balance_refresh", 0.0)) >= 120.0:
+            self._last_poly_balance_refresh = now
             try:
                 from venues.polymarket import fetch_clob_collateral_balance
 
@@ -280,7 +281,7 @@ class DashboardState:
                         client,
                         signature_type=self.settings.poly_signature_type,
                         funder_address=self.settings.poly_funder_address,
-                        refresh_allowance=True,
+                        refresh_allowance=False,
                     )
                     return float(info.get("balance_usd") or 0.0)
 

@@ -341,11 +341,21 @@ class PolymarketClient:
         self.sports_tag_id = sports_tag_id
         self.proxy_url = proxy_url.strip()
         self._owns_client = http_client is None
+        # Keep public Gamma catalog & batch /books reads DIRECT (zero paid proxy bandwidth);
+        # route only geoblock checks and authenticated CLOB order execution via `proxy_url`.
         self.http = http_client or httpx.AsyncClient(
             http2=True,
-            proxy=self.proxy_url or None,
             timeout=httpx.Timeout(12.0, connect=6.0),
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+        )
+        self.proxy_http = (
+            httpx.AsyncClient(
+                http2=True,
+                proxy=self.proxy_url,
+                timeout=httpx.Timeout(12.0, connect=6.0),
+            )
+            if (http_client is None and self.proxy_url)
+            else self.http
         )
         self._books: dict[str, _LocalTokenBook] = {}
         # Cache (min_order_size_shares, tick_size) per token_id from CLOB book responses
@@ -368,8 +378,8 @@ class PolymarketClient:
             self._constraints[asset_id] = (min_sz, tick_sz)
 
     async def check_geoblock(self, geoblock_url: str = "https://polymarket.com/api/geoblock") -> dict[str, Any]:
-        """Query Polymarket geoblock status endpoint."""
-        resp = await self.http.get(geoblock_url)
+        """Query Polymarket geoblock status endpoint (through proxy when configured)."""
+        resp = await self.proxy_http.get(geoblock_url)
         resp.raise_for_status()
         data = orjson.loads(resp.content)
         return data if isinstance(data, dict) else {"blocked": True, "error": "invalid_response"}
@@ -377,6 +387,8 @@ class PolymarketClient:
     async def close(self) -> None:
         if self._owns_client:
             await self.http.aclose()
+            if self.proxy_http is not self.http:
+                await self.proxy_http.aclose()
 
     async def fetch_prematch_binary_markets(
         self,

@@ -37,6 +37,8 @@ def _configure_logging(level_name: str) -> None:
         format="%(asctime)s.%(msecs)03d | %(levelname)-7s | %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 async def _matcher_loop(
@@ -54,7 +56,7 @@ async def _matcher_loop(
             pass
 
         try:
-            pairs = await matcher.run_once(drain=False, default_batch_cap=40)
+            pairs = await matcher.run_once(drain=False, default_batch_cap=8)
             scanner.update_pairs(pairs)
         except asyncio.CancelledError:
             raise

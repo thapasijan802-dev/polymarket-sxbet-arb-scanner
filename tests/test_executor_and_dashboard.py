@@ -385,6 +385,7 @@ def test_split_routed_proxy_and_sx_safe_config() -> None:
     poly = PolymarketClient(proxy_url=settings.poly_proxy_url)
     executor = ArbExecutor(settings)
     assert poly.proxy_url == "http://user:pass@127.0.0.1:8888"
+    assert poly.http is not poly.proxy_http
     assert settings.sx_safe_address == "0xBAb0c786554163DA914dd2C360BA0fE10B179d7e"
 
     # Configure CLOB proxy and verify global env proxies are untouched (split-routing)

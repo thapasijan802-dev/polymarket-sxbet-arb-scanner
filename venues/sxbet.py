@@ -236,7 +236,7 @@ class SXBetClient:
         return side1, side2, version
 
     async def fetch_orderbooks_snapshots(
-        self, market_hashes: list[str], *, concurrency: int = 32
+        self, market_hashes: list[str], *, concurrency: int = 64
     ) -> dict[str, tuple[tuple[float, float] | None, tuple[float, float] | None]]:
         """Concurrently fetch REST snapshots for all matched marketHashes."""
         unique_hashes = list(dict.fromkeys(h for h in market_hashes if h))
