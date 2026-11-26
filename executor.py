@@ -113,6 +113,7 @@ def size_micro_bankroll_trade(
     o_sx: float,
     sx_size_usd: float,
     res: ArbMathResult,
+    max_total_stake_usd: float = 3.00,
     max_stake_per_leg_usd: float = 0.0,
     poly_min_order_size: float = 5.0,
     poly_tick_size: float = 0.01,
@@ -121,10 +122,12 @@ def size_micro_bankroll_trade(
     max_poly_wallet_usd: float | None = None,
     max_sx_wallet_usd: float | None = None,
 ) -> MicroSizePlan:
-    """Size a matched-payout trade clearing $1.00+ exchange minimums and guaranteeing net profit > $0.
+    """Dynamic equal-payout sizing starting at $1.00 on higher decimal odds, capped at ``max_total_stake_usd`` ($3.00).
 
-    When ``max_stake_per_leg_usd <= 0``, there is no artificial leg cap; stakes are bounded only
-    by orderbook liquidity and available wallet balances (when supplied).
+    Calculates ``stake_1 = $1.00`` on the higher-odds leg, ``target_payout = stake_1 * odds_1``,
+    ``stake_2 = target_payout / odds_2``, scales both proportionally if combined stake exceeds
+    ``max_total_stake_usd`` (or wallet/liquidity limits), and skips cleanly if scaling down
+    violates exchange minimums ($1.00 / minimum share size) or positive locked profit.
     """
     first_venue = "polymarket" if (poly_size_shares * res.c_poly) <= sx_size_usd else "sxbet"
     second_venue = "sxbet" if first_venue == "polymarket" else "polymarket"
@@ -139,23 +142,71 @@ def size_micro_bankroll_trade(
     if max_sx_wallet_usd is not None and max_sx_wallet_usd > 0.0:
         sx_cap = min(sx_cap, max_sx_wallet_usd * 0.99)
 
-    n_max = min(poly_cap / res.c_poly, sx_cap / res.c_sx) if (res.c_poly > 0 and res.c_sx > 0) else 0.0
     poly_min_usd = POLY_EXCHANGE_MIN_USD
     if use_poly_limit_min_shares:
         poly_min_usd = max(POLY_EXCHANGE_MIN_USD, max(POLY_LIMIT_MIN_SHARES, poly_min_order_size) * res.c_poly)
 
-    n_min = max(poly_min_usd / res.c_poly, SX_EXCHANGE_MIN_USD / res.c_sx) if (res.c_poly > 0 and res.c_sx > 0) else 1e9
+    if res.c_poly <= 0.0 or res.c_sx <= 0.0 or not res.is_arb:
+        return MicroSizePlan(
+            eligible=False,
+            reason="SKIP_MIN_SIZE_OR_BUDGET: non-positive arbitrage edge or invalid effective costs",
+            first_venue=first_venue,
+            second_venue=second_venue,
+            payout_shares=0.0,
+            poly_limit_price=p_poly,
+            poly_usd_spend=0.0,
+            sx_min_taker_odds=o_sx,
+            sx_stake_usd=0.0,
+            expected_profit_usd=0.0,
+        )
 
-    if n_max <= 0.0 or n_max + 1e-9 < n_min:
-        req_poly = n_min * res.c_poly
-        req_sx = n_min * res.c_sx
-        cap_label = f"${max_stake_per_leg_usd:.2f}" if max_stake_per_leg_usd > 0.0 else "wallet/depth"
+    # Equal-payout sizing starting from $1.00 base on the higher decimal odds leg
+    poly_eff_odds = 1.0 / res.c_poly
+    sx_eff_odds = res.sx_eff_odds if res.sx_eff_odds > 0.0 else (1.0 / res.c_sx)
+    if poly_eff_odds >= sx_eff_odds:
+        base_poly = POLY_EXCHANGE_MIN_USD
+        target_payout = base_poly * poly_eff_odds
+        base_sx = target_payout / sx_eff_odds
+    else:
+        base_sx = SX_EXCHANGE_MIN_USD
+        target_payout = base_sx * sx_eff_odds
+        base_poly = target_payout / poly_eff_odds
+
+    if max_total_stake_usd > 0.0 and (base_poly + base_sx) > max_total_stake_usd:
+        scale = max_total_stake_usd / (base_poly + base_sx)
+        base_poly *= scale
+        base_sx *= scale
+
+    # Also enforce per-leg depth/wallet caps if tighter (never exceed available caps)
+    scale_caps = 1.0
+    if base_poly > poly_cap and base_poly > 0.0:
+        scale_caps = min(scale_caps, poly_cap / base_poly)
+    if base_sx > sx_cap and base_sx > 0.0:
+        scale_caps = min(scale_caps, sx_cap / base_sx)
+    if scale_caps < 1.0:
+        base_poly *= scale_caps
+        base_sx *= scale_caps
+
+    # Round down safely inside hard cap when scaled at ceiling, else standard cent rounding
+    p_usd = math.floor(base_poly * 100.0 + 1e-9) / 100.0 if (max_total_stake_usd > 0.0 and (base_poly + base_sx) >= max_total_stake_usd - 0.02) else round(base_poly, 2)
+    s_usd = math.floor(base_sx * 100.0 + 1e-9) / 100.0 if (max_total_stake_usd > 0.0 and (base_poly + base_sx) >= max_total_stake_usd - 0.02) else round(base_sx, 2)
+
+    if (
+        p_usd < poly_min_usd - 1e-6
+        or s_usd < SX_EXCHANGE_MIN_USD - 1e-6
+        or p_usd > poly_cap + 1e-6
+        or s_usd > sx_cap + 1e-6
+        or (max_total_stake_usd > 0.0 and (p_usd + s_usd) > max_total_stake_usd + 1e-6)
+    ):
+        req_poly = max(poly_min_usd, base_poly)
+        req_sx = max(SX_EXCHANGE_MIN_USD, base_sx)
+        cap_desc = f"total_cap=${max_total_stake_usd:.2f}" if max_total_stake_usd > 0.0 else "wallet/depth"
         return MicroSizePlan(
             eligible=False,
             reason=(
-                f"SKIP_MIN_SIZE_OR_BUDGET: min matched payout N={n_min:.3f} requires "
-                f"Poly=${req_poly:.2f}, SX=${req_sx:.2f} vs cap={cap_label} "
-                f"(depth Poly=${poly_cap:.2f}, SX=${sx_cap:.2f})"
+                f"SKIP_MIN_SIZE_OR_BUDGET: equal-payout sizing (${p_usd:.2f}+${s_usd:.2f}=${p_usd+s_usd:.2f}, "
+                f"req Poly>=${req_poly:.2f}, SX>=${req_sx:.2f}) violates minimums or {cap_desc} "
+                f"(caps Poly=${poly_cap:.2f}, SX=${sx_cap:.2f})"
             ),
             first_venue=first_venue,
             second_venue=second_venue,
@@ -167,25 +218,12 @@ def size_micro_bankroll_trade(
             expected_profit_usd=0.0,
         )
 
-    # Size proportionally starting from $1.00+ minimum (with cent rounding safety so BOTH legs lock strict profit > $0).
-    chosen: tuple[float, float, float, float] | None = None
-    for mult in (1.01, 1.03, 1.08, 1.15, 1.30):
-        n_cand = min(n_max, max(n_min, n_min * mult))
-        p_usd = round(max(POLY_EXCHANGE_MIN_USD, n_cand * res.c_poly), 2)
-        s_usd = round(max(SX_EXCHANGE_MIN_USD, n_cand * res.c_sx), 2)
-        if p_usd > poly_cap + 1e-6 or s_usd > sx_cap + 1e-6:
-            continue
-        if p_usd < POLY_EXCHANGE_MIN_USD - 1e-6 or s_usd < SX_EXCHANGE_MIN_USD - 1e-6:
-            continue
-        locked = min(p_usd / res.c_poly, s_usd / res.c_sx) - (p_usd + s_usd)
-        if locked > 0.0:
-            chosen = (n_cand, p_usd, s_usd, locked)
-            break
-
-    if chosen is None:
+    n_target = min(p_usd / res.c_poly, s_usd / res.c_sx)
+    locked = n_target - (p_usd + s_usd)
+    if locked <= 0.0:
         return MicroSizePlan(
             eligible=False,
-            reason="SKIP_MIN_SIZE_OR_BUDGET: rounded $1.00+ stakes do not yield strictly positive locked profit",
+            reason="SKIP_MIN_SIZE_OR_BUDGET: rounded equal-payout stakes do not yield strictly positive locked profit",
             first_venue=first_venue,
             second_venue=second_venue,
             payout_shares=0.0,
@@ -196,7 +234,7 @@ def size_micro_bankroll_trade(
             expected_profit_usd=0.0,
         )
 
-    n_target, poly_usd, sx_usd, expected_profit = chosen
+    poly_usd, sx_usd, expected_profit = p_usd, s_usd, locked
     poly_cap_px = round_price_to_tick(p_poly * (1.0 + max_slippage_bps / 10_000.0), poly_tick_size)
     if poly_cap_px < p_poly:
         poly_cap_px = round_price_to_tick(p_poly, poly_tick_size) or p_poly
@@ -248,6 +286,95 @@ class ArbExecutor:
         self._sx_metadata: dict[str, Any] | None = None
         self._cached_balances: dict[str, float | None] = {"poly_usdc": None, "sx_usdc": None}
         self._cached_balances_ts: float = 0.0
+        self._dedup_locks: dict[str, float] = {}
+
+    @staticmethod
+    def canonical_lock_key(pair: MatchedPair) -> str:
+        """Build deduplication key ``(canonical_event_id, market_type, line)``."""
+        from matcher import parse_sx_canonical, _split_event_teams
+
+        ta, tb = _split_event_teams(pair.event_title)
+        canon_ev = f"{pair.sport}:{'|'.join(sorted(t for t in (ta, tb) if t))}"
+        o1 = pair.sx_outcome_one.strip().lower()
+        if pair.sx_line is not None and ("over" in o1 or "under" in o1):
+            mkt_type = "GAME_TOTAL"
+        elif pair.sx_line is not None:
+            mkt_type = "SPREAD"
+        else:
+            mkt_type = "MONEYLINE"
+        line_key = f"{abs(pair.sx_line):.3f}" if pair.sx_line is not None else "ML"
+        return f"{canon_ev}:{mkt_type}:{line_key}"
+
+    async def clear_dedup_locks(self) -> None:
+        """Clear in-memory and SQLite deduplication locks (primarily for tests/reset)."""
+        self._dedup_locks.clear()
+        try:
+            async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
+                await db.execute("DELETE FROM execution_locks")
+                await db.commit()
+        except Exception:
+            pass
+
+    async def is_dedup_locked(self, pair: MatchedPair, now_ts: float | None = None) -> bool:
+        """Return True if an execution attempt already occurred on this market within ``dedup_lock_sec``."""
+        if self.settings.dedup_lock_sec <= 0:
+            return False
+        now = now_ts if now_ts is not None else time.time()
+        lock_key = self.canonical_lock_key(pair)
+        mem_exp = self._dedup_locks.get(lock_key, 0.0)
+        if mem_exp > now:
+            return True
+        try:
+            self.settings.sqlite_db_path.parent.mkdir(parents=True, exist_ok=True)
+            async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
+                await db.execute(
+                    "CREATE TABLE IF NOT EXISTS execution_locks (lock_key TEXT PRIMARY KEY, locked_until_ts REAL NOT NULL, trade_id TEXT NOT NULL, created_ts REAL NOT NULL)"
+                )
+                async with db.execute(
+                    "SELECT locked_until_ts FROM execution_locks WHERE lock_key = ?", (lock_key,)
+                ) as cur:
+                    row = await cur.fetchone()
+                    if row and float(row[0]) > now:
+                        self._dedup_locks[lock_key] = float(row[0])
+                        return True
+        except Exception as exc:
+            logger.debug("Dedup lock SQLite read fallback: %s", exc)
+        return False
+
+    async def acquire_dedup_lock(self, pair: MatchedPair, trade_id: str, now_ts: float | None = None) -> None:
+        """Persist 60-minute deduplication lock in memory + SQLite before sending orders."""
+        if self.settings.dedup_lock_sec <= 0:
+            return
+        now = now_ts if now_ts is not None else time.time()
+        until_ts = now + float(self.settings.dedup_lock_sec)
+        lock_key = self.canonical_lock_key(pair)
+        self._dedup_locks[lock_key] = until_ts
+        try:
+            self.settings.sqlite_db_path.parent.mkdir(parents=True, exist_ok=True)
+            async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
+                await db.execute(
+                    "CREATE TABLE IF NOT EXISTS execution_locks (lock_key TEXT PRIMARY KEY, locked_until_ts REAL NOT NULL, trade_id TEXT NOT NULL, created_ts REAL NOT NULL)"
+                )
+                await db.execute(
+                    "INSERT OR REPLACE INTO execution_locks (lock_key, locked_until_ts, trade_id, created_ts) VALUES (?, ?, ?, ?)",
+                    (lock_key, until_ts, trade_id, now),
+                )
+                await db.commit()
+        except Exception as exc:
+            logger.warning("Dedup lock SQLite persist warning: %s", exc)
+
+    async def _send_telegram_alert(self, text: str) -> None:
+        token = self.settings.telegram_bot_token
+        chat_id = self.settings.telegram_chat_id
+        if not (token and chat_id):
+            return
+        try:
+            await self.http.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": chat_id, "text": text},
+            )
+        except Exception as exc:
+            logger.debug("Executor Telegram alert failed: %s", exc)
 
     def update_cached_balances(self, poly_usdc: float | None, sx_usdc: float | None) -> None:
         """Store latest background-refreshed wallet balances for 0ms pre-flight checks."""
@@ -801,6 +928,39 @@ class ArbExecutor:
             await self.persist_record(rec)
             return rec
 
+        if await self.is_dedup_locked(pair):
+            lock_key = self.canonical_lock_key(pair)
+            logger.info("DEDUP_LOCKED | Skipping %s (%s) inside %ds cooldown", pair.event_title, lock_key, self.settings.dedup_lock_sec)
+            rec = ExecutionRecord(
+                trade_id=trade_id,
+                mode=mode,  # type: ignore[arg-type]
+                match_key=pair.match_key,
+                event_name=pair.event_title,
+                status="DEDUP_LOCKED",
+                trigger_ts_ms=trigger_ms,
+                poly_side=pair.poly_outcome,
+                intended_poly_price=p_poly,
+                sx_side=pair.sx_side,
+                intended_sx_odds=o_sx,
+                intended_eff_cost=res.p_total,
+                intended_net_margin_pct=res.net_margin * 100.0,
+                notes=f"Blocked by {self.settings.dedup_lock_sec}s dedup lock ({lock_key})",
+            )
+            await self.persist_record(rec)
+            return rec
+
+        logger.info(
+            "MATCHED PAIR CHECK | Poly='%s' -> '%s' @ %.4f | SX='%s' vs '%s' -> '%s' @ %.4f (line=%s)",
+            pair.poly_question,
+            pair.poly_outcome,
+            p_poly,
+            pair.sx_outcome_one,
+            pair.sx_outcome_two,
+            pair.sx_target_outcome_name,
+            o_sx,
+            pair.sx_line,
+        )
+
         min_shares, tick_size = self._poly_constraints_fn(pair.poly_token_id)
         plan = size_micro_bankroll_trade(
             p_poly=p_poly,
@@ -808,6 +968,7 @@ class ArbExecutor:
             o_sx=o_sx,
             sx_size_usd=sx_size_usd,
             res=res,
+            max_total_stake_usd=self.settings.max_total_stake_usd,
             max_stake_per_leg_usd=self.settings.max_stake_per_leg_usd,
             poly_min_order_size=min_shares,
             poly_tick_size=tick_size,
@@ -835,6 +996,7 @@ class ArbExecutor:
             return rec
 
         if mode == "DRY_RUN":
+            await self.acquire_dedup_lock(pair, trade_id)
             now_ms = int(time.time() * 1000)
             rec = ExecutionRecord(
                 trade_id=trade_id,
@@ -883,6 +1045,7 @@ class ArbExecutor:
             o_sx=o_sx,
             sx_size_usd=res.stake_sx_usd,
             res=res,
+            max_total_stake_usd=self.settings.max_total_stake_usd,
             max_stake_per_leg_usd=self.settings.max_stake_per_leg_usd,
             poly_min_order_size=min_shares,
             poly_tick_size=tick_size,
@@ -1051,11 +1214,11 @@ class ArbExecutor:
         plan: MicroSizePlan,
     ) -> tuple[bool, str, MicroSizePlan, ArbMathResult | None, float, float, dict[str, float | None]]:
         """Ultra-fast parallel pre-flight: fetch live REST books only (using cached metadata & 0ms balances)."""
+        # Always fetch live top-of-book depth and wallet balances on both venues before sending any order
         poly_task = self._fetch_poly_book_summary(pair.poly_token_id, plan.poly_limit_price)
         sx_task = self._fetch_sx_book_summary(pair.sx_market_hash, pair.sx_side)
         meta_task = self._fetch_sx_metadata()
-        # Use _fetch_venue_balances directly ONLY if test monkeypatched it or cache empty; else 0ms cache
-        bal_task = self._get_fast_balances() if "_fetch_venue_balances" not in self.__dict__ else self._fetch_venue_balances()
+        bal_task = self._fetch_venue_balances()
         poly_book, sx_book, balances, _ = await asyncio.gather(
             poly_task,
             sx_task,
@@ -1118,6 +1281,7 @@ class ArbExecutor:
             o_sx=live_sx_odds,
             sx_size_usd=sx_depth_usd,
             res=live_res,
+            max_total_stake_usd=self.settings.max_total_stake_usd,
             max_stake_per_leg_usd=self.settings.max_stake_per_leg_usd,
             poly_min_order_size=min_shares,
             poly_tick_size=tick_size,
@@ -1402,6 +1566,9 @@ class ArbExecutor:
                 return await self._submit_poly_fok(pair, plan.poly_limit_price, plan.poly_usd_spend)
             return await self._submit_sx_fok(pair, plan.sx_min_taker_odds, plan.sx_stake_usd)
 
+        # Acquire 60-minute deduplication lock right before submitting Leg 1
+        await self.acquire_dedup_lock(pair, trade_id)
+
         # Leg 1 (thinner venue first)
         leg1_res = await _run_leg(plan.first_venue)
         leg1_ack_ms = int(time.time() * 1000)
@@ -1496,12 +1663,14 @@ class ArbExecutor:
                 return rec
 
             self.set_kill_switch(True, reason=f"UNHEDGED_CRITICAL trade_id={trade_id}")
-            logger.critical(
-                "UNHEDGED_CRITICAL | %s | Leg1 (%s) filled, Leg2 (%s) failed! Kill Switch ENGAGED.",
-                pair.event_title,
-                plan.first_venue,
-                plan.second_venue,
+            crit_msg = (
+                f"CRITICAL UNHEDGED EXPOSURE | {pair.event_title} | trade_id={trade_id} | "
+                f"Leg1 ({plan.first_venue}) FILLED, Leg2 ({plan.second_venue}) FAILED! "
+                f"Poly=${float(poly_res.get('usd_spent') or 0.0):.2f} ({float(poly_res.get('shares_filled') or 0.0):.2f}sh {pair.poly_outcome}), "
+                f"SX=${float(sx_res.get('stake_usd') or 0.0):.2f} ({pair.sx_target_outcome_name}). Kill Switch ENGAGED."
             )
+            logger.critical(crit_msg)
+            await self._send_telegram_alert(crit_msg)
             rec = ExecutionRecord(
                 trade_id=trade_id,
                 mode="LIVE",

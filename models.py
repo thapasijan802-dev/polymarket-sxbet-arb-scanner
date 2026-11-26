@@ -7,6 +7,21 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
+class CanonicalMarket(BaseModel):
+    """Strict normalized schema parsed from either venue prior to cross-venue verification."""
+
+    sport: str
+    league: str = ""
+    event_date_utc: str
+    team_a: str
+    team_b: str
+    market_type: Literal["MONEYLINE", "GAME_TOTAL", "SPREAD", "PLAYER_PROP", "OTHER"]
+    stat_type: str
+    line: float | None = None
+    outcome_side: str
+    player_name: str = ""
+
+
 class MatchedPair(BaseModel):
     """A verified 2-way complementary market pair across Polymarket and SX Bet."""
 
@@ -140,6 +155,7 @@ class ExecutionRecord(BaseModel):
         "PREFLIGHT_ABORT_SAFE",
         "UNHEDGED_CRITICAL",
         "SKIP_MIN_SIZE_OR_BUDGET",
+        "DEDUP_LOCKED",
         "GEOBLOCKED",
     ]
     trigger_ts_ms: int

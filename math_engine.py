@@ -94,7 +94,7 @@ def evaluate_arb_fast(
     *,
     poly_fee_rate: float = 0.05,
     sx_win_fee: float = 0.01,
-    min_net_margin: float = 0.005,
+    min_net_margin: float = 0.02,
     max_cap_usd: float = 500.0,
 ) -> ArbMathResult:
     """Evaluate fee-adjusted arbitrage edge and liquidity-capped proportional stakes.
@@ -134,7 +134,7 @@ def evaluate_arb_fast(
     p_total = c_poly + c_sx
     net_margin = 1.0 - p_total
     net_roi = (1.0 / p_total) - 1.0
-    is_arb = p_total < (1.0 - min_net_margin)
+    is_arb = p_total <= (1.0 - min_net_margin) + 1e-12
 
     # Liquidity caps on total bankroll B:
     # - Polymarket: S_poly = B * (c_poly / p_total) <= poly_size_shares * c_poly  => B <= poly_size_shares * p_total
@@ -188,7 +188,7 @@ def evaluate_arb_model(
     *,
     poly_fee_rate: float = 0.05,
     sx_win_fee: float = 0.01,
-    min_net_margin: float = 0.005,
+    min_net_margin: float = 0.02,
     max_cap_usd: float = 500.0,
 ) -> ArbEvaluation:
     """Pydantic-wrapped evaluation helper for logging, testing, and diagnostics."""

@@ -25,6 +25,7 @@ from matcher import (
     deterministic_verify_pair,
     init_sqlite_db,
     normalize_name,
+    validate_canonical_pair,
 )
 from math_engine import evaluate_arb_fast
 from models import MatchedPair
@@ -641,3 +642,86 @@ def test_player_prop_ou_cross_match_blocked() -> None:
     )
     vk_ht, pair_ht, _, _ = deterministic_verify_pair(pm_ht, sx_xm_minus, "esports")
     assert vk_ht == "REJECTED" and pair_ht is None
+
+
+def test_canonical_validator_rejects_stat_mismatches_and_non_opposing_sides() -> None:
+    """Verify hard Python gate rejects Receptions vs Rec Yds, Over vs Over, and disabled spreads/props."""
+    now = time.time()
+    # 1. Receptions 4.5 vs Receiving Yards 4.5 even if player props ever enabled -> MUST reject on stat_type mismatch!
+    pm_rec = PolymarketMarket(
+        event_id="ev_nfl",
+        event_title="Steelers vs. Broncos",
+        event_slug="nfl-pit-den",
+        sport_tags=["Football", "NFL"],
+        market_id="pm_rec",
+        condition_id="0xrec",
+        question="Evan Engram: Receptions O/U 4.5",
+        group_item_title="",
+        outcomes=["Over", "Under"],
+        clob_token_ids=["tok_ro", "tok_ru"],
+        outcome_prices=[0.45, 0.55],
+        kickoff_ts=now + 3600,
+        neg_risk=False,
+    )
+    sx_rec_yds = SXBetMarket(
+        event_id="sx_nfl",
+        market_hash="0xsx_yds",
+        market_type=1196,
+        sport_label="Football",
+        league_label="NFL",
+        team_one_name="Pittsburgh Steelers",
+        team_two_name="Denver Broncos",
+        outcome_one_name="Evan Engram Over 4.5",
+        outcome_two_name="Evan Engram Under 4.5",
+        outcome_void_name="NO_CONTEST",
+        line=4.5,
+        kickoff_ts=now + 3600,
+    )
+    ok_prop_dis, reason_dis = validate_canonical_pair(pm_rec, sx_rec_yds, poly_idx=0, sx_side=2, allow_player_props=False)
+    assert ok_prop_dis is False and "disabled" in reason_dis.lower()
+
+    ok_stat, reason_stat = validate_canonical_pair(pm_rec, sx_rec_yds, poly_idx=0, sx_side=2, allow_player_props=True)
+    assert ok_stat is False and "stat_type" in reason_stat.lower()
+
+    # 2. Same-side non-opposing totals (Over vs Over) MUST be rejected!
+    pm_gt = dataclasses.replace(pm_rec, question="Steelers vs. Broncos: O/U 44.5")
+    sx_gt = dataclasses.replace(sx_rec_yds, market_type=28, outcome_one_name="Over 44.5", outcome_two_name="Under 44.5", line=44.5)
+    ok_same, reason_same = validate_canonical_pair(pm_gt, sx_gt, poly_idx=0, sx_side=1)
+    assert ok_same is False and "non-opposing" in reason_same.lower()
+    ok_opp, _ = validate_canonical_pair(pm_gt, sx_gt, poly_idx=0, sx_side=2)
+    assert ok_opp is True
+
+    # 3. Same-side Moneyline (Team A vs Team A) rejected; opposing (Team A vs Team B) accepted
+    pm_ml = PolymarketMarket(
+        event_id="ev_nba",
+        event_title="Heat vs 76ers",
+        event_slug="nba-mia-phi",
+        sport_tags=["Basketball", "NBA"],
+        market_id="pm_ml",
+        condition_id="0xml",
+        question="Heat vs 76ers",
+        group_item_title="",
+        outcomes=["Heat", "76ers"],
+        clob_token_ids=["tok_h", "tok_76"],
+        outcome_prices=[0.5, 0.5],
+        kickoff_ts=now + 3600,
+        neg_risk=False,
+    )
+    sx_ml = SXBetMarket(
+        event_id="sx_nba",
+        market_hash="0xsx_ml",
+        market_type=226,
+        sport_label="Basketball",
+        league_label="NBA",
+        team_one_name="Miami Heat",
+        team_two_name="Philadelphia 76ers",
+        outcome_one_name="Miami Heat",
+        outcome_two_name="Philadelphia 76ers",
+        outcome_void_name="NO_CONTEST",
+        line=None,
+        kickoff_ts=now + 3600,
+    )
+    ok_ml_same, reason_ml_same = validate_canonical_pair(pm_ml, sx_ml, poly_idx=0, sx_side=1)
+    assert ok_ml_same is False and "non-opposing" in reason_ml_same.lower()
+    ok_ml_opp, _ = validate_canonical_pair(pm_ml, sx_ml, poly_idx=0, sx_side=2)
+    assert ok_ml_opp is True

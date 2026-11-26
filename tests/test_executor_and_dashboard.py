@@ -978,6 +978,7 @@ def test_preflight_depth_balance_guard_and_leg2_recovery_and_bailout(tmp_path: P
         assert ex.kill_switch_engaged is False
 
         # 4. Leg 1 = Polymarket fills, SX misses completely & cannot hedge (empty SX book) -> BAILOUT_UNWOUND via Poly SELL
+        await ex.clear_dedup_locks()
         state["sx_odds"] = 2.10
         state["poly_ask_sz"] = "7.0"
         sx_fail_calls = {"count": 0}
@@ -1011,3 +1012,75 @@ def test_preflight_depth_balance_guard_and_leg2_recovery_and_bailout(tmp_path: P
         await ex.close()
 
     asyncio.run(_run())
+
+
+def test_equal_payout_3usd_hard_cap_min_2pct_margin_and_dedup_lock(tmp_path: Path) -> None:
+    """Verify $3.00 combined cap, 2% min margin, equal-payout sizing, default DRY_RUN=True, and 60m SQLite dedup lock."""
+    s_default = Settings()
+    assert s_default.dry_run is True
+    assert s_default.min_net_margin == pytest.approx(0.02)
+    assert s_default.max_total_stake_usd == pytest.approx(3.00)
+    assert s_default.enable_player_props is False
+    assert s_default.enable_spreads is False
+    assert s_default.dedup_lock_sec == 3600
+
+    # 1. Implied sum > 0.98 (< 2% net margin) must be rejected cleanly by default 2% gate
+    res_thin_edge = evaluate_arb_fast(p_poly=0.49, poly_size_shares=100.0, o_sx=2.04, sx_size_usd=100.0)
+    assert res_thin_edge.is_arb is False
+
+    # 2. Equal-payout sizing <= $3.00 combined cap passes when both legs >= $1.00
+    res_good = evaluate_arb_fast(p_poly=0.45, poly_size_shares=100.0, o_sx=2.15, sx_size_usd=100.0)
+    assert res_good.is_arb is True
+    plan_good = size_micro_bankroll_trade(
+        p_poly=0.45,
+        poly_size_shares=100.0,
+        o_sx=2.15,
+        sx_size_usd=100.0,
+        res=res_good,
+        max_total_stake_usd=3.00,
+    )
+    assert plan_good.eligible is True
+    assert plan_good.poly_usd_spend >= 1.00
+    assert plan_good.sx_stake_usd >= 1.00
+    assert plan_good.poly_usd_spend + plan_good.sx_stake_usd <= 3.00 + 1e-6
+
+    # 3. High odds ratio where scaling to $3.00 pushes the higher-odds leg below $1.00 MUST skip
+    res_extreme = evaluate_arb_fast(p_poly=0.18, poly_size_shares=100.0, o_sx=1.35, sx_size_usd=100.0)
+    assert res_extreme.is_arb is True
+    plan_extreme = size_micro_bankroll_trade(
+        p_poly=0.18,
+        poly_size_shares=100.0,
+        o_sx=1.35,
+        sx_size_usd=100.0,
+        res=res_extreme,
+        max_total_stake_usd=3.00,
+    )
+    assert plan_extreme.eligible is False
+    assert "SKIP_MIN_SIZE_OR_BUDGET" in plan_extreme.reason
+
+    # 4. 60-minute deduplication lock (RAM + SQLite) blocks duplicate orders on same canonical event/type/line
+    async def _run_dedup() -> None:
+        settings = Settings(
+            dry_run=True,
+            dedup_lock_sec=3600,
+            max_total_stake_usd=3.00,
+            min_net_margin=0.02,
+            sqlite_db_path=tmp_path / "dedup.db",
+            trades_csv_path=tmp_path / "dedup_trades.csv",
+            arbs_csv_path=tmp_path / "dedup_arbs.csv",
+        )
+        pair = _sample_pair()
+        ex1 = ArbExecutor(settings, poly_constraints_fn=lambda _t: (1.0, 0.01))
+        first = await ex1.on_arb_signal(pair, res_good, p_poly=0.45, poly_size_shares=100.0, o_sx=2.15, sx_size_usd=100.0)
+        assert first is not None and first.status == "BOTH_FILLED"
+        dup1 = await ex1.on_arb_signal(pair, res_good, p_poly=0.45, poly_size_shares=100.0, o_sx=2.15, sx_size_usd=100.0)
+        assert dup1 is not None and dup1.status == "DEDUP_LOCKED"
+        await ex1.close()
+
+        # Simulate restart: fresh ArbExecutor reads persistent SQLite lock and still blocks duplicate trade
+        ex2 = ArbExecutor(settings, poly_constraints_fn=lambda _t: (1.0, 0.01))
+        dup2 = await ex2.on_arb_signal(pair, res_good, p_poly=0.45, poly_size_shares=100.0, o_sx=2.15, sx_size_usd=100.0)
+        assert dup2 is not None and dup2.status == "DEDUP_LOCKED"
+        await ex2.close()
+
+    asyncio.run(_run_dedup())
