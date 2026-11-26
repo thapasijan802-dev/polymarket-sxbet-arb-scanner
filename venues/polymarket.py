@@ -415,113 +415,127 @@ class PolymarketClient:
         results: list[PolymarketMarket] = []
         seen_markets: set[tuple[str, tuple[str, ...]]] = set()
 
+        async def _fetch_gamma_page(
+            version_tag: str | None, order_field: str, page_limit: int, offset: int
+        ) -> list[dict[str, Any]]:
+            params: dict[str, Any] = {
+                "active": "true",
+                "closed": "false",
+                "tag_id": self.sports_tag_id,
+                "limit": page_limit,
+                "offset": offset,
+                "order": order_field,
+                "ascending": "false",
+            }
+            if version_tag:
+                params["version"] = version_tag
+            resp = await self.http.get(f"{self.gamma_url}/events", params=params)
+            resp.raise_for_status()
+            try:
+                events = orjson.loads(resp.content)
+            except orjson.JSONDecodeError:
+                events = json.loads(resp.text)
+            return events if isinstance(events, list) else []
+
         for version_tag, order_field, page_cap, page_limit in query_passes:
-            offset = 0
-            for _ in range(page_cap):
-                params: dict[str, Any] = {
-                    "active": "true",
-                    "closed": "false",
-                    "tag_id": self.sports_tag_id,
-                    "limit": page_limit,
-                    "offset": offset,
-                    "order": order_field,
-                    "ascending": "false",
-                }
-                if version_tag:
-                    params["version"] = version_tag
-
-                resp = await self.http.get(f"{self.gamma_url}/events", params=params)
-                resp.raise_for_status()
-                try:
-                    events = orjson.loads(resp.content)
-                except orjson.JSONDecodeError:
-                    events = json.loads(resp.text)
-                if not isinstance(events, list) or not events:
+            batch_size = 5
+            done_pass = False
+            for start_page in range(0, page_cap, batch_size):
+                if done_pass:
                     break
-
-                for ev in events:
-                    if not isinstance(ev, dict):
-                        continue
-                    if ev.get("closed") or ev.get("archived") or ev.get("live") is True:
-                        continue
-
-                    ev_kickoff = (
-                        _parse_iso_timestamp(ev.get("startTime"))
-                        or _parse_iso_timestamp(ev.get("eventStartTime"))
-                        or _parse_iso_timestamp(ev.get("startDate"))
+                end_page = min(page_cap, start_page + batch_size)
+                page_lists = await asyncio.gather(
+                    *(
+                        _fetch_gamma_page(version_tag, order_field, page_limit, p_idx * page_limit)
+                        for p_idx in range(start_page, end_page)
                     )
-                    tags = [
-                        str(t.get("label") or t.get("slug") or "")
-                        for t in (ev.get("tags") or [])
-                        if isinstance(t, dict)
-                    ]
-                    ev_id = str(ev.get("id") or "")
-                    ev_title = str(ev.get("title") or "").strip()
-                    ev_slug = str(ev.get("slug") or "").strip()
+                )
+                for events in page_lists:
+                    if not events:
+                        done_pass = True
+                        continue
+                    if len(events) < page_limit:
+                        done_pass = True
 
-                    for m in ev.get("markets") or []:
-                        if not isinstance(m, dict):
+                    for ev in events:
+                        if not isinstance(ev, dict):
                             continue
-                        if m.get("closed") or not m.get("active", True):
-                            continue
-                        if m.get("acceptingOrders") is False or m.get("enableOrderBook") is False:
+                        if ev.get("closed") or ev.get("archived") or ev.get("live") is True:
                             continue
 
-                        kickoff = (
-                            _parse_iso_timestamp(m.get("gameStartTime"))
-                            or _parse_iso_timestamp(m.get("eventStartTime"))
-                            or _parse_iso_timestamp(m.get("startTime"))
-                            or ev_kickoff
+                        ev_kickoff = (
+                            _parse_iso_timestamp(ev.get("startTime"))
+                            or _parse_iso_timestamp(ev.get("eventStartTime"))
+                            or _parse_iso_timestamp(ev.get("startDate"))
                         )
-                        # Strictly pre-match only (ignore live/started games or missing start time)
-                        if kickoff is None or kickoff <= now:
-                            continue
+                        tags = [
+                            str(t.get("label") or t.get("slug") or "")
+                            for t in (ev.get("tags") or [])
+                            if isinstance(t, dict)
+                        ]
+                        ev_id = str(ev.get("id") or "")
+                        ev_title = str(ev.get("title") or "").strip()
+                        ev_slug = str(ev.get("slug") or "").strip()
 
-                        outcomes = [str(o).strip() for o in _parse_json_list(m.get("outcomes"))]
-                        raw_token_ids = _parse_json_list(m.get("clobTokenIds")) or _parse_json_list(m.get("positionIds"))
-                        token_ids = [str(t).strip() for t in raw_token_ids]
-                        raw_prices = _parse_json_list(m.get("outcomePrices"))
+                        for m in ev.get("markets") or []:
+                            if not isinstance(m, dict):
+                                continue
+                            if m.get("closed") or not m.get("active", True):
+                                continue
+                            if m.get("acceptingOrders") is False or m.get("enableOrderBook") is False:
+                                continue
 
-                        # Strictly 2-way binary markets only
-                        if len(outcomes) != 2 or len(token_ids) != 2:
-                            continue
-                        if any(not tid for tid in token_ids):
-                            continue
-
-                        market_id = str(m.get("id") or "")
-                        dedupe_key = (market_id, tuple(token_ids))
-                        if dedupe_key in seen_markets:
-                            continue
-                        seen_markets.add(dedupe_key)
-
-                        prices: list[float] = []
-                        for p in raw_prices:
-                            try:
-                                prices.append(float(p))
-                            except (TypeError, ValueError):
-                                prices.append(0.0)
-
-                        results.append(
-                            PolymarketMarket(
-                                event_id=ev_id,
-                                event_title=ev_title,
-                                event_slug=ev_slug,
-                                sport_tags=[t for t in tags if t],
-                                market_id=market_id,
-                                condition_id=str(m.get("conditionId") or ""),
-                                question=str(m.get("question") or ev_title).strip(),
-                                group_item_title=str(m.get("groupItemTitle") or "").strip(),
-                                outcomes=outcomes,
-                                clob_token_ids=token_ids,
-                                outcome_prices=prices,
-                                kickoff_ts=kickoff,
-                                neg_risk=bool(m.get("negRisk", False)),
+                            kickoff = (
+                                _parse_iso_timestamp(m.get("gameStartTime"))
+                                or _parse_iso_timestamp(m.get("eventStartTime"))
+                                or _parse_iso_timestamp(m.get("startTime"))
+                                or ev_kickoff
                             )
-                        )
+                            # Strictly pre-match only (ignore live/started games or missing start time)
+                            if kickoff is None or kickoff <= now:
+                                continue
 
-                if len(events) < page_limit:
-                    break
-                offset += page_limit
+                            outcomes = [str(o).strip() for o in _parse_json_list(m.get("outcomes"))]
+                            raw_token_ids = _parse_json_list(m.get("clobTokenIds")) or _parse_json_list(m.get("positionIds"))
+                            token_ids = [str(t).strip() for t in raw_token_ids]
+                            raw_prices = _parse_json_list(m.get("outcomePrices"))
+
+                            # Strictly 2-way binary markets only
+                            if len(outcomes) != 2 or len(token_ids) != 2:
+                                continue
+                            if any(not tid for tid in token_ids):
+                                continue
+
+                            market_id = str(m.get("id") or "")
+                            dedupe_key = (market_id, tuple(token_ids))
+                            if dedupe_key in seen_markets:
+                                continue
+                            seen_markets.add(dedupe_key)
+
+                            prices: list[float] = []
+                            for p in raw_prices:
+                                try:
+                                    prices.append(float(p))
+                                except (TypeError, ValueError):
+                                    prices.append(0.0)
+
+                            results.append(
+                                PolymarketMarket(
+                                    event_id=ev_id,
+                                    event_title=ev_title,
+                                    event_slug=ev_slug,
+                                    sport_tags=[t for t in tags if t],
+                                    market_id=market_id,
+                                    condition_id=str(m.get("conditionId") or ""),
+                                    question=str(m.get("question") or ev_title).strip(),
+                                    group_item_title=str(m.get("groupItemTitle") or "").strip(),
+                                    outcomes=outcomes,
+                                    clob_token_ids=token_ids,
+                                    outcome_prices=prices,
+                                    kickoff_ts=kickoff,
+                                    neg_risk=bool(m.get("negRisk", False)),
+                                )
+                            )
 
         return results
 

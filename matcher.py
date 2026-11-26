@@ -129,6 +129,7 @@ _FUTURES_EXCL_KEYWORDS = (
     "rebounds", "assists", "3-pointers", "passing yards", "rushing yards",
     "receiving yards", "touchdown", "strikeouts", "home run", "double-double", "triple-double",
     "exact margin", "winning margin", "margin:",
+    "first td", "anytime td", "td scorer", "team first", "first touchdown", "last touchdown",
 )
 _LINE_NUM_RE = re.compile(r"(?:^|\s)([+-]?\d+(?:\.\d+)?)(?=\s|$|:)")
 
