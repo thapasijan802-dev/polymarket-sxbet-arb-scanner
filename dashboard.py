@@ -310,16 +310,35 @@ class DashboardState:
         executions = ram_execs + [r for r in storage_execs if str(r.get("trade_id")) not in seen_ids]
         executions = executions[:50]
 
+        pair_map = self.scanner._pairs
+        for row in executions:
+            mk = str(row.get("match_key") or "")
+            pair = pair_map.get(mk)
+            if not row.get("sx_target_outcome_name"):
+                row["sx_target_outcome_name"] = pair.sx_target_outcome_name if pair is not None else f"Side {row.get('sx_side', '?')}"
+
         rep = generate_report(self.settings)
         locked_pnl = sum(
             float(e.get("expected_locked_profit_usd") or 0.0)
             for e in executions
-            if e.get("status") in {"BOTH_FILLED", "BOTH_FILLED_RECOVERED"} and e.get("mode") == "LIVE"
+            if e.get("status") in {"BOTH_FILLED", "BOTH_FILLED_RECOVERED", "BAILOUT_UNWOUND"} and e.get("mode") == "LIVE"
         )
         dry_pnl = sum(
             float(e.get("expected_locked_profit_usd") or 0.0)
             for e in executions
             if e.get("status") in {"BOTH_FILLED", "BOTH_FILLED_RECOVERED"} and e.get("mode") == "DRY_RUN"
+        )
+        live_execs = [e for e in executions if e.get("mode") == "LIVE"]
+        bets_both_filled_live = sum(
+            1 for e in live_execs if e.get("status") in {"BOTH_FILLED", "BOTH_FILLED_RECOVERED"}
+        )
+        bets_placed_live = sum(
+            1
+            for e in live_execs
+            if e.get("status") in {"BOTH_FILLED", "BOTH_FILLED_RECOVERED", "BAILOUT_UNWOUND", "UNHEDGED_CRITICAL"}
+        )
+        bets_placed_dry = sum(
+            1 for e in executions if e.get("mode") == "DRY_RUN" and e.get("status") in {"BOTH_FILLED", "BOTH_FILLED_RECOVERED"}
         )
 
         return {
@@ -357,6 +376,10 @@ class DashboardState:
                 "peak_net_roi_pct": rep.peak_net_roi_pct,
                 "cumulative_live_pnl_usd": locked_pnl,
                 "cumulative_dry_pnl_usd": dry_pnl,
+                "bets_both_filled_live": bets_both_filled_live,
+                "bets_placed_live": bets_placed_live,
+                "bets_placed_dry": bets_placed_dry,
+                "total_executions": len(executions),
             },
         }
 
@@ -390,12 +413,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 16px; overflow-x: auto; }
     .panel-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
     .panel-head h2 { margin: 0; font-size: 15px; }
-    input.search { background: #0d1320; border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 6px 10px; width: 240px; }
+    input.search, select.control { background: #0d1320; border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 6px 10px; font-size: 12.5px; }
+    input.search { width: 220px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .table-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; gap: 10px; font-size: 12px; color: var(--muted); }
+    button.more-btn { background: #1a2335; border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    button.more-btn:hover { border-color: var(--blue); color: #fff; }
     table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
     th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
     .pos { color: var(--green); font-weight: 600; }
     .neg { color: var(--muted); }
+    .bad { color: var(--red); font-weight: 600; }
     .badge { padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; }
     .b-ok { background: rgba(16,185,129,0.15); color: var(--green); }
     .b-warn { background: rgba(245,158,11,0.15); color: var(--amber); }
@@ -419,15 +448,35 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="grid">
     <div class="kpi"><div class="label">Verified Pairs</div><div id="kpi-pairs" class="val">0</div></div>
     <div class="kpi"><div class="label">Arb Windows (&ge; 500ms)</div><div id="kpi-wins" class="val">0 (0)</div></div>
-    <div class="kpi"><div class="label">Median Lifespan</div><div id="kpi-life" class="val">N/A</div></div>
+    <div class="kpi"><div class="label">Bets Placed (Live / Total)</div><div id="kpi-bets" class="val mono">0 / 0</div></div>
+    <div class="kpi"><div class="label">Live / Dry P&amp;L</div><div id="kpi-pnl" class="val mono">$0.00 / $0.00</div></div>
     <div class="kpi"><div class="label">Peak Net ROI</div><div id="kpi-roi" class="val">N/A</div></div>
-    <div class="kpi"><div class="label">Locked Live / Dry P&amp;L</div><div id="kpi-pnl" class="val mono">$0.00 / $0.00</div></div>
+    <div class="kpi"><div class="label">Median Lifespan</div><div id="kpi-life" class="val">N/A</div></div>
   </div>
 
   <div class="panel">
     <div class="panel-head">
       <h2>Live 2-Outcome Markets (Sorted by Tightest Effective Cost)</h2>
-      <input id="filter-input" class="search" placeholder="Filter sport, league, or team..." oninput="renderLast()" />
+      <div class="controls">
+        <select id="sport-filter" class="control" onchange="renderLast()" aria-label="Filter by sport">
+          <option value="">All Sports</option>
+          <option value="tennis">Tennis</option>
+          <option value="basketball">Basketball</option>
+          <option value="american_football">NFL / NCAAF</option>
+          <option value="esports">Esports</option>
+          <option value="soccer">Soccer</option>
+          <option value="hockey">Hockey</option>
+          <option value="mma">MMA / UFC</option>
+        </select>
+        <input id="filter-input" class="search" placeholder="Filter sport, league, or team..." oninput="renderLast()" />
+        <select id="limit-select" class="control" onchange="renderLast()" aria-label="Show more rows">
+          <option value="15" selected>Show: 15 (Show More)</option>
+          <option value="50">Show: 50</option>
+          <option value="100">Show: 100</option>
+          <option value="250">Show: 250</option>
+          <option value="99999">Show: All</option>
+        </select>
+      </div>
     </div>
     <table>
       <thead>
@@ -439,18 +488,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </thead>
       <tbody id="markets-body"></tbody>
     </table>
+    <div class="table-foot">
+      <span id="markets-count">Showing 0 of 0 markets</span>
+      <button id="show-more-btn" class="more-btn" onclick="showMoreRows()" style="display:none;">Show More (+50)</button>
+    </div>
   </div>
 
   <div class="panel">
-    <div class="panel-head"><h2>Execution &amp; Price Slippage Ledger (Intended vs. Actual)</h2></div>
+    <div class="panel-head">
+      <h2>Executed Bets Ledger (Both Venues, Triggered vs. Bought Price &amp; P&amp;L)</h2>
+      <span id="exec-summary" class="mono" style="color:var(--muted);"></span>
+    </div>
     <table>
       <thead>
         <tr>
-          <th>Trade / Mode</th><th>Event</th><th>Status</th>
-          <th>Polymarket: Tried &rarr; Filled (Slip)</th>
-          <th>SX Bet: Tried &rarr; Filled (Slip)</th>
-          <th>ROI: Intended &rarr; Realized</th>
-          <th>Exec ms</th><th>Order IDs</th>
+          <th>Time / Mode</th><th>Event</th><th>Status</th>
+          <th>Polymarket Bet Bought</th><th>SX Bet Bought</th>
+          <th>Poly Price: Trigger &rarr; Bought</th>
+          <th>SX Odds: Trigger &rarr; Bought</th>
+          <th>Bet P&amp;L ($ / ROI)</th>
         </tr>
       </thead>
       <tbody id="exec-body"></tbody>
@@ -512,12 +568,28 @@ function render(s) {
   const a = s.analytics;
   document.getElementById('kpi-pairs').textContent = a.active_matched_pairs;
   document.getElementById('kpi-wins').textContent = `${a.net_positive_windows} (${a.windows_ge_500ms})`;
+  document.getElementById('kpi-bets').textContent = `${a.bets_placed_live || 0} / ${a.total_executions || 0}`;
   document.getElementById('kpi-life').textContent = a.avg_lifespan_ms != null ? `${a.avg_lifespan_ms.toFixed(1)} ms` : 'N/A';
   document.getElementById('kpi-roi').textContent = a.peak_net_roi_pct != null ? `${a.peak_net_roi_pct.toFixed(2)}%` : 'N/A';
-  document.getElementById('kpi-pnl').textContent = `$${a.cumulative_live_pnl_usd.toFixed(2)} / $${a.cumulative_dry_pnl_usd.toFixed(2)}`;
+  const livePnl = Number(a.cumulative_live_pnl_usd || 0);
+  const dryPnl = Number(a.cumulative_dry_pnl_usd || 0);
+  document.getElementById('kpi-pnl').textContent = `${livePnl >= 0 ? '+' : '-'}$${Math.abs(livePnl).toFixed(2)} / $${dryPnl.toFixed(2)}`;
 
+  const sp = (document.getElementById('sport-filter').value || '').toLowerCase();
   const q = (document.getElementById('filter-input').value || '').toLowerCase();
-  const rows = (s.markets || []).filter(m => !q || `${m.sport} ${m.league} ${m.event_title} ${m.poly_question}`.toLowerCase().includes(q));
+  const limitVal = Number(document.getElementById('limit-select').value || 15);
+  const rowsAll = (s.markets || []).filter(m => {
+    if (sp && (m.sport || '').toLowerCase() !== sp) return false;
+    return !q || `${m.sport} ${m.league} ${m.event_title} ${m.poly_question}`.toLowerCase().includes(q);
+  });
+  const rows = rowsAll.slice(0, limitVal);
+  document.getElementById('markets-count').textContent = `Showing ${rows.length} of ${rowsAll.length} matched markets`;
+  const moreBtn = document.getElementById('show-more-btn');
+  moreBtn.style.display = rowsAll.length > rows.length ? 'inline-block' : 'none';
+  if (rowsAll.length > rows.length) {
+    moreBtn.textContent = `Show More (${Math.min(50, rowsAll.length - rows.length)} more)`;
+  }
+
   document.getElementById('markets-body').innerHTML = rows.map(m => {
     const mCls = m.net_margin_pct > 0 ? 'pos' : 'neg';
     const elBadge = m.micro_eligible ? '<span class="badge b-ok">YES</span>' : `<span class="badge b-warn" title="${m.micro_reason}">NO</span>`;
@@ -534,17 +606,27 @@ function render(s) {
     </tr>`;
   }).join('');
 
+  document.getElementById('exec-summary').textContent = `Live Both-Filled: ${a.bets_both_filled_live || 0} | Live Placed: ${a.bets_placed_live || 0} | Total Log: ${a.total_executions || 0}`;
   document.getElementById('exec-body').innerHTML = (s.executions || []).map(e => {
     const stCls = (e.status === 'BOTH_FILLED' || e.status === 'BOTH_FILLED_RECOVERED') ? 'b-ok' : (e.status === 'UNHEDGED_CRITICAL' || e.status === 'GEOBLOCKED' ? 'b-bad' : 'b-warn');
+    const polyFilled = Number(e.poly_usd_spent || 0) > 0;
+    const sxFilled = Number(e.sx_stake_usd || 0) > 0;
+    const polyBuyTxt = polyFilled ? `${e.poly_side || '--'} (${Number(e.poly_shares_filled).toFixed(2)}sh / $${Number(e.poly_usd_spent).toFixed(2)})` : `${e.poly_side || '--'} (Not Filled)`;
+    const sxBuyTxt = sxFilled ? `${e.sx_target_outcome_name || ('Side ' + e.sx_side)} ($${Number(e.sx_stake_usd).toFixed(2)})` : `${e.sx_target_outcome_name || ('Side ' + e.sx_side)} (Not Filled)`;
+    const polyBoughtPx = polyFilled ? `$${Number(e.actual_poly_fill_price).toFixed(4)}` : '--';
+    const sxBoughtOdds = sxFilled ? `${Number(e.actual_sx_fill_odds).toFixed(4)}` : '--';
+    const pnl = Number(e.expected_locked_profit_usd || 0);
+    const pnlCls = pnl > 0 ? 'pos' : (pnl < 0 ? 'bad' : 'neg');
+    const pnlSign = pnl > 0 ? '+' : (pnl < 0 ? '-' : '');
     return `<tr>
-      <td class="mono">${e.trade_id} <span class="badge b-warn">${e.mode}</span></td>
+      <td><div class="mono">${fmtTs((e.trigger_ts_ms || 0) / 1000)} UTC</div><div><span class="badge b-warn">${e.mode}</span> <span style="color:var(--muted);font-size:11px;">${e.trade_id}</span></div></td>
       <td>${e.event_name}</td>
       <td><span class="badge ${stCls}">${e.status}</span></td>
-      <td class="mono">$${Number(e.intended_poly_price).toFixed(4)} &rarr; $${Number(e.actual_poly_fill_price).toFixed(4)} (${Number(e.poly_slippage_bps).toFixed(1)} bps)</td>
-      <td class="mono">${Number(e.intended_sx_odds).toFixed(4)} &rarr; ${Number(e.actual_sx_fill_odds).toFixed(4)} (${Number(e.sx_slippage_bps).toFixed(1)} bps)</td>
-      <td class="mono">${Number(e.intended_net_margin_pct).toFixed(2)}% &rarr; ${Number(e.actual_net_margin_pct).toFixed(2)}%</td>
-      <td class="mono">${Number(e.total_exec_ms).toFixed(1)}</td>
-      <td class="mono">${e.poly_order_id || '--'} / ${e.sx_order_hash || '--'}</td>
+      <td class="mono">${polyBuyTxt}</td>
+      <td class="mono">${sxBuyTxt}</td>
+      <td class="mono">$${Number(e.intended_poly_price).toFixed(4)} &rarr; ${polyBoughtPx} (${Number(e.poly_slippage_bps).toFixed(1)} bps)</td>
+      <td class="mono">${Number(e.intended_sx_odds).toFixed(4)} &rarr; ${sxBoughtOdds} (${Number(e.sx_slippage_bps).toFixed(1)} bps)</td>
+      <td class="mono ${pnlCls}">${pnlSign}$${Math.abs(pnl).toFixed(2)} (${Number(e.actual_net_margin_pct).toFixed(2)}%)</td>
     </tr>`;
   }).join('');
 
@@ -566,6 +648,13 @@ function render(s) {
   }).join('') : '<tr><td colspan="6" style="color:var(--muted);">No recent pUSD / SX Rollup transfers in lookback window</td></tr>';
 }
 function renderLast() { if (lastSnap) render(lastSnap); }
+function showMoreRows() {
+  const sel = document.getElementById('limit-select');
+  const cur = Number(sel.value || 15);
+  const nextVal = cur < 50 ? '50' : (cur < 100 ? '100' : (cur < 250 ? '250' : '99999'));
+  sel.value = nextVal;
+  renderLast();
+}
 
 function connectWs() {
   const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';

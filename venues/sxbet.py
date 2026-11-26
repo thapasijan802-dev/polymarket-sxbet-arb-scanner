@@ -143,7 +143,7 @@ class SXBetClient:
         self,
         *,
         now_ts: float | None = None,
-        max_pages: int = 60,
+        max_pages: int = 250,
     ) -> list[SXBetMarket]:
         """Fetch active pre-match markets from ``GET /markets/active`` with pagination."""
         now = now_ts if now_ts is not None else time.time()

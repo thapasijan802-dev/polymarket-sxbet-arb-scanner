@@ -82,6 +82,11 @@ def test_matcher_normalization_and_bucketing() -> None:
     assert normalize_name("Man Utd") == "manchester united"
     assert normalize_name("Paris SG") == "paris saint germain"
     assert canonicalize_sport(["Premier League"]) == "soccer"
+    assert canonicalize_sport(["Football", "Premier League"]) == "soccer"
+    assert canonicalize_sport(["Football", "NFL"]) == "american_football"
+    assert canonicalize_sport(["Football", "NCAAF"]) == "american_football"
+    assert canonicalize_sport(["Tennis", "ATP"]) == "tennis"
+    assert canonicalize_sport(["Basketball", "NBA"]) == "basketball"
 
     now = 1_800_000_000.0
     poly_ok = PolymarketMarket(

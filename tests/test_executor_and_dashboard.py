@@ -278,10 +278,16 @@ def test_dashboard_endpoints_snapshot_and_kill_switch(tmp_path: Path) -> None:
         html_resp = client.get("/")
         assert html_resp.status_code == 200
         assert "Polymarket" in html_resp.text
+        assert "limit-select" in html_resp.text
+        assert "Show: 15 (Show More)" in html_resp.text
+        assert "sport-filter" in html_resp.text
+        assert "kpi-bets" in html_resp.text
 
         snap_resp = client.get("/api/snapshot")
         assert snap_resp.status_code == 200
         snap = snap_resp.json()
+        assert "bets_placed_live" in snap["analytics"]
+        assert "bets_both_filled_live" in snap["analytics"]
         assert snap["status"]["mode"] == "DRY RUN"
         assert snap["status"]["geoblock"] == "ALLOWED"
         assert snap["status"]["poly_usdc"] == pytest.approx(1.50)

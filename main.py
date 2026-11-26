@@ -54,7 +54,7 @@ async def _matcher_loop(
             pass
 
         try:
-            pairs = await matcher.run_once(drain=False, default_batch_cap=10)
+            pairs = await matcher.run_once(drain=False, default_batch_cap=40)
             scanner.update_pairs(pairs)
         except asyncio.CancelledError:
             raise

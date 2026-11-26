@@ -727,6 +727,28 @@ class ArbScanner:
             except asyncio.TimeoutError:
                 self.log_telemetry_snapshot()
 
+    async def _periodic_rest_refresh_loop(self, stop_event: asyncio.Event, interval_sec: float = 20.0) -> None:
+        """Continuously re-snapshot active matched books via REST so quiet markets stay fresh across both venues."""
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
+                break
+            except asyncio.TimeoutError:
+                pass
+            token_ids = self.get_poly_token_ids()
+            market_hashes = self.get_sx_market_hashes()
+            if not token_ids and not market_hashes:
+                continue
+            try:
+                if token_ids:
+                    await self.resync_polymarket(token_ids)
+                if market_hashes:
+                    await self.resync_sxbet(market_hashes)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Periodic REST quote refresh error: %s", exc)
+
     async def run(self, stop_event: asyncio.Event) -> None:
         """Run both venue WebSocket streams and background persistence workers concurrently."""
         poly_task = asyncio.create_task(
@@ -755,8 +777,12 @@ class ArbScanner:
         persist_task = asyncio.create_task(self._persistence_worker(stop_event), name="arb_persist_worker")
         tg_task = asyncio.create_task(self._telegram_worker(stop_event), name="telegram_worker")
         telemetry_task = asyncio.create_task(self._telemetry_loop(stop_event), name="telemetry_worker")
+        rest_refresh_task = asyncio.create_task(
+            self._periodic_rest_refresh_loop(stop_event, interval_sec=20.0),
+            name="rest_refresh_worker",
+        )
 
         try:
-            await asyncio.gather(poly_task, sx_task, persist_task, tg_task, telemetry_task)
+            await asyncio.gather(poly_task, sx_task, persist_task, tg_task, telemetry_task, rest_refresh_task)
         finally:
             self.flush_open_arbs()

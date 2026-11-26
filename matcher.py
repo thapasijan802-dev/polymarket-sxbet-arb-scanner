@@ -70,7 +70,12 @@ TEAM_ALIASES: dict[str, str] = {
 }
 
 _SPORT_CANONICAL: dict[str, str] = {
-    "football": "soccer",
+    "nfl": "american_football",
+    "ncaaf": "american_football",
+    "ncaa football": "american_football",
+    "college football": "american_football",
+    "american football": "american_football",
+    "cfl": "american_football",
     "soccer": "soccer",
     "epl": "soccer",
     "premier league": "soccer",
@@ -83,6 +88,7 @@ _SPORT_CANONICAL: dict[str, str] = {
     "mls": "soccer",
     "nba": "basketball",
     "ncaa basketball": "basketball",
+    "ncaab": "basketball",
     "basketball": "basketball",
     "euroleague": "basketball",
     "atp": "tennis",
@@ -90,7 +96,9 @@ _SPORT_CANONICAL: dict[str, str] = {
     "tennis": "tennis",
     "ufc": "mma",
     "mma": "mma",
+    "mixed martial arts": "mma",
     "esports": "esports",
+    "e sports": "esports",
     "cs2": "esports",
     "csgo": "esports",
     "counter-strike": "esports",
@@ -100,12 +108,12 @@ _SPORT_CANONICAL: dict[str, str] = {
     "dota 2": "esports",
     "valorant": "esports",
     "nhl": "hockey",
+    "khl": "hockey",
     "hockey": "hockey",
     "ice hockey": "hockey",
-    "nfl": "american_football",
-    "american football": "american_football",
     "mlb": "baseball",
     "baseball": "baseball",
+    "football": "soccer",
 }
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
@@ -137,16 +145,21 @@ def normalize_name(name: str) -> str:
 
 
 def canonicalize_sport(raw_labels: list[str]) -> str:
-    """Map venue sport/league labels into a canonical sport key."""
-    for label in raw_labels:
-        low = label.strip().lower()
-        if not low:
-            continue
-        if low in _SPORT_CANONICAL:
+    """Map venue sport/league labels into a canonical sport key (preferring specific leagues over 'Football')."""
+    cleaned = [lbl.strip().lower() for lbl in raw_labels if lbl and lbl.strip()]
+    # Pass 1: exact matches excluding generic 'football' so ['Football', 'NFL'] -> 'american_football'
+    for low in cleaned:
+        if low != "football" and low in _SPORT_CANONICAL:
             return _SPORT_CANONICAL[low]
+    # Pass 2: substring matches prioritizing specific sports/leagues before generic 'football'
+    for low in cleaned:
         for key, canon in _SPORT_CANONICAL.items():
-            if key in low:
+            if key != "football" and key in low:
                 return canon
+    # Pass 3: fallback for generic 'football'
+    for low in cleaned:
+        if low == "football" or "football" in low:
+            return "soccer"
     return "other"
 
 
@@ -236,7 +249,8 @@ _SUBPERIOD_TERMS = (
     "clean sheet",
     "overtime only",
 )
-_SUBPERIOD_RE = re.compile(r"\b(1h|2h|1q|2q|3q|4q|q1|q2|q3|q4|bo1|bo3|bo5)\b", re.IGNORECASE)
+_SUBPERIOD_RE = re.compile(r"\b(1h|2h|1q|2q|3q|4q|q1|q2|q3|q4)\b", re.IGNORECASE)
+_SERIES_LEN_RE = re.compile(r"\b(bo1|bo3|bo5)\b", re.IGNORECASE)
 _SUBGROUP_RE = re.compile(r"\b(women|women's|wnba|u21|u20|u19|u18|u23|reserves|b team)\b|\(w\)", re.IGNORECASE)
 _GENERIC_TEAM_TOKENS = frozenset({"fc", "cf", "sc", "ac", "fk", "sk", "osc", "club", "team", "city", "united", "real"})
 
@@ -280,6 +294,10 @@ def deterministic_verify_pair(
             return "REJECTED", None, 0.99, f"Settlement scope mismatch on '{term}'"
     if set(_SUBPERIOD_RE.findall(poly_text_raw)) != set(_SUBPERIOD_RE.findall(sx_text_raw)):
         return "REJECTED", None, 0.99, "Quarter/half/series period mismatch"
+    poly_series = set(_SERIES_LEN_RE.findall(poly_text_raw))
+    sx_series = set(_SERIES_LEN_RE.findall(sx_text_raw))
+    if poly_series and sx_series and poly_series != sx_series:
+        return "REJECTED", None, 0.99, "Esports series format mismatch"
 
     # 3. Void/push outcome hard exclude (ignore SX standard NO_CONTEST / NO_GAME_OR_EVEN cancel clauses)
     void_up = sx.outcome_void_name.strip().upper()
@@ -1008,9 +1026,11 @@ class HybridMatcher:
                     canon_sport = canonicalize_sport([sx.sport_label, sx.league_label])
                     candidates.append((poly, sx, canon_sport))
 
-        # Prioritize soonest kickoff first (next 24h slate verified before distant future games)
+        # Prioritize naturally 2-outcome sports (Tennis, Basketball, American Football, Esports, MMA, Baseball)
+        # and soonest kickoff so clean 2-way sports are discovered and verified continuously first.
         candidates.sort(
             key=lambda item: (
+                0 if item[2] in _NATURALLY_TWO_WAY_SPORTS else 1,
                 min(item[0].kickoff_ts, item[1].kickoff_ts),
                 -_token_overlap_score(item[0], item[1]),
             )
