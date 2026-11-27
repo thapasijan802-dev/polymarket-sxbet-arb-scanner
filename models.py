@@ -61,6 +61,10 @@ class MatchedPair(BaseModel):
     market_family: str = ""
     period_scope: str = ""
     verified_by: str = "deterministic"
+    poly_outcome_label: str = ""
+    sx_taker_outcome_label: str = ""
+    sx_is_outcome_one_taker: bool | None = None
+    poly_fee_rate_bps: int = 0
 
 
 class OrderBookTick(BaseModel):
@@ -164,6 +168,8 @@ class ExecutionRecord(BaseModel):
         "SKIP_MIN_SIZE_OR_BUDGET",
         "DEDUP_LOCKED",
         "GEOBLOCKED",
+        "QUARANTINE_SUSPICIOUS_MARGIN",
+        "ABORT_INVARIANT_MISMATCH",
     ]
     trigger_ts_ms: int
     leg1_ack_ts_ms: int = 0

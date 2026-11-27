@@ -439,20 +439,24 @@ _SUBPERIOD_TERMS = (
 _SUBPERIOD_RE = re.compile(r"\b(1h|2h|1q|2q|3q|4q|q1|q2|q3|q4)\b", re.IGNORECASE)
 _SERIES_LEN_RE = re.compile(r"\b(bo1|bo3|bo5)\b", re.IGNORECASE)
 _SUBGROUP_RE = re.compile(
-    r"\b(women|women's|wnba|wncaa|u21|u20|u19|u18|u23|reserves|b team)\b|\(\s*w\s*\)|(?<=[a-z0-9]{3})\s+(w)(?=\s|$)",
+    r"\b(women|women's|wnba|wncaa|u21|u20|u19|u18|u17|u23|ii|reserves?|b team|team b|esports)\b|\(\s*w\s*\)|(?<=[a-z0-9]{3})\s+(w)(?=\s|$)",
     re.IGNORECASE,
 )
 
 
 def _extract_subgroup_tags(text: str) -> set[str]:
-    """Normalize gender/youth/reserve tags so SX '... W / WNCAA' matches Poly '... (W)' cleanly."""
+    """Normalize gender/youth/reserve tags so SX '... W / U21 / Reserves' never cross senior teams."""
     tags: set[str] = set()
-    low = text.lower()
+    low = text.lower().replace("serie b", " ").replace("ligue 2", " ")
     for m in _SUBGROUP_RE.finditer(low):
         raw = m.group(1) or m.group(2) or m.group(0)
         tok = raw.strip().strip("()").lower()
         if tok in {"w", "women", "women's", "wnba", "wncaa"}:
             tags.add("women")
+        elif tok in {"reserve", "reserves"}:
+            tags.add("reserves")
+        elif tok in {"b team", "team b"}:
+            tags.add("b_team")
         elif tok:
             tags.add(tok)
     return tags
@@ -1015,6 +1019,95 @@ def infer_period_scope(pair: MatchedPair) -> str:
     )
 
 
+def verify_outcome_polarity(pair: MatchedPair, *, allow_spreads: bool = False) -> tuple[bool, str]:
+    """Layer 3 mathematical proof that Polymarket and SX Bet taker outcomes are strict complements."""
+    if pair.sx_side not in (1, 2):
+        return False, f"Invalid sx_side={pair.sx_side!r}"
+    if pair.sx_is_outcome_one_taker is not None and pair.sx_is_outcome_one_taker != (pair.sx_side == 1):
+        return False, "SX taker outcome boolean diverges from sx_side"
+
+    expected_sx_target = pair.sx_outcome_one if pair.sx_side == 1 else pair.sx_outcome_two
+    if normalize_name(pair.sx_target_outcome_name) != normalize_name(expected_sx_target):
+        return False, f"SX target mismatch ({pair.sx_target_outcome_name!r} != {expected_sx_target!r})"
+
+    p_label = (pair.poly_outcome_label or pair.poly_outcome).strip()
+    sx_label = (pair.sx_taker_outcome_label or pair.sx_target_outcome_name).strip()
+    if pair.poly_outcome_label and pair.poly_outcome_label.strip() != pair.poly_outcome.strip():
+        return False, f"Poly polarity label drift ({pair.poly_outcome_label!r} != {pair.poly_outcome!r})"
+    if pair.sx_taker_outcome_label and pair.sx_taker_outcome_label.strip() != pair.sx_target_outcome_name.strip():
+        return False, f"SX polarity label drift ({pair.sx_taker_outcome_label!r} != {pair.sx_target_outcome_name!r})"
+
+    p_low = p_label.lower()
+    s_low = sx_label.lower()
+    fam = infer_market_family(pair)
+
+    if fam in {"TOTAL_HALF", "TEAM_TOTAL_HALF", "PLAYER_PROP_HALF"}:
+        if p_low.startswith("over") or p_low == "over":
+            p_dir = "OVER"
+        elif p_low.startswith("under") or p_low == "under":
+            p_dir = "UNDER"
+        elif p_low in {"yes", "no"} and fam == "PLAYER_PROP_HALF":
+            p_dir = p_low.upper()
+        else:
+            p_dir = ""
+
+        if "over" in s_low:
+            s_dir = "OVER"
+        elif "under" in s_low:
+            s_dir = "UNDER"
+        elif (s_low in {"yes", "no"} or s_low.endswith((" - yes", " - no"))) and fam == "PLAYER_PROP_HALF":
+            s_dir = "NO" if (s_low == "no" or s_low.endswith(" - no")) else "YES"
+        else:
+            s_dir = ""
+
+        if {p_dir, s_dir} not in ({"OVER", "UNDER"}, {"YES", "NO"}):
+            return False, f"Non-opposing {fam} polarity ({p_label!r} vs {sx_label!r})"
+        if {p_dir, s_dir} == {"OVER", "UNDER"} and not is_strict_half_line(pair.sx_line):
+            return False, f"Non-half line {pair.sx_line!r} rejected in {fam}"
+        return True, "OK"
+
+    if fam == "SPREAD_HALF":
+        if not allow_spreads:
+            return False, "Spreads are disabled by runtime policy"
+        if not is_strict_half_line(pair.sx_line):
+            return False, f"Non-half spread line {pair.sx_line!r} rejected"
+        if not validate_spread_complement(pair.poly_question, p_label, sx_label):
+            return False, f"Spread complement failed ({p_label!r} vs {sx_label!r})"
+        return True, "OK"
+
+    if fam in {"BTTS", "BINARY_YES_NO_EVENT"}:
+        p_yn = "YES" if p_low == "yes" else ("NO" if p_low == "no" else "")
+        s_yn = "NO" if (s_low == "no" or s_low.endswith(" - no")) else ("YES" if (s_low == "yes" or s_low.endswith(" - yes")) else "")
+        if {p_yn, s_yn} != {"YES", "NO"}:
+            return False, f"Non-opposing {fam} polarity ({p_label!r} vs {sx_label!r})"
+        return True, "OK"
+
+    if fam == "BINARY_1X2_LEG":
+        if p_low != "yes" or not s_low.startswith("not "):
+            return False, f"Non-complementary 1X2 binary leg ({p_label!r} vs {sx_label!r})"
+        return True, "OK"
+
+    # MONEYLINE_2WAY
+    other_sx = pair.sx_outcome_two if pair.sx_side == 1 else pair.sx_outcome_one
+    score_same = _team_match_score(p_label, sx_label)
+    score_opp = _team_match_score(p_label, other_sx)
+    if score_opp < 0.75 or score_same >= score_opp:
+        return False, f"Non-opposing moneyline polarity ({p_label!r} vs {sx_label!r})"
+    return True, "OK"
+
+
+def _attach_polarity_labels(pair: MatchedPair, *, fee_rate_bps: int = 0) -> MatchedPair:
+    """Populate explicit Layer-3 polarity strings and fee metadata on ``pair``."""
+    return pair.model_copy(
+        update={
+            "poly_outcome_label": pair.poly_outcome,
+            "sx_taker_outcome_label": pair.sx_target_outcome_name,
+            "sx_is_outcome_one_taker": (pair.sx_side == 1),
+            "poly_fee_rate_bps": fee_rate_bps or pair.poly_fee_rate_bps,
+        }
+    )
+
+
 def validate_matched_pair_fast(
     pair: MatchedPair,
     *,
@@ -1160,12 +1253,13 @@ def validate_matched_pair_fast(
     if not (direct_ev or swapped_ev):
         return False, f"Event team mismatch ({pair.event_title!r} vs {pair.sx_outcome_one!r}/{pair.sx_outcome_two!r})"
 
-    other_sx = pair.sx_outcome_two if pair.sx_side == 1 else pair.sx_outcome_one
-    score_same = _team_match_score(pair.poly_outcome, pair.sx_target_outcome_name)
-    score_other = _team_match_score(pair.poly_outcome, other_sx)
-    if score_other < 0.75 or score_same >= score_other:
-        return False, f"Non-opposing moneyline outcomes ({pair.poly_outcome} vs {pair.sx_target_outcome_name})"
-    return True, "OK"
+    if not is_spread and not (is_btts or pair.market_family == "BINARY_YES_NO_EVENT" or is_poly_ou or is_sx_ou or o1_low.startswith("not ") or o2_low.startswith("not ")):
+        other_sx = pair.sx_outcome_two if pair.sx_side == 1 else pair.sx_outcome_one
+        score_same = _team_match_score(pair.poly_outcome, pair.sx_target_outcome_name)
+        score_other = _team_match_score(pair.poly_outcome, other_sx)
+        if score_other < 0.75 or score_same >= score_other:
+            return False, f"Non-opposing moneyline outcomes ({pair.poly_outcome} vs {pair.sx_target_outcome_name})"
+    return verify_outcome_polarity(pair, allow_spreads=allow_spreads)
 
 
 def validate_canonical_pair(
@@ -1196,11 +1290,13 @@ def validate_canonical_pair(
     ):
         return False, f"Unsupported canonical market_type ({pc.market_type} vs {sc.market_type})"
 
-    # 1. Exact same sport and kickoff date within +-12h
+    # 1. Exact same sport and kickoff date within +-1h (3600s); reject missing timestamps
     if pc.sport == "other" or sc.sport == "other" or pc.sport != sc.sport:
         return False, f"Sport mismatch ({pc.sport} vs {sc.sport})"
-    if abs(poly.kickoff_ts - sx.kickoff_ts) > 43200:
-        return False, "Kickoff timestamp diverges > 12h"
+    if poly.kickoff_ts <= 0 or sx.kickoff_ts <= 0:
+        return False, "Missing/unverifiable kickoff timestamp"
+    if abs(poly.kickoff_ts - sx.kickoff_ts) > 3600:
+        return False, "Kickoff timestamp diverges > 1h (3600s)"
 
     # 2. Exact same normalized team_a and team_b
     if not (pc.team_a and pc.team_b and sc.team_a and sc.team_b):
@@ -1284,8 +1380,24 @@ def deterministic_verify_pair(
     allow_spreads: bool = True,
 ) -> tuple[str, MatchedPair | None, float, str]:
     """Deterministically verify unambiguous 2-way pairs or reject draw/period traps before Gemini."""
+    if not sport or sport == "other":
+        return "REJECTED", None, 0.99, "Missing or unknown canonical sport"
+    if poly.kickoff_ts <= 0 or sx.kickoff_ts <= 0:
+        return "REJECTED", None, 0.99, "Missing kickoff timestamp"
+    if abs(poly.kickoff_ts - sx.kickoff_ts) > 3600:
+        return "REJECTED", None, 0.99, "Kickoff timestamp diverges > 1h (3600s)"
+
     poly_text_raw = f"{poly.question} {poly.group_item_title} {poly.event_title}".lower()
     sx_text_raw = f"{sx.outcome_one_name} {sx.outcome_two_name}".lower()
+
+    # Layer 2 reverse-search hardening: never auto-promote weak/fuzzy reverse-search hits
+    if getattr(poly, "from_reverse_search", False):
+        poly_ev_q = f"{poly.event_title} {poly.question}"
+        if (
+            _team_match_score(sx.team_one_name, poly_ev_q) < 0.85
+            or _team_match_score(sx.team_two_name, poly_ev_q) < 0.85
+        ):
+            return "AMBIGUOUS", None, 0.0, "Reverse-search match requires strict Gemini alias verification"
 
     # 1. Subgroup / gender / youth mismatch guard
     poly_sub = _extract_subgroup_tags(poly_text_raw)
@@ -2038,6 +2150,40 @@ async def init_sqlite_db(db_path: Path) -> None:
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS quarantined_pairs (
+                match_key TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                quarantined_at_ts REAL NOT NULL
+            )
+            """
+        )
+        await db.commit()
+
+
+async def quarantine_pair_in_db(
+    db_path: Path,
+    pair: MatchedPair,
+    *,
+    status: str,
+    reason: str,
+    now_ts: float | None = None,
+) -> None:
+    """Quarantine a suspicious or invariant-failing pair and purge it from ``matched_pairs``."""
+    ts = now_ts if now_ts is not None else time.time()
+    await init_sqlite_db(db_path)
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            """
+            INSERT OR REPLACE INTO quarantined_pairs (match_key, status, reason, payload_json, quarantined_at_ts)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (pair.match_key, status, reason, pair.model_dump_json(), ts),
+        )
+        await db.execute("DELETE FROM matched_pairs WHERE match_key = ?", (pair.match_key,))
         await db.commit()
 
 
@@ -2141,12 +2287,25 @@ class HybridMatcher:
             # Prune fixtures well past end of in-play tracking window
             await db.execute("DELETE FROM matched_pairs WHERE kickoff_ts <= ?", (min_keep_kickoff,))
             await db.commit()
+            quarantined_keys: set[str] = set()
+            async with db.execute("SELECT match_key FROM quarantined_pairs") as qcur:
+                async for (qmk,) in qcur:
+                    quarantined_keys.add(str(qmk))
             async with db.execute("SELECT payload_json FROM matched_pairs ORDER BY kickoff_ts ASC") as cursor:
                 async for (payload_json,) in cursor:
                     try:
-                        pairs.append(MatchedPair.model_validate_json(payload_json))
+                        pair = MatchedPair.model_validate_json(payload_json)
                     except Exception:
                         continue
+                    if pair.match_key in quarantined_keys:
+                        continue
+                    ok_fast, _ = validate_matched_pair_fast(
+                        pair,
+                        allow_player_props=self.settings.enable_player_props,
+                        allow_spreads=self.settings.enable_spreads,
+                    )
+                    if ok_fast:
+                        pairs.append(_attach_polarity_labels(pair))
 
         if not pairs and self.settings.matched_pairs_json_path.exists():
             try:
@@ -2391,9 +2550,11 @@ class HybridMatcher:
             sport = canonicalize_sport(poly.sport_tags + [poly.event_slug, poly.event_title])
             b = int(poly.kickoff_ts // bucket_sec)
 
-            # Search buckets within ±2 hours (7200s)
+            # Search buckets within ±1 hour (3600s)
+            if poly.kickoff_ts <= 0:
+                continue
             nearby_sx: list[SXBetMarket] = []
-            for offset in (-2, -1, 0, 1, 2):
+            for offset in (-1, 0, 1):
                 nearby_sx.extend(sx_buckets.get((sport, b + offset), []))
                 if sport == "other":
                     # If Polymarket lacked tags, still check all sports in same time window
@@ -2405,7 +2566,7 @@ class HybridMatcher:
             if poly_kind == "spread" and not self.settings.enable_spreads:
                 continue
             for sx in nearby_sx:
-                if abs(poly.kickoff_ts - sx.kickoff_ts) > max(bucket_sec * 2, 7200):
+                if sx.kickoff_ts <= 0 or abs(poly.kickoff_ts - sx.kickoff_ts) > 3600:
                     continue
                 sx_kind, sx_line = _classify_sx_kind_and_line(sx)
                 if poly_kind != sx_kind:
@@ -2536,6 +2697,22 @@ class HybridMatcher:
                 allow_spreads=self.settings.enable_spreads,
             )
             if verdict_kind == "MATCHED" and auto_pair is not None:
+                auto_pair = _attach_polarity_labels(auto_pair, fee_rate_bps=p.fee_rate_bps)
+                pol_ok, pol_reason = verify_outcome_polarity(auto_pair, allow_spreads=self.settings.enable_spreads)
+                if not pol_ok:
+                    stats["auto_rejected"] += 1
+                    stats["rejected"] += 1
+                    await self._save_decision_and_pair(
+                        pair_id=f"{p.market_id}:{s.market_hash}",
+                        poly_market_id=p.market_id,
+                        sx_market_hash=s.market_hash,
+                        status="REJECTED",
+                        confidence=0.99,
+                        reason=pol_reason,
+                        matched_pair=None,
+                        now_ts=time.time(),
+                    )
+                    continue
                 stats["auto_matched"] += 1
                 stats["promoted"] += 1
                 await self._save_decision_and_pair(
@@ -2690,15 +2867,26 @@ class HybridMatcher:
                         market_family=parse_poly_canonical(poly, outcome_idx=idx).market_family,
                         period_scope=parse_poly_canonical(poly, outcome_idx=idx).period_scope,
                         verified_by="gemini",
+                        poly_outcome_label=poly_outcome,
+                        sx_taker_outcome_label=sx_target,
+                        sx_is_outcome_one_taker=(verdict.sx_side == 1),
+                        poly_fee_rate_bps=poly.fee_rate_bps,
                     )
-                    logger.info(
-                        "Promoted pair [%.2f]: %s | Poly='%s' <-> SX='%s' (%s)",
-                        verdict.confidence,
-                        matched_pair.event_title,
-                        poly_outcome,
-                        sx_target,
-                        verdict.settlement_rule_summary,
-                    )
+                    pol_ok, pol_reason = verify_outcome_polarity(matched_pair, allow_spreads=self.settings.enable_spreads)
+                    if not pol_ok:
+                        matched_pair = None
+                        stats["promoted"] -= 1
+                        stats["rejected"] += 1
+                        verdict.reasoning = pol_reason
+                    else:
+                        logger.info(
+                            "Promoted pair [%.2f]: %s | Poly='%s' <-> SX='%s' (%s)",
+                            verdict.confidence,
+                            matched_pair.event_title,
+                            poly_outcome,
+                            sx_target,
+                            verdict.settlement_rule_summary,
+                        )
                 else:
                     stats["rejected"] += 1
 

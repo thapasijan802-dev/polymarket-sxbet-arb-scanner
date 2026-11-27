@@ -16,7 +16,7 @@ import httpx
 
 from config import Settings
 from executor import TradeExecutor, size_micro_bankroll_trade
-from matcher import infer_market_family, infer_period_scope, validate_matched_pair_fast
+from matcher import infer_market_family, infer_period_scope, quarantine_pair_in_db, validate_matched_pair_fast
 from math_engine import evaluate_arb_fast
 from models import ArbEvent, MatchedPair
 from venues.polymarket import PolymarketClient
@@ -129,6 +129,7 @@ class ArbScanner:
         self._price_history: dict[str, deque[dict[str, float]]] = {}
         # Pre-verified O(1) pair identity cache so hot-path trigger adds ~0.1us overhead
         self._verified_pair_cache: dict[str, tuple[bool, str]] = {}
+        self._quarantined_pairs: dict[str, dict[str, Any]] = {}
 
     def update_pairs(self, pairs: list[MatchedPair]) -> None:
         """Hot-swap active matched pairs without dropping running WebSocket streams."""
@@ -326,12 +327,13 @@ class ArbScanner:
         o_sx = entry["sx_odds"]
         sx_size = entry["sx_size"]
 
+        poly_fee_rate = self.poly_client.get_token_fee_rate(pair.poly_token_id, self.settings.poly_fee_rate)
         res = evaluate_arb_fast(
             p_poly=p_poly,
             poly_size_shares=poly_size,
             o_sx=o_sx,
             sx_size_usd=sx_size,
-            poly_fee_rate=self.settings.poly_fee_rate,
+            poly_fee_rate=poly_fee_rate,
             sx_win_fee=self.settings.sx_win_fee,
             min_net_margin=self.settings.min_net_margin,
             max_cap_usd=self.settings.max_cap_usd,
@@ -340,6 +342,44 @@ class ArbScanner:
 
         if not res.is_arb:
             self._close_arb_window(match_key, ts)
+            return False
+
+        # Suspicious-margin circuit breaker (> MAX_NET_MARGIN, e.g. 8% -> likely mismatched market)
+        if self.settings.max_net_margin > 0.0 and res.net_margin > self.settings.max_net_margin + 1e-9:
+            q_reason = f"Suspicious net margin {res.net_margin*100:.2f}% > {self.settings.max_net_margin*100:.2f}%"
+            self._quarantined_pairs[match_key] = {
+                "match_key": match_key,
+                "event_title": pair.event_title,
+                "sport": pair.sport,
+                "market_family": infer_market_family(pair),
+                "poly_question": pair.poly_question,
+                "poly_outcome": pair.poly_outcome,
+                "sx_event": f"{pair.sx_outcome_one} vs {pair.sx_outcome_two}",
+                "sx_target_outcome_name": pair.sx_target_outcome_name,
+                "sx_line": pair.sx_line,
+                "status": "QUARANTINE_SUSPICIOUS_MARGIN",
+                "reason": q_reason,
+                "net_margin_pct": res.net_margin * 100.0,
+                "ts": ts,
+            }
+            logger.critical("QUARANTINE_SUSPICIOUS_MARGIN | %s | %s", pair.event_title, q_reason)
+            self._close_arb_window(match_key, ts)
+            if self.executor is not None:
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+                if loop is not None:
+                    loop.create_task(
+                        self.executor.on_arb_signal(
+                            pair,
+                            res,
+                            p_poly=p_poly,
+                            poly_size_shares=poly_size,
+                            o_sx=o_sx,
+                            sx_size_usd=sx_size,
+                        )
+                    )
             return False
 
         # Ultra-fast O(1) RAM identity check (~0.1us cached) before opening arb or triggering orders
@@ -353,6 +393,35 @@ class ArbScanner:
             self._verified_pair_cache[match_key] = cached_ok
         if not cached_ok[0]:
             logger.warning("HOT_PATH_PAIR_REJECTED | %s | %s", pair.event_title, cached_ok[1])
+            self._quarantined_pairs[match_key] = {
+                "match_key": match_key,
+                "event_title": pair.event_title,
+                "sport": pair.sport,
+                "market_family": infer_market_family(pair),
+                "poly_question": pair.poly_question,
+                "poly_outcome": pair.poly_outcome,
+                "sx_event": f"{pair.sx_outcome_one} vs {pair.sx_outcome_two}",
+                "sx_target_outcome_name": pair.sx_target_outcome_name,
+                "sx_line": pair.sx_line,
+                "status": "ABORT_INVARIANT_MISMATCH",
+                "reason": cached_ok[1],
+                "net_margin_pct": res.net_margin * 100.0,
+                "ts": ts,
+            }
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                loop.create_task(
+                    quarantine_pair_in_db(
+                        self.settings.sqlite_db_path,
+                        pair,
+                        status="ABORT_INVARIANT_MISMATCH",
+                        reason=cached_ok[1],
+                        now_ts=ts,
+                    )
+                )
             self._close_arb_window(match_key, ts)
             return False
 
@@ -675,6 +744,9 @@ class ArbScanner:
             poly_url, sx_url = build_venue_urls(pair)
             fam = infer_market_family(pair)
             pscope = infer_period_scope(pair)
+            poly_label = pair.poly_outcome_label or pair.poly_outcome
+            sx_label = pair.sx_taker_outcome_label or pair.sx_target_outcome_name
+            sx_match_desc = f"{pair.sx_outcome_one} vs {pair.sx_outcome_two}"
             entry = self.LIVE_BOOK.get(mk)
             if not entry:
                 rows.append(
@@ -692,6 +764,10 @@ class ArbScanner:
                             "verified_by": pair.verified_by,
                             "poly_question": pair.poly_question,
                             "poly_outcome": pair.poly_outcome,
+                            "poly_outcome_label": poly_label,
+                            "sx_taker_outcome_label": sx_label,
+                            "sx_match_desc": sx_match_desc,
+                            "sx_line": pair.sx_line,
                             "poly_url": poly_url,
                             "sx_url": sx_url,
                             "poly_ask": 0.0,
@@ -703,6 +779,7 @@ class ArbScanner:
                             "net_margin_pct": 0.0,
                             "max_exec_usd": 0.0,
                             "micro_eligible": False,
+                            "eligible_badge": "NO QUOTES",
                             "micro_reason": "No book quotes yet",
                             "is_non_stale": False,
                             "skew_sec": 0.0,
@@ -734,6 +811,10 @@ class ArbScanner:
                             "verified_by": pair.verified_by,
                             "poly_question": pair.poly_question,
                             "poly_outcome": pair.poly_outcome,
+                            "poly_outcome_label": poly_label,
+                            "sx_taker_outcome_label": sx_label,
+                            "sx_match_desc": sx_match_desc,
+                            "sx_line": pair.sx_line,
                             "poly_url": poly_url,
                             "sx_url": sx_url,
                             "poly_ask": p_poly,
@@ -745,6 +826,7 @@ class ArbScanner:
                             "net_margin_pct": 0.0,
                             "max_exec_usd": 0.0,
                             "micro_eligible": False,
+                            "eligible_badge": "1-SIDED",
                             "micro_reason": "Waiting for two-sided quote",
                             "is_non_stale": False,
                             "skew_sec": 0.0,
@@ -759,12 +841,13 @@ class ArbScanner:
                 and (ts - poly_ts) <= hb_timeout
                 and (ts - sx_ts) <= hb_timeout
             )
+            poly_fee_rate = self.poly_client.get_token_fee_rate(pair.poly_token_id, self.settings.poly_fee_rate)
             res = evaluate_arb_fast(
                 p_poly=p_poly,
                 poly_size_shares=poly_size,
                 o_sx=o_sx,
                 sx_size_usd=sx_size,
-                poly_fee_rate=self.settings.poly_fee_rate,
+                poly_fee_rate=poly_fee_rate,
                 sx_win_fee=self.settings.sx_win_fee,
                 min_net_margin=self.settings.min_net_margin,
                 max_cap_usd=self.settings.max_cap_usd,
@@ -777,11 +860,39 @@ class ArbScanner:
                 sx_size_usd=sx_size,
                 res=res,
                 max_total_stake_usd=self.settings.max_total_stake_usd,
+                min_stake_per_leg_usd=self.settings.min_stake_per_leg_usd,
                 max_stake_per_leg_usd=self.settings.max_stake_per_leg_usd,
                 poly_min_order_size=min_shares,
                 poly_tick_size=tick_size,
                 max_slippage_bps=self.settings.max_slippage_bps,
             )
+            is_suspect_margin = self.settings.max_net_margin > 0.0 and res.net_margin > self.settings.max_net_margin + 1e-9
+            poly_book_usd = poly_size * p_poly
+            if is_suspect_margin:
+                eligible_badge = f"MARGIN >{self.settings.max_net_margin*100:.0f}% SUSPECT"
+                micro_eligible = False
+                micro_reason = f"SUSPECT MARGIN ({res.net_margin*100:.2f}% > {self.settings.max_net_margin*100:.0f}%): quarantined from execution"
+            elif not is_non_stale:
+                eligible_badge = "SKEW"
+                micro_eligible = False
+                micro_reason = f"Stale/skewed quote ({skew_sec:.1f}s)"
+            elif not res.is_arb:
+                eligible_badge = f"MARGIN <{self.settings.min_net_margin*100:.1f}%"
+                micro_eligible = False
+                micro_reason = f"Net margin {res.net_margin*100:.2f}% < {self.settings.min_net_margin*100:.2f}%"
+            elif poly_book_usd < self.settings.min_stake_per_leg_usd or sx_size < self.settings.min_stake_per_leg_usd:
+                eligible_badge = "LIQ <$1"
+                micro_eligible = False
+                micro_reason = f"Thin depth (Poly ${poly_book_usd:.2f}, SX ${sx_size:.2f})"
+            elif not plan.eligible:
+                eligible_badge = f"CAP (>${self.settings.max_stake_per_leg_usd:.0f} / <${self.settings.min_stake_per_leg_usd:.0f})"
+                micro_eligible = False
+                micro_reason = plan.reason
+            else:
+                eligible_badge = "YES"
+                micro_eligible = True
+                micro_reason = "OK"
+
             rows.append(
                 (
                     (0, res.p_total, pair.kickoff_ts),
@@ -797,6 +908,10 @@ class ArbScanner:
                         "verified_by": pair.verified_by,
                         "poly_question": pair.poly_question,
                         "poly_outcome": pair.poly_outcome,
+                        "poly_outcome_label": poly_label,
+                        "sx_taker_outcome_label": sx_label,
+                        "sx_match_desc": sx_match_desc,
+                        "sx_line": pair.sx_line,
                         "poly_url": poly_url,
                         "sx_url": sx_url,
                         "poly_ask": p_poly,
@@ -807,8 +922,9 @@ class ArbScanner:
                         "eff_cost": res.p_total,
                         "net_margin_pct": res.net_margin * 100.0,
                         "max_exec_usd": res.max_exec_usd,
-                        "micro_eligible": plan.eligible,
-                        "micro_reason": plan.reason,
+                        "micro_eligible": micro_eligible,
+                        "eligible_badge": eligible_badge,
+                        "micro_reason": micro_reason,
                         "is_non_stale": is_non_stale,
                         "skew_sec": skew_sec,
                     },
@@ -817,6 +933,12 @@ class ArbScanner:
 
         rows.sort(key=lambda item: item[0])
         return [row for _, row in rows]
+
+    def get_quarantined_pairs_snapshot(self) -> list[dict[str, Any]]:
+        """Return RAM-quarantined pairs (suspicious >8% margin or Layer-4 invariant failure)."""
+        items = list(self._quarantined_pairs.values())
+        items.sort(key=lambda item: float(item.get("ts") or 0.0), reverse=True)
+        return items[:100]
 
     def log_telemetry_snapshot(self, now_ts: float | None = None) -> dict[str, object]:
         """Log concise 30-second scanner health & top-3 closest spreads."""

@@ -43,10 +43,13 @@ class Settings(BaseModel):
     poly_fee_rate: float = Field(default=0.05, ge=0.0, le=0.5)
     sx_win_fee: float = Field(default=0.01, ge=0.0, le=0.5)
     min_net_margin: float = Field(default=0.02, ge=0.0, le=0.5)
+    max_net_margin: float = Field(default=0.08, ge=0.0, le=1.0)
     max_cap_usd: float = Field(default=500.0, gt=0.0)
     max_total_stake_usd: float = Field(default=3.00, ge=0.0)
-    max_stake_per_leg_usd: float = Field(default=0.0, ge=0.0)
+    min_stake_per_leg_usd: float = Field(default=1.00, ge=0.0)
+    max_stake_per_leg_usd: float = Field(default=5.00, ge=0.0)
     max_concurrent_live_trades: int = Field(default=1, ge=1)
+    max_daily_realized_loss_usd: float = Field(default=5.00, gt=0.0)
     max_slippage_bps: float = Field(default=0.0, ge=0.0)
     preflight_live_enabled: bool = Field(default=True)
     min_depth_cushion_mult: float = Field(default=2.0, ge=1.0, le=20.0)
@@ -124,10 +127,13 @@ def get_settings() -> Settings:
         poly_fee_rate=_parse_float(os.getenv("POLY_FEE_RATE"), 0.05),
         sx_win_fee=_parse_float(os.getenv("SX_WIN_FEE"), 0.01),
         min_net_margin=_parse_float(os.getenv("MIN_NET_MARGIN"), 0.02),
+        max_net_margin=_parse_float(os.getenv("MAX_NET_MARGIN"), 0.08),
         max_cap_usd=_parse_float(os.getenv("MAX_CAP_USD"), 500.0),
         max_total_stake_usd=_parse_float(os.getenv("MAX_TOTAL_STAKE_USD"), 3.00),
-        max_stake_per_leg_usd=_parse_float(os.getenv("MAX_STAKE_PER_LEG_USD"), 0.0),
+        min_stake_per_leg_usd=_parse_float(os.getenv("MIN_STAKE_PER_LEG_USD"), 1.00),
+        max_stake_per_leg_usd=_parse_float(os.getenv("MAX_STAKE_PER_LEG_USD"), 5.00),
         max_concurrent_live_trades=_parse_int(os.getenv("MAX_CONCURRENT_LIVE_TRADES"), 1),
+        max_daily_realized_loss_usd=_parse_float(os.getenv("MAX_DAILY_REALIZED_LOSS_USD"), 5.00),
         max_slippage_bps=_parse_float(os.getenv("MAX_SLIPPAGE_BPS"), 0.0),
         preflight_live_enabled=_parse_bool(os.getenv("PREFLIGHT_LIVE_ENABLED"), True),
         min_depth_cushion_mult=_parse_float(os.getenv("MIN_DEPTH_CUSHION_MULT"), 2.0),

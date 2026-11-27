@@ -139,7 +139,11 @@ async def run_engine(
         ws_url=settings.sx_ws_url,
         api_key=settings.sx_api_key,
     )
-    executor = ArbExecutor(settings, poly_constraints_fn=poly_client.get_token_constraints)
+    executor = ArbExecutor(
+        settings,
+        poly_constraints_fn=poly_client.get_token_constraints,
+        poly_fee_fn=lambda tid: poly_client.get_token_fee_rate(tid, settings.poly_fee_rate),
+    )
     matcher = HybridMatcher(settings, poly_client, sx_client)
     scanner = ArbScanner(settings, poly_client, sx_client, executor=executor)
 

@@ -19,7 +19,7 @@ from eth_account.messages import encode_typed_data
 import httpx
 
 from config import Settings
-from matcher import validate_matched_pair_fast
+from matcher import quarantine_pair_in_db, validate_matched_pair_fast, verify_outcome_polarity
 from math_engine import ArbMathResult, compute_poly_effective_cost, compute_sx_effective_cost, evaluate_arb_fast
 from models import ExecutionRecord, MatchedPair
 
@@ -115,7 +115,9 @@ def size_micro_bankroll_trade(
     sx_size_usd: float,
     res: ArbMathResult,
     max_total_stake_usd: float = 3.00,
+    min_stake_per_leg_usd: float = 1.00,
     max_stake_per_leg_usd: float = 0.0,
+    sx_min_order_usd: float = SX_EXCHANGE_MIN_USD,
     poly_min_order_size: float = 5.0,
     poly_tick_size: float = 0.01,
     max_slippage_bps: float = 0.0,
@@ -143,9 +145,10 @@ def size_micro_bankroll_trade(
     if max_sx_wallet_usd is not None and max_sx_wallet_usd > 0.0:
         sx_cap = min(sx_cap, max_sx_wallet_usd * 0.99)
 
-    poly_min_usd = POLY_EXCHANGE_MIN_USD
+    poly_min_usd = max(POLY_EXCHANGE_MIN_USD, min_stake_per_leg_usd)
     if use_poly_limit_min_shares:
-        poly_min_usd = max(POLY_EXCHANGE_MIN_USD, max(POLY_LIMIT_MIN_SHARES, poly_min_order_size) * res.c_poly)
+        poly_min_usd = max(poly_min_usd, max(POLY_LIMIT_MIN_SHARES, poly_min_order_size) * res.c_poly)
+    sx_min_usd = max(SX_EXCHANGE_MIN_USD, min_stake_per_leg_usd, sx_min_order_usd)
 
     if res.c_poly <= 0.0 or res.c_sx <= 0.0 or not res.is_arb:
         return MicroSizePlan(
@@ -161,15 +164,15 @@ def size_micro_bankroll_trade(
             expected_profit_usd=0.0,
         )
 
-    # Equal-payout sizing starting from $1.00 base on the higher decimal odds leg
+    # Equal-payout sizing starting from venue minimum base on the higher decimal odds leg
     poly_eff_odds = 1.0 / res.c_poly
     sx_eff_odds = res.sx_eff_odds if res.sx_eff_odds > 0.0 else (1.0 / res.c_sx)
     if poly_eff_odds >= sx_eff_odds:
-        base_poly = POLY_EXCHANGE_MIN_USD
+        base_poly = poly_min_usd
         target_payout = base_poly * poly_eff_odds
         base_sx = target_payout / sx_eff_odds
     else:
-        base_sx = SX_EXCHANGE_MIN_USD
+        base_sx = sx_min_usd
         target_payout = base_sx * sx_eff_odds
         base_poly = target_payout / poly_eff_odds
 
@@ -194,13 +197,13 @@ def size_micro_bankroll_trade(
 
     if (
         p_usd < poly_min_usd - 1e-6
-        or s_usd < SX_EXCHANGE_MIN_USD - 1e-6
+        or s_usd < sx_min_usd - 1e-6
         or p_usd > poly_cap + 1e-6
         or s_usd > sx_cap + 1e-6
         or (max_total_stake_usd > 0.0 and (p_usd + s_usd) > max_total_stake_usd + 1e-6)
     ):
         req_poly = max(poly_min_usd, base_poly)
-        req_sx = max(SX_EXCHANGE_MIN_USD, base_sx)
+        req_sx = max(sx_min_usd, base_sx)
         cap_desc = f"total_cap=${max_total_stake_usd:.2f}" if max_total_stake_usd > 0.0 else "wallet/depth"
         return MicroSizePlan(
             eligible=False,
@@ -263,11 +266,13 @@ class ArbExecutor:
         settings: Settings,
         *,
         poly_constraints_fn: Callable[[str], tuple[float, float]] | None = None,
+        poly_fee_fn: Callable[[str], float] | None = None,
         clob_client: Any | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.settings = settings
         self._poly_constraints_fn = poly_constraints_fn or (lambda _tid: (5.0, 0.01))
+        self._poly_fee_fn = poly_fee_fn or (lambda _tid: self.settings.poly_fee_rate)
         self._clob_client = clob_client
         self._owns_http = http_client is None
         self.http = http_client or httpx.AsyncClient(http2=True, timeout=httpx.Timeout(10.0, connect=5.0))
@@ -308,6 +313,70 @@ class ArbExecutor:
         line_key = f"{abs(pair.sx_line):.3f}" if pair.sx_line is not None else "ML"
         return f"{canon_ev}:{mkt_type}:{line_key}"
 
+    def _get_sx_min_order_usd(self) -> float:
+        """Return SX Bet minimum order size in USD from ``orderSizeMinimumBaseUnits`` metadata."""
+        meta = self._sx_metadata or {}
+        raw = (meta.get("activeAsset") or {}).get("orderSizeMinimumBaseUnits") or meta.get("orderSizeMinimumBaseUnits") or 0
+        try:
+            usd = float(raw) / 1e6 if float(raw) > 100 else float(raw)
+        except (TypeError, ValueError):
+            usd = 0.0
+        return max(SX_EXCHANGE_MIN_USD, usd)
+
+    def verify_pair_invariant_before_trade(
+        self,
+        pair: MatchedPair,
+        *,
+        p_poly: float = 0.0,
+        o_sx: float = 0.0,
+    ) -> tuple[bool, str]:
+        """Layer 4 pre-trade invariant gate verifying all 6 canonical fields & polarity before Leg 1."""
+        now_ts = time.time()
+        if pair.kickoff_ts <= 0.0 or (now_ts - pair.kickoff_ts) > self.settings.post_kickoff_track_sec:
+            return False, "pair_expired_or_missing_kickoff"
+        ok_fast, reason = validate_matched_pair_fast(
+            pair,
+            allow_player_props=self.settings.enable_player_props,
+            allow_spreads=self.settings.enable_spreads,
+        )
+        if not ok_fast:
+            return False, reason
+        ok_pol, pol_reason = verify_outcome_polarity(pair, allow_spreads=self.settings.enable_spreads)
+        if not ok_pol:
+            return False, pol_reason
+        if p_poly > 0.0 and o_sx > 1.0 and (p_poly + (1.0 / o_sx)) >= 1.0:
+            return False, "no_raw_arb_at_invariant_check"
+        return True, "OK"
+
+    async def _check_daily_loss_breaker(self) -> tuple[bool, float]:
+        """Compute realized 24h loss/unhedged exposure in SQLite and trip Kill Switch if >= cap."""
+        max_loss = float(self.settings.max_daily_realized_loss_usd)
+        cutoff_ms = int((time.time() - 86400.0) * 1000)
+        if not self.settings.sqlite_db_path.exists():
+            return False, 0.0
+        total_loss = 0.0
+        try:
+            async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
+                async with db.execute(
+                    """
+                    SELECT status, poly_usd_spent, sx_stake_usd, expected_locked_profit_usd
+                    FROM executions
+                    WHERE mode = 'LIVE' AND trigger_ts_ms >= ?
+                    """,
+                    (cutoff_ms,),
+                ) as cur:
+                    async for status, p_usd, s_usd, pnl in cur:
+                        if status == "UNHEDGED_CRITICAL":
+                            total_loss += float(p_usd or 0.0) + float(s_usd or 0.0)
+                        elif float(pnl or 0.0) < 0.0:
+                            total_loss += abs(float(pnl))
+        except Exception:
+            return False, 0.0
+        if max_loss > 0.0 and total_loss >= max_loss - 1e-6:
+            self.set_kill_switch(True, reason=f"MAX_DAILY_REALIZED_LOSS_REACHED(${total_loss:.2f}>=${max_loss:.2f})")
+            return True, total_loss
+        return False, total_loss
+
     def verify_bet_fast(
         self,
         pair: MatchedPair,
@@ -316,7 +385,7 @@ class ArbExecutor:
         p_poly: float,
         o_sx: float,
     ) -> tuple[bool, str]:
-        """Sub-millisecond RAM verification that both legs target the same market and form a net arb."""
+        """Sub-millisecond RAM verification that both legs target the same market and form a valid net arb."""
         if p_poly <= 0.0 or p_poly >= 1.0 or o_sx <= 1.0:
             return False, f"invalid_live_prices(p_poly={p_poly},o_sx={o_sx})"
         raw_implied = p_poly + (1.0 / o_sx)
@@ -328,6 +397,8 @@ class ArbExecutor:
             or (res.net_margin + 1e-9) < self.settings.min_net_margin
         ):
             return False, f"insufficient_net_arb_margin({res.net_margin*100:.2f}%)"
+        if self.settings.max_net_margin > 0.0 and res.net_margin > self.settings.max_net_margin + 1e-9:
+            return False, f"QUARANTINE_SUSPICIOUS_MARGIN({res.net_margin*100:.2f}%>{self.settings.max_net_margin*100:.2f}%)"
 
         cache_key = (
             pair.match_key,
@@ -985,24 +1056,66 @@ class ArbExecutor:
             return rec
 
         t_v0 = time.perf_counter()
-        fast_ok, fast_reason = self.verify_bet_fast(pair, res, p_poly=p_poly, o_sx=o_sx)
-        verify_us = (time.perf_counter() - t_v0) * 1_000_000.0
-        if not fast_ok:
-            logger.critical(
-                "FAST_BET_VERIFY_ABORT (%.1fus) | %s | Poly='%s' (%s) vs SX='%s' | %s",
-                verify_us,
-                pair.event_title,
-                pair.poly_question,
-                pair.poly_outcome,
-                pair.sx_target_outcome_name,
-                fast_reason,
+        if self.settings.max_net_margin > 0.0 and res.net_margin > self.settings.max_net_margin + 1e-9:
+            q_reason = f"Suspicious net margin {res.net_margin*100:.2f}% > {self.settings.max_net_margin*100:.2f}% ceiling"
+            logger.critical("QUARANTINE_SUSPICIOUS_MARGIN | %s | %s", pair.event_title, q_reason)
+            await quarantine_pair_in_db(
+                self.settings.sqlite_db_path,
+                pair,
+                status="QUARANTINE_SUSPICIOUS_MARGIN",
+                reason=q_reason,
             )
             rec = ExecutionRecord(
                 trade_id=trade_id,
                 mode=mode,  # type: ignore[arg-type]
                 match_key=pair.match_key,
                 event_name=pair.event_title,
-                status="PREFLIGHT_ABORT_SAFE",
+                status="QUARANTINE_SUSPICIOUS_MARGIN",
+                trigger_ts_ms=trigger_ms,
+                poly_side=pair.poly_outcome,
+                intended_poly_price=p_poly,
+                sx_side=pair.sx_side,
+                intended_sx_odds=o_sx,
+                intended_eff_cost=res.p_total,
+                intended_net_margin_pct=res.net_margin * 100.0,
+                notes=q_reason,
+            )
+            await self.persist_record(rec)
+            return rec
+
+        inv_ok, inv_reason = self.verify_pair_invariant_before_trade(pair, p_poly=p_poly, o_sx=o_sx)
+        fast_ok, fast_reason = (True, "OK") if not inv_ok else self.verify_bet_fast(pair, res, p_poly=p_poly, o_sx=o_sx)
+        verify_us = (time.perf_counter() - t_v0) * 1_000_000.0
+        if not inv_ok or not fast_ok:
+            block_reason = inv_reason if not inv_ok else fast_reason
+            is_inv_fail = (not inv_ok) or (not fast_reason.startswith(("no_raw_arb", "insufficient_net_arb_margin", "invalid_live_prices")))
+            is_suspect = fast_reason.startswith("QUARANTINE_SUSPICIOUS_MARGIN")
+            quarantine_status = "QUARANTINE_SUSPICIOUS_MARGIN" if is_suspect else "ABORT_INVARIANT_MISMATCH"
+            rec_status = "QUARANTINE_SUSPICIOUS_MARGIN" if is_suspect else "PREFLIGHT_ABORT_SAFE"
+            if is_inv_fail or is_suspect:
+                await quarantine_pair_in_db(
+                    self.settings.sqlite_db_path,
+                    pair,
+                    status=quarantine_status,
+                    reason=block_reason,
+                )
+            logger.critical(
+                "%s (%.1fus) | %s | Poly='%s' (%s) vs SX='%s' | %s",
+                quarantine_status if is_inv_fail or is_suspect else "PREFLIGHT_ABORT_SAFE",
+                verify_us,
+                pair.event_title,
+                pair.poly_question,
+                pair.poly_outcome,
+                pair.sx_target_outcome_name,
+                block_reason,
+            )
+            prefix = f"{quarantine_status}" if (is_inv_fail or is_suspect) else "Fast runtime verification blocked order"
+            rec = ExecutionRecord(
+                trade_id=trade_id,
+                mode=mode,  # type: ignore[arg-type]
+                match_key=pair.match_key,
+                event_name=pair.event_title,
+                status=rec_status,  # type: ignore[arg-type]
                 trigger_ts_ms=trigger_ms,
                 total_exec_ms=verify_us / 1000.0,
                 poly_side=pair.poly_outcome,
@@ -1011,10 +1124,31 @@ class ArbExecutor:
                 intended_sx_odds=o_sx,
                 intended_eff_cost=res.p_total,
                 intended_net_margin_pct=res.net_margin * 100.0,
-                notes=f"Fast runtime verification blocked order ({verify_us:.1f}us): {fast_reason}",
+                notes=f"{prefix} ({verify_us:.1f}us): {block_reason}",
             )
             await self.persist_record(rec)
             return rec
+
+        if mode == "LIVE":
+            tripped, daily_loss = await self._check_daily_loss_breaker()
+            if tripped:
+                rec = ExecutionRecord(
+                    trade_id=trade_id,
+                    mode="LIVE",
+                    match_key=pair.match_key,
+                    event_name=pair.event_title,
+                    status="PREFLIGHT_ABORT_SAFE",
+                    trigger_ts_ms=trigger_ms,
+                    poly_side=pair.poly_outcome,
+                    intended_poly_price=p_poly,
+                    sx_side=pair.sx_side,
+                    intended_sx_odds=o_sx,
+                    intended_eff_cost=res.p_total,
+                    intended_net_margin_pct=res.net_margin * 100.0,
+                    notes=f"Daily realized loss limit reached (${daily_loss:.2f} >= ${self.settings.max_daily_realized_loss_usd:.2f}); Kill Switch engaged",
+                )
+                await self.persist_record(rec)
+                return rec
 
         if await self.is_dedup_locked(pair):
             lock_key = self.canonical_lock_key(pair)
@@ -1057,7 +1191,9 @@ class ArbExecutor:
             sx_size_usd=sx_size_usd,
             res=res,
             max_total_stake_usd=self.settings.max_total_stake_usd,
+            min_stake_per_leg_usd=self.settings.min_stake_per_leg_usd,
             max_stake_per_leg_usd=self.settings.max_stake_per_leg_usd,
+            sx_min_order_usd=self._get_sx_min_order_usd(),
             poly_min_order_size=min_shares,
             poly_tick_size=tick_size,
             max_slippage_bps=self.settings.max_slippage_bps,
@@ -1193,6 +1329,8 @@ class ArbExecutor:
             else best_ask_sz
         )
         return {
+            "asset_id": str(data.get("asset_id") or ""),
+            "market": str(data.get("market") or ""),
             "best_ask_price": best_ask_px,
             "best_ask_size": best_ask_sz,
             "ask_depth_at_cap": depth_at_cap,
@@ -1330,6 +1468,13 @@ class ArbExecutor:
         if live_poly_px <= 0.0 or live_sx_odds <= 1.0:
             return False, "empty_live_book", plan, None, live_poly_px, live_sx_odds, balances
 
+        book_asset_id = str(poly_book.get("asset_id") or "").strip()
+        book_market_cid = str(poly_book.get("market") or "").strip()
+        if book_asset_id and book_asset_id != pair.poly_token_id:
+            return False, f"ABORT_INVARIANT_MISMATCH:asset_id_mismatch({book_asset_id}!={pair.poly_token_id})", plan, None, live_poly_px, live_sx_odds, balances
+        if book_market_cid and pair.poly_condition_id and book_market_cid.lower() != pair.poly_condition_id.lower():
+            return False, f"ABORT_INVARIANT_MISMATCH:condition_id_mismatch({book_market_cid}!={pair.poly_condition_id})", plan, None, live_poly_px, live_sx_odds, balances
+
         min_shares, tick_size = self._poly_constraints_fn(pair.poly_token_id)
         poly_cap_check = max(live_poly_px, plan.poly_limit_price)
         poly_depth_shares = sum(
@@ -1340,35 +1485,41 @@ class ArbExecutor:
             sz for odds, sz in (sx_book.get("levels") or []) if odds >= sx_min_odds_check - 1e-6
         )
 
+        eff_poly_fee_rate = self._poly_fee_fn(pair.poly_token_id)
         live_res = evaluate_arb_fast(
             p_poly=live_poly_px,
             poly_size_shares=poly_depth_shares,
             o_sx=live_sx_odds,
             sx_size_usd=sx_depth_usd,
-            poly_fee_rate=self.settings.poly_fee_rate,
+            poly_fee_rate=eff_poly_fee_rate,
             sx_win_fee=self.settings.sx_win_fee,
             min_net_margin=self.settings.min_net_margin,
             max_cap_usd=self.settings.max_cap_usd,
         )
         if not live_res.is_arb:
             return False, f"edge_gone_live(margin={live_res.net_margin*100:.2f}%)", plan, live_res, live_poly_px, live_sx_odds, balances
+        if self.settings.max_net_margin > 0.0 and live_res.net_margin > self.settings.max_net_margin + 1e-9:
+            return False, f"QUARANTINE_SUSPICIOUS_MARGIN(live_margin={live_res.net_margin*100:.2f}%>{self.settings.max_net_margin*100:.2f}%)", plan, live_res, live_poly_px, live_sx_odds, balances
 
         live_ok, live_fast_reason = self.verify_bet_fast(pair, live_res, p_poly=live_poly_px, o_sx=live_sx_odds)
         if not live_ok:
             return False, f"fast_verify_live_abort:{live_fast_reason}", plan, live_res, live_poly_px, live_sx_odds, balances
 
+        sx_min_usd = self._get_sx_min_order_usd()
+        leg_floor = max(POLY_EXCHANGE_MIN_USD, self.settings.min_stake_per_leg_usd)
+        sx_floor = max(sx_min_usd, self.settings.min_stake_per_leg_usd)
         need_poly_pre = bool(self.settings.poly_private_key or self._clob_client is not None)
         need_sx_pre = bool(self.settings.sx_api_key)
         poly_usdc_pre = balances.get("poly_usdc")
         sx_usdc_pre = balances.get("sx_usdc")
         if need_poly_pre and poly_usdc_pre is None:
             return False, "poly_balance_unavailable", plan, live_res, live_poly_px, live_sx_odds, balances
-        if poly_usdc_pre is not None and poly_usdc_pre < POLY_EXCHANGE_MIN_USD * 1.02:
-            return False, f"insufficient_poly_usdc(${poly_usdc_pre:.2f}<${POLY_EXCHANGE_MIN_USD*1.02:.2f})", plan, live_res, live_poly_px, live_sx_odds, balances
+        if poly_usdc_pre is not None and poly_usdc_pre < leg_floor * 1.02:
+            return False, f"insufficient_poly_usdc(${poly_usdc_pre:.2f}<${leg_floor*1.02:.2f})", plan, live_res, live_poly_px, live_sx_odds, balances
         if need_sx_pre and sx_usdc_pre is None:
             return False, "sx_balance_unavailable", plan, live_res, live_poly_px, live_sx_odds, balances
-        if sx_usdc_pre is not None and sx_usdc_pre < SX_EXCHANGE_MIN_USD:
-            return False, f"insufficient_sx_usdc(${sx_usdc_pre:.2f}<${SX_EXCHANGE_MIN_USD:.2f})", plan, live_res, live_poly_px, live_sx_odds, balances
+        if sx_usdc_pre is not None and sx_usdc_pre < sx_floor:
+            return False, f"insufficient_sx_usdc(${sx_usdc_pre:.2f}<${sx_floor:.2f})", plan, live_res, live_poly_px, live_sx_odds, balances
 
         live_plan = size_micro_bankroll_trade(
             p_poly=live_poly_px,
@@ -1377,7 +1528,9 @@ class ArbExecutor:
             sx_size_usd=sx_depth_usd,
             res=live_res,
             max_total_stake_usd=self.settings.max_total_stake_usd,
+            min_stake_per_leg_usd=self.settings.min_stake_per_leg_usd,
             max_stake_per_leg_usd=self.settings.max_stake_per_leg_usd,
+            sx_min_order_usd=sx_min_usd,
             poly_min_order_size=min_shares,
             poly_tick_size=tick_size,
             max_slippage_bps=self.settings.max_slippage_bps,
@@ -1575,7 +1728,7 @@ class ArbExecutor:
         poly_slip_bps = ((actual_poly_px - p_poly) / p_poly) * 10_000.0 if p_poly > 0 else 0.0
         sx_slip_bps = ((o_sx - actual_sx_odds) / o_sx) * 10_000.0 if o_sx > 0 else 0.0
 
-        _, actual_c_poly = compute_poly_effective_cost(actual_poly_px, self.settings.poly_fee_rate)
+        _, actual_c_poly = compute_poly_effective_cost(actual_poly_px, self._poly_fee_fn(pair.poly_token_id))
         _, actual_c_sx = compute_sx_effective_cost(actual_sx_odds, self.settings.sx_win_fee)
         actual_eff_cost = actual_c_poly + actual_c_sx
         actual_margin_pct = (1.0 - actual_eff_cost) * 100.0
@@ -1632,12 +1785,20 @@ class ArbExecutor:
             ok, pre_reason, live_plan, live_res, live_p_poly, live_o_sx, _ = await self._preflight_verify_live(pair, plan)
             if not ok:
                 total_ms = (time.perf_counter() - t0) * 1000.0
+                if pre_reason.startswith("QUARANTINE_SUSPICIOUS_MARGIN"):
+                    st_pre = "QUARANTINE_SUSPICIOUS_MARGIN"
+                    await quarantine_pair_in_db(self.settings.sqlite_db_path, pair, status=st_pre, reason=pre_reason)
+                elif pre_reason.startswith("ABORT_INVARIANT_MISMATCH"):
+                    st_pre = "ABORT_INVARIANT_MISMATCH"
+                    await quarantine_pair_in_db(self.settings.sqlite_db_path, pair, status=st_pre, reason=pre_reason)
+                else:
+                    st_pre = "PREFLIGHT_ABORT_SAFE"
                 rec = ExecutionRecord(
                     trade_id=trade_id,
                     mode="LIVE",
                     match_key=pair.match_key,
                     event_name=pair.event_title,
-                    status="PREFLIGHT_ABORT_SAFE",
+                    status=st_pre,  # type: ignore[arg-type]
                     trigger_ts_ms=trigger_ms,
                     total_exec_ms=total_ms,
                     poly_side=pair.poly_outcome,

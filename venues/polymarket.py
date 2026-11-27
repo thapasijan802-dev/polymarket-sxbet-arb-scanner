@@ -49,6 +49,8 @@ class PolymarketMarket:
     outcome_prices: list[float]
     kickoff_ts: float
     neg_risk: bool
+    fee_rate_bps: int = 0
+    from_reverse_search: bool = False
 
 
 def _parse_json_list(raw: Any) -> list[Any]:
@@ -368,8 +370,9 @@ class PolymarketClient:
             else self.http
         )
         self._books: dict[str, _LocalTokenBook] = {}
-        # Cache (min_order_size_shares, tick_size) per token_id from CLOB book responses
+        # Cache (min_order_size_shares, tick_size) and feeRateBps per token_id
         self._constraints: dict[str, tuple[float, float]] = {}
+        self._token_fee_bps: dict[str, int] = {}
         self._sports_tag_cache: list[int] = []
         self._sports_tag_cache_ts: float = 0.0
         self._public_search_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
@@ -378,6 +381,34 @@ class PolymarketClient:
     def get_token_constraints(self, token_id: str) -> tuple[float, float]:
         """Return ``(min_order_size_shares, tick_size)`` for ``token_id`` (defaults ``(5.0, 0.01)``)."""
         return self._constraints.get(token_id, (5.0, 0.01))
+
+    def get_token_fee_rate(self, token_id: str, default_fee_rate: float = 0.05) -> float:
+        """Return conservative effective ``fee_rate`` for ``fee = fee_rate * p * (1 - p)``."""
+        bps = self._token_fee_bps.get(token_id)
+        if bps is None:
+            return default_fee_rate
+        if bps > 0:
+            # 1000 bps sports fee -> 0.05 curve factor (or higher if bps > 1000)
+            return max(default_fee_rate, float(bps) / 20_000.0)
+        return default_fee_rate
+
+    async def fetch_token_fee_bps(self, token_id: str) -> int | None:
+        """Query CLOB ``/fee-rate?token_id=...`` dynamically and cache ``base_fee`` bps."""
+        try:
+            resp = await self.http.get(
+                f"{self.clob_url}/fee-rate",
+                params={"token_id": token_id},
+            )
+            if resp.status_code != 200:
+                return None
+            body = orjson.loads(resp.content)
+            if isinstance(body, dict) and body.get("base_fee") is not None:
+                bps = int(float(body["base_fee"]))
+                self._token_fee_bps[token_id] = bps
+                return bps
+        except Exception:
+            return None
+        return None
 
     def _cache_book_constraints(self, asset_id: str, book: dict[str, Any]) -> None:
         try:
@@ -390,6 +421,12 @@ class PolymarketClient:
             tick_sz = 0.01
         if min_sz > 0.0 and tick_sz > 0.0:
             self._constraints[asset_id] = (min_sz, tick_sz)
+        raw_bps = book.get("feeRateBps") or book.get("fee_rate_bps") or book.get("base_fee")
+        if raw_bps is not None:
+            try:
+                self._token_fee_bps[asset_id] = int(float(raw_bps))
+            except (TypeError, ValueError):
+                pass
 
     async def check_geoblock(self, geoblock_url: str = "https://polymarket.com/api/geoblock") -> dict[str, Any]:
         """Query Polymarket geoblock status endpoint (through proxy when configured)."""
@@ -537,14 +574,15 @@ class PolymarketClient:
 
         return results
 
-    @staticmethod
     def _append_events_to_markets(
+        self,
         *,
         events: list[dict[str, Any]],
         seen_markets: set[tuple[str, tuple[str, ...]]],
         results: list[PolymarketMarket],
         now: float,
         post_kickoff_track_sec: float,
+        from_reverse_search: bool = False,
     ) -> None:
         """Extract strictly 2-way active pre-match markets from raw Gamma event objects."""
         for ev in events:
@@ -607,6 +645,15 @@ class PolymarketClient:
                     except (TypeError, ValueError):
                         prices.append(0.0)
 
+                raw_fee = m.get("feeRateBps") or m.get("takerBaseFee") or m.get("base_fee") or 0
+                try:
+                    fee_bps = int(float(raw_fee))
+                except (TypeError, ValueError):
+                    fee_bps = 0
+                if fee_bps > 0:
+                    for tid in token_ids:
+                        self._token_fee_bps[tid] = fee_bps
+
                 results.append(
                     PolymarketMarket(
                         event_id=ev_id,
@@ -622,6 +669,8 @@ class PolymarketClient:
                         outcome_prices=prices,
                         kickoff_ts=kickoff,
                         neg_risk=bool(m.get("negRisk", False)),
+                        fee_rate_bps=fee_bps,
+                        from_reverse_search=from_reverse_search,
                     )
                 )
 
@@ -654,6 +703,7 @@ class PolymarketClient:
                     results=results,
                     now=now,
                     post_kickoff_track_sec=post_kickoff_track_sec,
+                    from_reverse_search=True,
                 )
             elif len(to_fetch) < max_fresh_queries:
                 to_fetch.append(q)
@@ -683,6 +733,7 @@ class PolymarketClient:
                             results=results,
                             now=now,
                             post_kickoff_track_sec=post_kickoff_track_sec,
+                            from_reverse_search=True,
                         )
                     except Exception:
                         return

@@ -381,6 +381,40 @@ class DashboardState:
                 row["sx_target_outcome_name"] = pair.sx_target_outcome_name if pair is not None else f"Side {row.get('sx_side', '?')}"
             if not row.get("poly_question") and pair is not None:
                 row["poly_question"] = pair.poly_question
+            if not row.get("sx_match_desc") and pair is not None:
+                row["sx_match_desc"] = f"{pair.sx_outcome_one} vs {pair.sx_outcome_two} (t={pair.sx_market_type}, line={pair.sx_line})"
+
+        quarantined = list(self.scanner.get_quarantined_pairs_snapshot())
+        seen_q_keys = {str(q.get("match_key") or "") for q in quarantined}
+        if self.settings.sqlite_db_path.exists():
+            try:
+                with sqlite3.connect(self.settings.sqlite_db_path) as con:
+                    q_rows = con.execute(
+                        "SELECT match_key, status, reason, payload_json, quarantined_at_ts FROM quarantined_pairs ORDER BY quarantined_at_ts DESC LIMIT 50"
+                    ).fetchall()
+                    for qmk, qst, qrsn, qpj, qts in q_rows:
+                        if str(qmk) in seen_q_keys:
+                            continue
+                        try:
+                            pd = json.loads(qpj) if qpj else {}
+                        except Exception:
+                            pd = {}
+                        quarantined.append({
+                            "match_key": qmk,
+                            "event_title": pd.get("event_title", ""),
+                            "sport": pd.get("sport", ""),
+                            "market_family": pd.get("market_family", ""),
+                            "poly_question": pd.get("poly_question", ""),
+                            "poly_outcome": pd.get("poly_outcome", ""),
+                            "sx_event": f"{pd.get('sx_outcome_one', '')} vs {pd.get('sx_outcome_two', '')}",
+                            "sx_target_outcome_name": pd.get("sx_target_outcome_name", ""),
+                            "sx_line": pd.get("sx_line"),
+                            "status": qst,
+                            "reason": qrsn,
+                            "ts": qts,
+                        })
+            except Exception:
+                pass
 
         rep = generate_report(self.settings)
         locked_pnl = sum(
@@ -450,6 +484,7 @@ class DashboardState:
             },
             "family_counts": family_counts,
             "markets": markets,
+            "quarantined_pairs": quarantined[:50],
             "price_history": self.scanner.get_price_history_snapshot([str(m.get("match_key") or "") for m in markets[:100]]),
             "executions": executions,
             "transfers": self.transfers,
@@ -687,6 +722,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   <div class="panel">
     <div class="panel-head">
+      <h2>Quarantined / Suspicious Pairs (Blocked by &gt;8% Margin or Layer-4 Invariant)</h2>
+      <span id="quarantine-count" class="mono" style="color:var(--amber);">0 quarantined</span>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Detected (UTC)</th><th>Status</th><th>Event / Sport</th>
+          <th>Polymarket Side</th><th>SX Bet Side</th><th>Reason / Margin</th>
+        </tr>
+      </thead>
+      <tbody id="quarantine-body"></tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
       <h2>On-Chain Deposits &amp; Withdrawals (Polygon pUSD &amp; SX Rollup USDC)</h2>
       <span id="wallets-note" class="mono" style="color:var(--muted);"></span>
     </div>
@@ -826,15 +877,33 @@ function render(s) {
 
   document.getElementById('markets-body').innerHTML = rows.map(m => {
     const mCls = m.net_margin_pct > 0 ? 'pos' : 'neg';
-    const elBadge = m.micro_eligible ? '<span class="badge b-ok">YES</span>' : `<span class="badge b-warn" title="${m.micro_reason}">NO</span>`;
+    const rawBadge = m.eligible_badge || (m.micro_eligible ? 'YES' : 'NO');
+    let elBadgeCls = 'b-warn';
+    if (rawBadge === 'YES') {
+      const polyLow = st.poly_usdc !== null && st.poly_usdc !== undefined && Number(st.poly_usdc) < 1.02;
+      const sxLow = st.sx_usdc !== null && st.sx_usdc !== undefined && Number(st.sx_usdc) < 1.00;
+      if (polyLow || sxLow) {
+        elBadgeCls = 'b-warn';
+      } else {
+        elBadgeCls = 'b-ok';
+      }
+    } else if (rawBadge.includes('SUSPECT')) {
+      elBadgeCls = 'b-bad';
+    }
+    const displayBadge = (rawBadge === 'YES' && ((st.poly_usdc !== null && st.poly_usdc !== undefined && Number(st.poly_usdc) < 1.02) || (st.sx_usdc !== null && st.sx_usdc !== undefined && Number(st.sx_usdc) < 1.00))) ? 'BAL LOW' : rawBadge;
+    const elBadge = `<span class="badge ${elBadgeCls}" title="${m.micro_reason || ''}">${displayBadge}</span>`;
     const frBadge = m.is_non_stale ? '<span class="badge b-ok">SYNC</span>' : `<span class="badge b-warn">SKEW ${m.skew_sec.toFixed(1)}s</span>`;
     const famBadge = m.market_family ? `<span class="badge" style="background:#1c273d;color:#93c5fd;margin-left:4px;">${m.market_family}</span>` : '';
     const scopeTxt = (m.period_scope && m.period_scope !== 'FULL_INCL_OT') ? ` <span style="color:var(--muted);font-size:10px;">[${m.period_scope}]</span>` : '';
+    const pSub = m.poly_question ? `<div style="color:var(--muted);font-size:10.5px;white-space:normal;max-width:300px;">Poly: ${m.poly_question}</div>` : '';
+    const sxSub = m.sx_match_desc ? `<div style="color:var(--muted);font-size:10.5px;white-space:normal;max-width:300px;">SX: ${m.sx_match_desc}${m.sx_line != null ? ' (line=' + m.sx_line + ')' : ''}</div>` : '';
+    const pLbl = m.poly_outcome_label || m.poly_outcome;
+    const sLbl = m.sx_taker_outcome_label || m.sx_target_outcome_name;
     return `<tr class="mkt-row" onclick="openMarketChartModal('${m.match_key}')" title="Click row for live price chart | Click Poly/SX badge to open venue">
       <td><div>${m.event_title}</div><div style="color:var(--muted);font-size:11px;">${fmtTs(m.kickoff_ts)} UTC</div></td>
       <td>${m.sport} / ${m.league || 'N/A'} (t=${m.sx_market_type})${famBadge}${scopeTxt}</td>
-      <td class="mono"><a class="venue-link poly-link" href="${m.poly_url || 'https://polymarket.com'}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" title="Open this market on Polymarket">Poly &#8599;</a>${m.poly_outcome} @ ${m.poly_ask.toFixed(4)} (${m.poly_size.toFixed(1)}sh)</td>
-      <td class="mono"><a class="venue-link sx-link" href="${m.sx_url || 'https://sx.bet'}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" title="Open this market on SX Bet">SX &#8599;</a>${m.sx_target_outcome_name} @ ${m.sx_odds.toFixed(4)} ($${m.sx_size.toFixed(2)})</td>
+      <td class="mono"><a class="venue-link poly-link" href="${m.poly_url || 'https://polymarket.com'}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" title="Open this market on Polymarket">Poly &#8599;</a>${pLbl} @ ${m.poly_ask.toFixed(4)} (${m.poly_size.toFixed(1)}sh)${pSub}</td>
+      <td class="mono"><a class="venue-link sx-link" href="${m.sx_url || 'https://sx.bet'}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" title="Open this market on SX Bet">SX &#8599;</a>${sLbl} @ ${m.sx_odds.toFixed(4)} ($${m.sx_size.toFixed(2)})${sxSub}</td>
       <td class="mono">${m.eff_cost.toFixed(4)}</td>
       <td class="mono ${mCls}">${m.net_margin_pct >= 0 ? '+' : ''}${m.net_margin_pct.toFixed(2)}%</td>
       <td class="mono">$${m.max_exec_usd.toFixed(2)}</td>
@@ -854,7 +923,7 @@ function render(s) {
     execMoreBtn.textContent = `Show More (${Math.min(25, execAll.length - execRows.length)} more)`;
   }
   document.getElementById('exec-body').innerHTML = execRows.map(e => {
-    const stCls = (e.status === 'BOTH_FILLED' || e.status === 'BOTH_FILLED_RECOVERED') ? 'b-ok' : (e.status === 'UNHEDGED_CRITICAL' || e.status === 'GEOBLOCKED' ? 'b-bad' : 'b-warn');
+    const stCls = (e.status === 'BOTH_FILLED' || e.status === 'BOTH_FILLED_RECOVERED') ? 'b-ok' : (e.status === 'UNHEDGED_CRITICAL' || e.status === 'GEOBLOCKED' || e.status === 'QUARANTINE_SUSPICIOUS_MARGIN' || e.status === 'ABORT_INVARIANT_MISMATCH' ? 'b-bad' : 'b-warn');
     const polyFilled = Number(e.poly_usd_spent || 0) > 0;
     const sxFilled = Number(e.sx_stake_usd || 0) > 0;
     const polyBuyTxt = polyFilled ? `${e.poly_side || '--'} (${Number(e.poly_shares_filled).toFixed(2)}sh / $${Number(e.poly_usd_spent).toFixed(2)})` : `${e.poly_side || '--'} (Not Filled)`;
@@ -864,10 +933,11 @@ function render(s) {
     const pnl = Number(e.expected_locked_profit_usd || 0);
     const pnlCls = pnl > 0 ? 'pos' : (pnl < 0 ? 'bad' : 'neg');
     const pnlSign = pnl > 0 ? '+' : (pnl < 0 ? '-' : '');
-    const qSub = e.poly_question ? `<div style="color:var(--muted);font-size:11px;">${e.poly_question}</div>` : '';
+    const qSub = e.poly_question ? `<div style="color:var(--muted);font-size:11px;">Poly: ${e.poly_question}</div>` : '';
+    const sxSub = e.sx_match_desc ? `<div style="color:var(--muted);font-size:11px;">SX: ${e.sx_match_desc}</div>` : '';
     return `<tr>
       <td><div class="mono">${fmtTs((e.trigger_ts_ms || 0) / 1000)} UTC</div><div><span class="badge b-warn">${e.mode}</span> <span style="color:var(--muted);font-size:11px;">${e.trade_id}</span></div></td>
-      <td><div>${e.event_name}</div>${qSub}</td>
+      <td><div>${e.event_name}</div>${qSub}${sxSub}</td>
       <td><span class="badge ${stCls}">${e.status}</span></td>
       <td class="mono">${polyBuyTxt}</td>
       <td class="mono">${sxBuyTxt}</td>
@@ -876,6 +946,17 @@ function render(s) {
       <td class="mono ${pnlCls}">${pnlSign}$${Math.abs(pnl).toFixed(2)} (${Number(e.actual_net_margin_pct).toFixed(2)}%)</td>
     </tr>`;
   }).join('');
+
+  const qRows = s.quarantined_pairs || [];
+  document.getElementById('quarantine-count').textContent = `${qRows.length} quarantined`;
+  document.getElementById('quarantine-body').innerHTML = qRows.length ? qRows.map(q => `<tr>
+    <td class="mono">${fmtTs(q.ts)} UTC</td>
+    <td><span class="badge b-bad">${q.status || 'QUARANTINED'}</span></td>
+    <td><div>${q.event_title || '--'}</div><div style="color:var(--muted);font-size:11px;">${q.sport || ''} ${q.market_family ? '[' + q.market_family + ']' : ''}</div></td>
+    <td class="mono">${q.poly_outcome || '--'}<div style="color:var(--muted);font-size:10.5px;">${q.poly_question || ''}</div></td>
+    <td class="mono">${q.sx_target_outcome_name || '--'}<div style="color:var(--muted);font-size:10.5px;">${q.sx_event || ''}${q.sx_line != null ? ' (line=' + q.sx_line + ')' : ''}</div></td>
+    <td style="white-space:normal;max-width:340px;color:var(--amber);">${q.reason || ''}</td>
+  </tr>`).join('') : '<tr><td colspan="6" style="color:var(--muted);">No suspicious or mismatched pairs quarantined.</td></tr>';
 
   const w = s.wallets || {};
   document.getElementById('wallets-note').textContent = `Poly: ${(w.poly_funder || '--').slice(0,10)} | SX Safe: ${(w.sx_safe || '--').slice(0,10)}`;
