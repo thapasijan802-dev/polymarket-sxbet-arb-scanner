@@ -20,6 +20,9 @@ class CanonicalMarket(BaseModel):
     line: float | None = None
     outcome_side: str
     player_name: str = ""
+    market_family: str = ""
+    period_scope: str = "FULL_INCL_OT"
+    target_entity: str = ""
 
 
 class MatchedPair(BaseModel):
@@ -55,6 +58,9 @@ class MatchedPair(BaseModel):
     settlement_rule: str = Field(description="Verified matching settlement rule, e.g. 'full_match_incl_ot' or '90min_reg_time'")
     confidence: float = Field(ge=0.0, le=1.0)
     matched_at_ts: float
+    market_family: str = ""
+    period_scope: str = ""
+    verified_by: str = "deterministic"
 
 
 class OrderBookTick(BaseModel):

@@ -17,9 +17,19 @@ import websockets
 
 logger = logging.getLogger(__name__)
 
-# Polymarket CLOB batch limit per POST /books request
+# Polymarket CLOB batch limit per POST /books request & max assets per WS connection
 POLY_BOOKS_BATCH_SIZE = 500
 POLY_HEARTBEAT_INTERVAL_SEC = 10.0
+POLY_WS_MAX_ASSETS_PER_SOCKET = 400
+
+
+def shard_token_ids(token_ids: list[str], max_per_socket: int = POLY_WS_MAX_ASSETS_PER_SOCKET) -> list[list[str]]:
+    """Split ``token_ids`` deterministically into shards of at most ``max_per_socket`` tokens."""
+    unique = list(dict.fromkeys(tid for tid in token_ids if tid))
+    if not unique:
+        return []
+    size = max(1, int(max_per_socket))
+    return [unique[i : i + size] for i in range(0, len(unique), size)]
 
 
 @dataclass(slots=True)
@@ -363,6 +373,7 @@ class PolymarketClient:
         self._sports_tag_cache: list[int] = []
         self._sports_tag_cache_ts: float = 0.0
         self._public_search_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self.ws_sockets_open: int = 0
 
     def get_token_constraints(self, token_id: str) -> tuple[float, float]:
         """Return ``(min_order_size_shares, tick_size)`` for ``token_id`` (defaults ``(5.0, 0.01)``)."""
@@ -781,9 +792,10 @@ class PolymarketClient:
                 ladder.best_size = best_size
                 on_tick(asset_id, best_ask, best_size, now_ts)
 
-    async def stream_orderbooks(
+    async def _run_ws_shard(
         self,
-        get_token_ids: Callable[[], list[str]],
+        shard_idx: int,
+        get_shard_tokens: Callable[[], list[str]],
         on_tick: TickCallback,
         on_disconnect: Callable[[], None],
         on_resync: ResyncCallback,
@@ -791,12 +803,12 @@ class PolymarketClient:
         heartbeat_timeout_sec: float = 15.0,
         stop_event: asyncio.Event | None = None,
     ) -> None:
-        """Persistent WebSocket loop with 10s heartbeat, exponential backoff, and snapshot resync."""
+        """Persistent WebSocket worker for a single ``<= 400``-asset shard with hot subscribe/unsubscribe."""
         backoff = 1.0
         while not (stop_event and stop_event.is_set()):
-            token_ids = list(dict.fromkeys(tid for tid in get_token_ids() if tid))
-            if not token_ids:
-                await asyncio.sleep(2.0)
+            shard_tokens = list(dict.fromkeys(tid for tid in get_shard_tokens() if tid))
+            if not shard_tokens:
+                await asyncio.sleep(1.0)
                 continue
 
             try:
@@ -806,20 +818,20 @@ class PolymarketClient:
                     close_timeout=5.0,
                     max_size=16 * 1024 * 1024,
                 ) as ws:
-                    logger.info("Polymarket WS connected; resyncing %d tokens", len(token_ids))
-                    self.reset_local_books()
-                    await on_resync(token_ids)
+                    self.ws_sockets_open += 1
+                    logger.info("Polymarket WS shard #%d connected; resyncing %d tokens", shard_idx, len(shard_tokens))
+                    await on_resync(shard_tokens)
 
-                    # Subscribe after fresh snapshot is loaded
                     sub_msg = orjson.dumps(
                         {
-                            "assets_ids": token_ids,
+                            "assets_ids": shard_tokens,
                             "type": "market",
                             "custom_feature_enabled": True,
                         }
                     ).decode("utf-8")
                     await ws.send(sub_msg)
                     backoff = 1.0
+                    subscribed = set(shard_tokens)
 
                     async def _heartbeat_loop() -> None:
                         while True:
@@ -839,16 +851,22 @@ class PolymarketClient:
                                 continue
                             self._handle_ws_payload(parsed, now_ts, on_tick)
 
-                            # Detect if matcher added new token_ids requiring subscription refresh
-                            current_ids = set(get_token_ids())
-                            if not current_ids.issubset(set(token_ids)):
-                                new_ids = sorted(current_ids - set(token_ids))
+                            current_ids = set(get_shard_tokens())
+                            new_ids = sorted(current_ids - subscribed)
+                            removed_ids = sorted(subscribed - current_ids)
+                            if new_ids:
                                 await on_resync(new_ids)
                                 await ws.send(
                                     orjson.dumps({"operation": "subscribe", "assets_ids": new_ids}).decode("utf-8")
                                 )
-                                token_ids.extend(new_ids)
+                                subscribed.update(new_ids)
+                            if removed_ids:
+                                await ws.send(
+                                    orjson.dumps({"operation": "unsubscribe", "assets_ids": removed_ids}).decode("utf-8")
+                                )
+                                subscribed.difference_update(removed_ids)
                     finally:
+                        self.ws_sockets_open = max(0, self.ws_sockets_open - 1)
                         hb_task.cancel()
                         await asyncio.gather(hb_task, return_exceptions=True)
 
@@ -856,12 +874,92 @@ class PolymarketClient:
                 raise
             except Exception as exc:
                 logger.warning(
-                    "Polymarket WS disconnected (%s: %s); wiping quotes and backing off %.1fs",
+                    "Polymarket WS shard #%d disconnected (%s: %s); wiping shard books and backing off %.1fs",
+                    shard_idx,
                     type(exc).__name__,
                     exc,
                     backoff,
                 )
-                self.reset_local_books()
+                for tid in shard_tokens:
+                    self._books.pop(tid, None)
                 on_disconnect()
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 30.0)
+
+    async def stream_orderbooks(
+        self,
+        get_token_ids: Callable[[], list[str]],
+        on_tick: TickCallback,
+        on_disconnect: Callable[[], None],
+        on_resync: ResyncCallback,
+        *,
+        heartbeat_timeout_sec: float = 15.0,
+        max_assets_per_socket: int = POLY_WS_MAX_ASSETS_PER_SOCKET,
+        stop_event: asyncio.Event | None = None,
+    ) -> None:
+        """Manage sharded Polymarket WebSocket connections (<= 400 assets/socket) with hot-reload."""
+        self.reset_local_books()
+        shard_assignments: dict[int, list[str]] = {}
+        shard_tasks: dict[int, asyncio.Task[None]] = {}
+        assigned_set: set[str] = set()
+
+        def _sync_shards() -> None:
+            current_unique = list(dict.fromkeys(tid for tid in get_token_ids() if tid))
+            current_set = set(current_unique)
+            # Prune expired/removed tokens from existing shard assignments
+            for s_idx, lst in list(shard_assignments.items()):
+                kept = [tid for tid in lst if tid in current_set]
+                shard_assignments[s_idx] = kept
+            assigned_set.intersection_update(current_set)
+
+            # Assign newly discovered tokens into underfilled shards or create new shards
+            new_tokens = [tid for tid in current_unique if tid not in assigned_set]
+            for tid in new_tokens:
+                placed = False
+                for s_idx in sorted(shard_assignments):
+                    if len(shard_assignments[s_idx]) < max_assets_per_socket:
+                        shard_assignments[s_idx].append(tid)
+                        assigned_set.add(tid)
+                        placed = True
+                        break
+                if not placed:
+                    next_idx = (max(shard_assignments) + 1) if shard_assignments else 0
+                    shard_assignments[next_idx] = [tid]
+                    assigned_set.add(tid)
+
+            for s_idx, lst in list(shard_assignments.items()):
+                if lst and s_idx not in shard_tasks:
+                    shard_tasks[s_idx] = asyncio.create_task(
+                        self._run_ws_shard(
+                            s_idx,
+                            lambda idx=s_idx: shard_assignments.get(idx, []),
+                            on_tick,
+                            on_disconnect,
+                            on_resync,
+                            heartbeat_timeout_sec=heartbeat_timeout_sec,
+                            stop_event=stop_event,
+                        ),
+                        name=f"poly_ws_shard_{s_idx}",
+                    )
+
+        try:
+            while not (stop_event and stop_event.is_set()):
+                _sync_shards()
+                # Also surface any unexpected shard task failure cleanly
+                for s_idx, t in list(shard_tasks.items()):
+                    if t.done():
+                        shard_tasks.pop(s_idx, None)
+                if stop_event is not None:
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+                        break
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(2.0)
+        finally:
+            for t in shard_tasks.values():
+                t.cancel()
+            if shard_tasks:
+                await asyncio.gather(*shard_tasks.values(), return_exceptions=True)
+            self.ws_sockets_open = 0

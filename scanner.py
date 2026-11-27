@@ -16,7 +16,7 @@ import httpx
 
 from config import Settings
 from executor import TradeExecutor, size_micro_bankroll_trade
-from matcher import validate_matched_pair_fast
+from matcher import infer_market_family, infer_period_scope, validate_matched_pair_fast
 from math_engine import evaluate_arb_fast
 from models import ArbEvent, MatchedPair
 from venues.polymarket import PolymarketClient
@@ -166,6 +166,32 @@ class ArbScanner:
         self._poly_index = new_poly_idx
         self._sx_index = new_sx_idx
         self._verified_pair_cache = new_verified_cache
+
+    def prune_expired_pairs(self, now_ts: float | None = None) -> int:
+        """Drop settled/expired pairs past kickoff grace window so WS shards auto-unsubscribe."""
+        ts = now_ts if now_ts is not None else time.time()
+        post_track = float(self.settings.post_kickoff_track_sec)
+        expired_keys = [
+            mk for mk, pair in self._pairs.items() if (ts - pair.kickoff_ts) > post_track
+        ]
+        if not expired_keys:
+            return 0
+        for mk in expired_keys:
+            self._close_arb_window(mk, ts)
+            self._pairs.pop(mk, None)
+            self.LIVE_BOOK.pop(mk, None)
+            self._price_history.pop(mk, None)
+            self._verified_pair_cache.pop(mk, None)
+
+        new_poly_idx: dict[str, list[str]] = defaultdict(list)
+        new_sx_idx: dict[tuple[str, int], list[str]] = defaultdict(list)
+        for mk, pair in self._pairs.items():
+            new_poly_idx[pair.poly_token_id].append(mk)
+            new_sx_idx[(pair.sx_market_hash, pair.sx_side)].append(mk)
+        self._poly_index = new_poly_idx
+        self._sx_index = new_sx_idx
+        logger.info("Pruned %d expired pairs from hot memory (%d active remaining)", len(expired_keys), len(self._pairs))
+        return len(expired_keys)
 
     def get_poly_token_ids(self) -> list[str]:
         return list(self._poly_index.keys())
@@ -584,6 +610,10 @@ class ArbScanner:
         source_rows = live_rows if live_rows else quoted_rows
         source_rows.sort(key=lambda item: item[0])
         top3 = [row for _, row in source_rows[:3]]
+        family_counts: dict[str, int] = {}
+        for pair in self._pairs.values():
+            fam = infer_market_family(pair)
+            family_counts[fam] = family_counts.get(fam, 0) + 1
         return {
             "total_pairs": len(self._pairs),
             "live_two_sided_pairs": len(live_rows),
@@ -591,6 +621,10 @@ class ArbScanner:
             "ticks_evaluated": ticks_eval,
             "ticks_stale_skipped": ticks_stale,
             "top_spreads": top3,
+            "family_counts": family_counts,
+            "active_sports_count": int(getattr(self.sx_client, "active_sports_count", 0) or 0),
+            "active_leagues_count": int(getattr(self.sx_client, "active_leagues_count", 0) or 0),
+            "ws_sockets_open": int(getattr(self.poly_client, "ws_sockets_open", 0) or 0),
         }
 
     def _record_price_point(self, match_key: str, ts: float, p_poly: float, o_sx: float, eff_cost: float) -> None:
@@ -639,6 +673,8 @@ class ArbScanner:
 
         for mk, pair in self._pairs.items():
             poly_url, sx_url = build_venue_urls(pair)
+            fam = infer_market_family(pair)
+            pscope = infer_period_scope(pair)
             entry = self.LIVE_BOOK.get(mk)
             if not entry:
                 rows.append(
@@ -651,6 +687,9 @@ class ArbScanner:
                             "event_title": pair.event_title,
                             "kickoff_ts": pair.kickoff_ts,
                             "sx_market_type": pair.sx_market_type,
+                            "market_family": fam,
+                            "period_scope": pscope,
+                            "verified_by": pair.verified_by,
                             "poly_question": pair.poly_question,
                             "poly_outcome": pair.poly_outcome,
                             "poly_url": poly_url,
@@ -690,6 +729,9 @@ class ArbScanner:
                             "event_title": pair.event_title,
                             "kickoff_ts": pair.kickoff_ts,
                             "sx_market_type": pair.sx_market_type,
+                            "market_family": fam,
+                            "period_scope": pscope,
+                            "verified_by": pair.verified_by,
                             "poly_question": pair.poly_question,
                             "poly_outcome": pair.poly_outcome,
                             "poly_url": poly_url,
@@ -750,6 +792,9 @@ class ArbScanner:
                         "event_title": pair.event_title,
                         "kickoff_ts": pair.kickoff_ts,
                         "sx_market_type": pair.sx_market_type,
+                        "market_family": fam,
+                        "period_scope": pscope,
+                        "verified_by": pair.verified_by,
                         "poly_question": pair.poly_question,
                         "poly_outcome": pair.poly_outcome,
                         "poly_url": poly_url,
@@ -855,6 +900,15 @@ class ArbScanner:
             except Exception as exc:
                 logger.warning("Periodic REST quote refresh error: %s", exc)
 
+    async def _gc_loop(self, stop_event: asyncio.Event, interval_sec: float = 600.0) -> None:
+        """Periodic garbage collection of expired markets so WebSocket shards auto-unsubscribe."""
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
+                break
+            except asyncio.TimeoutError:
+                self.prune_expired_pairs()
+
     async def run(self, stop_event: asyncio.Event) -> None:
         """Run both venue WebSocket streams and background persistence workers concurrently."""
         poly_task = asyncio.create_task(
@@ -887,8 +941,9 @@ class ArbScanner:
             self._periodic_rest_refresh_loop(stop_event, interval_sec=15.0),
             name="rest_refresh_worker",
         )
+        gc_task = asyncio.create_task(self._gc_loop(stop_event, interval_sec=600.0), name="gc_worker")
 
         try:
-            await asyncio.gather(poly_task, sx_task, persist_task, tg_task, telemetry_task, rest_refresh_task)
+            await asyncio.gather(poly_task, sx_task, persist_task, tg_task, telemetry_task, rest_refresh_task, gc_task)
         finally:
             self.flush_open_arbs()

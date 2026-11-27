@@ -237,10 +237,17 @@ def _load_recent_executions_from_storage(settings: Settings, limit: int = 50) ->
 class DashboardState:
     """Shared read-only state provider for the FastAPI dashboard off the hot tick path."""
 
-    def __init__(self, settings: Settings, scanner: ArbScanner, executor: ArbExecutor) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        scanner: ArbScanner,
+        executor: ArbExecutor,
+        matcher: Any | None = None,
+    ) -> None:
         self.settings = settings
         self.scanner = scanner
         self.executor = executor
+        self.matcher = matcher
         self.balances: dict[str, float | None] = {"poly_usdc": None, "sx_usdc": None}
         self._last_balance_refresh: float = 0.0
         self.sx_wallet: str = ""
@@ -399,8 +406,26 @@ class DashboardState:
             1 for e in executions if e.get("mode") == "DRY_RUN" and e.get("status") in {"BOTH_FILLED", "BOTH_FILLED_RECOVERED"}
         )
 
+        now_ts = time.time()
+        family_counts: dict[str, int] = {}
+        for m in markets:
+            fam = str(m.get("market_family") or "MONEYLINE_2WAY")
+            family_counts[fam] = family_counts.get(fam, 0) + 1
+            ps = str(m.get("period_scope") or "")
+            if ps and ps not in {"FULL_INCL_OT", "FULL_REGULATION"}:
+                family_counts["PERIOD_SCOPE"] = family_counts.get("PERIOD_SCOPE", 0) + 1
+
+        sx_cli = getattr(self.scanner, "sx_client", None)
+        poly_cli = getattr(self.scanner, "poly_client", None)
+        active_sports_count = int(getattr(sx_cli, "active_sports_count", 0) or 0)
+        active_leagues_count = int(getattr(sx_cli, "active_leagues_count", 0) or 0)
+        ws_sockets_open = int(getattr(poly_cli, "ws_sockets_open", 0) or 0)
+        last_disc = float(getattr(self.matcher, "last_discovery_ts", 0.0) or LIVE_LOG_BUFFER.last_search_ts or 0.0)
+        interval_sec = float(min(max(self.settings.matcher_interval_sec, 1), 300))
+        next_disc_in = max(0, int(round(last_disc + interval_sec - now_ts))) if last_disc > 0 else None
+
         return {
-            "ts": time.time(),
+            "ts": now_ts,
             "status": {
                 "mode": "LIVE TRADING" if self.executor.is_live_active else "DRY RUN",
                 "dry_run": self.settings.dry_run,
@@ -415,7 +440,15 @@ class DashboardState:
                 "ticks_evaluated": snap_counts["ticks_evaluated"],
                 "ticks_stale_skipped": snap_counts["ticks_stale_skipped"],
                 "max_stake_per_leg_usd": self.settings.max_stake_per_leg_usd,
+                "active_sports_count": active_sports_count,
+                "active_leagues_count": active_leagues_count,
+                "tracked_pairs_count": len(self.scanner._pairs),
+                "ws_sockets_open": ws_sockets_open,
+                "last_discovery_ts": last_disc,
+                "next_discovery_in_sec": next_disc_in,
+                "family_counts": family_counts,
             },
+            "family_counts": family_counts,
             "markets": markets,
             "price_history": self.scanner.get_price_history_snapshot([str(m.get("match_key") or "") for m in markets[:100]]),
             "executions": executions,
@@ -514,6 +547,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .poly-legend-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; align-self: center; }
     .poly-legend-pct { font-size: 19px; font-weight: 800; }
     .chart-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
+    .family-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    button.fam-pill { background: #141c2c; border: 1px solid var(--border); color: var(--muted); border-radius: 999px; padding: 4px 10px; font-size: 11px; font-weight: 700; cursor: pointer; }
+    button.fam-pill:hover { border-color: var(--blue); color: var(--text); }
+    button.fam-pill.active { background: rgba(59,130,246,0.22); border-color: var(--blue); color: #fff; }
   </style>
 </head>
 <body>
@@ -525,6 +562,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <span id="ws-pill" class="pill">WS: --</span>
       <span id="bal-pill" class="pill mono">Poly: $-- | SX: $--</span>
       <span id="tick-pill" class="pill mono">Eval: 0 | Stale: 0</span>
+      <span id="disc-pill" class="pill mono">Sports: 0 | Leagues: 0 | Poly WS: 0</span>
     </div>
     <button id="kill-btn" class="kill" onclick="toggleKillSwitch()">ENGAGE KILL SWITCH</button>
   </div>
@@ -594,6 +632,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </select>
       </div>
     </div>
+    <div id="family-pill-bar" class="family-bar"></div>
     <table>
       <thead>
         <tr>
@@ -691,6 +730,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
 <script>
 let lastSnap = null;
+let selectedFamily = 'ALL';
+const FAMILY_PILLS = [
+  ['ALL', 'ALL'],
+  ['MONEYLINE_2WAY', 'MONEYLINE'],
+  ['BINARY_1X2_LEG', '1X2 BINARY'],
+  ['SPREAD_HALF', 'SPREAD .5'],
+  ['TOTAL_HALF', 'TOTAL .5'],
+  ['BTTS', 'BTTS'],
+  ['TEAM_TOTAL_HALF', 'TEAM TOTAL'],
+  ['PERIOD_SCOPE', 'PERIOD/SET/MAP'],
+  ['PLAYER_PROP_HALF', 'PROPS'],
+  ['BINARY_YES_NO_EVENT', 'YES/NO EVENT'],
+];
+function setFamilyFilter(fam) { selectedFamily = fam; renderLast(); }
 function fmtTs(ts) { return ts ? new Date(ts * 1000).toISOString().slice(5, 16).replace('T', ' ') : '--'; }
 function fmtUsd(v) { return (v === null || v === undefined) ? '--' : '$' + Number(v).toFixed(2); }
 
@@ -720,6 +773,19 @@ function render(s) {
 
   document.getElementById('bal-pill').textContent = `Poly: ${fmtUsd(st.poly_usdc)} | SX: ${fmtUsd(st.sx_usdc)}`;
   document.getElementById('tick-pill').textContent = `Eval: ${st.ticks_evaluated} | Stale: ${st.ticks_stale_skipped}`;
+  const discNext = st.next_discovery_in_sec != null ? `${st.next_discovery_in_sec}s` : '--';
+  document.getElementById('disc-pill').textContent = `Sports: ${st.active_sports_count || 0} | Leagues: ${st.active_leagues_count || 0} | Tracked: ${st.tracked_pairs_count ?? (s.markets || []).length} | Poly WS: ${st.ws_sockets_open || 0} | Next: ${discNext}`;
+
+  const fCounts = st.family_counts || s.family_counts || {};
+  const barEl = document.getElementById('family-pill-bar');
+  if (barEl) {
+    const totalMkts = (s.markets || []).length;
+    barEl.innerHTML = FAMILY_PILLS.map(([key, label]) => {
+      const cnt = key === 'ALL' ? totalMkts : (fCounts[key] || 0);
+      const cls = selectedFamily === key ? 'fam-pill active' : 'fam-pill';
+      return `<button class="${cls}" onclick="setFamilyFilter('${key}')">${label} (${cnt})</button>`;
+    }).join('');
+  }
 
   const kbtn = document.getElementById('kill-btn');
   kbtn.textContent = st.kill_switch_engaged ? 'RESET KILL SWITCH' : 'ENGAGE KILL SWITCH';
@@ -740,7 +806,15 @@ function render(s) {
   const limitVal = Number(document.getElementById('limit-select').value || 15);
   const rowsAll = (s.markets || []).filter(m => {
     if (sp && (m.sport || '').toLowerCase() !== sp) return false;
-    return !q || `${m.sport} ${m.league} ${m.event_title} ${m.poly_question}`.toLowerCase().includes(q);
+    if (selectedFamily && selectedFamily !== 'ALL') {
+      if (selectedFamily === 'PERIOD_SCOPE') {
+        const ps = m.period_scope || '';
+        if (!ps || ps === 'FULL_INCL_OT' || ps === 'FULL_REGULATION') return false;
+      } else if ((m.market_family || 'MONEYLINE_2WAY') !== selectedFamily) {
+        return false;
+      }
+    }
+    return !q || `${m.sport} ${m.league} ${m.event_title} ${m.poly_question} ${m.market_family || ''} ${m.period_scope || ''}`.toLowerCase().includes(q);
   });
   const rows = rowsAll.slice(0, limitVal);
   document.getElementById('markets-count').textContent = `Showing ${rows.length} of ${rowsAll.length} matched markets`;
@@ -754,9 +828,11 @@ function render(s) {
     const mCls = m.net_margin_pct > 0 ? 'pos' : 'neg';
     const elBadge = m.micro_eligible ? '<span class="badge b-ok">YES</span>' : `<span class="badge b-warn" title="${m.micro_reason}">NO</span>`;
     const frBadge = m.is_non_stale ? '<span class="badge b-ok">SYNC</span>' : `<span class="badge b-warn">SKEW ${m.skew_sec.toFixed(1)}s</span>`;
+    const famBadge = m.market_family ? `<span class="badge" style="background:#1c273d;color:#93c5fd;margin-left:4px;">${m.market_family}</span>` : '';
+    const scopeTxt = (m.period_scope && m.period_scope !== 'FULL_INCL_OT') ? ` <span style="color:var(--muted);font-size:10px;">[${m.period_scope}]</span>` : '';
     return `<tr class="mkt-row" onclick="openMarketChartModal('${m.match_key}')" title="Click row for live price chart | Click Poly/SX badge to open venue">
       <td><div>${m.event_title}</div><div style="color:var(--muted);font-size:11px;">${fmtTs(m.kickoff_ts)} UTC</div></td>
-      <td>${m.sport} / ${m.league || 'N/A'} (t=${m.sx_market_type})</td>
+      <td>${m.sport} / ${m.league || 'N/A'} (t=${m.sx_market_type})${famBadge}${scopeTxt}</td>
       <td class="mono"><a class="venue-link poly-link" href="${m.poly_url || 'https://polymarket.com'}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" title="Open this market on Polymarket">Poly &#8599;</a>${m.poly_outcome} @ ${m.poly_ask.toFixed(4)} (${m.poly_size.toFixed(1)}sh)</td>
       <td class="mono"><a class="venue-link sx-link" href="${m.sx_url || 'https://sx.bet'}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" title="Open this market on SX Bet">SX &#8599;</a>${m.sx_target_outcome_name} @ ${m.sx_odds.toFixed(4)} ($${m.sx_size.toFixed(2)})</td>
       <td class="mono">${m.eff_cost.toFixed(4)}</td>

@@ -74,11 +74,12 @@ async def _dashboard_loop(
     scanner: ArbScanner,
     executor: ArbExecutor,
     stop_event: asyncio.Event,
+    matcher: HybridMatcher | None = None,
 ) -> None:
     """Run local FastAPI dashboard on 127.0.0.1:8000 off the scanner hot path."""
     import uvicorn
 
-    state = DashboardState(settings, scanner, executor)
+    state = DashboardState(settings, scanner, executor, matcher=matcher)
     app = create_dashboard_app(state)
     config = uvicorn.Config(
         app,
@@ -200,7 +201,7 @@ async def run_engine(
             _matcher_loop(matcher, scanner, settings.matcher_interval_sec, stop_event),
         ]
         if enable_dashboard:
-            tasks.append(_dashboard_loop(settings, scanner, executor, stop_event))
+            tasks.append(_dashboard_loop(settings, scanner, executor, stop_event, matcher=matcher))
         await asyncio.gather(*tasks)
     finally:
         scanner.flush_open_arbs()

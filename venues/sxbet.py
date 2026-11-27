@@ -131,6 +131,9 @@ class SXBetClient:
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
         )
         self._versions: dict[str, str] = {}
+        self.active_leagues: list[dict[str, Any]] = []
+        self.active_sports_count: int = 0
+        self.active_leagues_count: int = 0
 
     async def close(self) -> None:
         if self._owns_client:
@@ -218,6 +221,23 @@ class SXBetClient:
 
         return markets
 
+    async def fetch_active_leagues(self) -> list[dict[str, Any]]:
+        """Fetch all active SX Bet sports & leagues from ``/leagues/active``."""
+        try:
+            resp = await self.http.get(f"{self.api_url}/leagues/active", headers=self._headers())
+            if resp.status_code != 200:
+                return self.active_leagues
+            body = orjson.loads(resp.content)
+            leagues = body.get("data") if isinstance(body, dict) else []
+            if isinstance(leagues, list):
+                self.active_leagues = [lg for lg in leagues if isinstance(lg, dict)]
+                self.active_leagues_count = len(self.active_leagues)
+                sport_ids = {int(lg["sportId"]) for lg in self.active_leagues if lg.get("sportId") is not None}
+                self.active_sports_count = len(sport_ids)
+        except Exception as exc:
+            logger.debug("SX Bet /leagues/active fetch skipped: %s", exc)
+        return self.active_leagues
+
     async def fetch_active_prematch_markets(
         self,
         *,
@@ -225,12 +245,17 @@ class SXBetClient:
         max_pages: int = 250,
         post_kickoff_track_sec: float = 14400.0,
     ) -> list[SXBetMarket]:
-        """Concurrently fetch active pre-match & in-play SX Bet markets across all 2-way & sports IDs (~5x faster)."""
+        """Concurrently fetch active pre-match & in-play SX Bet markets across all active leagues/sports."""
         now = now_ts if now_ts is not None else time.time()
-        # Fetch ALL active 2-way/binary SX Bet sports & markets (Basketball, Hockey, Baseball, Golf,
-        # Soccer, Tennis, MMA, Football, Esports, Novelty, Rugby Union/League, Boxing, Crypto, Cricket,
-        # Economics, Politics, Entertainment, Olympics, Athletics, AFL, InplayLIVE, Darts)
-        sport_ids = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 20, 21, 22, 26, 28, 30)
+        leagues = await self.fetch_active_leagues()
+        known_sids = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 20, 21, 22, 26, 28, 30}
+        for lg in leagues:
+            if lg.get("sportId") is not None:
+                try:
+                    known_sids.add(int(lg["sportId"]))
+                except (TypeError, ValueError):
+                    pass
+        sport_ids = tuple(sorted(known_sids))
         per_sport_cap = max(25, min(120, max_pages))
         batches = await asyncio.gather(
             *(
@@ -516,9 +541,10 @@ class SXBetClient:
                             if channel and isinstance(pub, dict) and isinstance(pub.get("data"), dict):
                                 self._handle_centrifugo_pub(str(channel), pub["data"], now_ts, on_tick)
 
-                        # Subscribe dynamically if matcher discovered new pairs
+                        # Subscribe dynamically if matcher discovered new pairs & unsubscribe expired ones
                         current_hashes = set(get_market_hashes())
                         new_hashes = sorted(current_hashes - subscribed)
+                        removed_hashes = sorted(subscribed - current_hashes)
                         if new_hashes:
                             asyncio.create_task(on_resync(new_hashes))
                             batch_new: list[str] = []
@@ -535,6 +561,20 @@ class SXBetClient:
                             if batch_new:
                                 await ws.send("\n".join(batch_new))
                             subscribed.update(new_hashes)
+                        if removed_hashes:
+                            batch_unsub: list[str] = []
+                            for mh in removed_hashes:
+                                cmd_id += 1
+                                channel = f"orderbook_v3:{mh}"
+                                batch_unsub.append(
+                                    orjson.dumps({"id": cmd_id, "unsubscribe": {"channel": channel}}).decode("utf-8")
+                                )
+                                if len(batch_unsub) >= 100:
+                                    await ws.send("\n".join(batch_unsub))
+                                    batch_unsub.clear()
+                            if batch_unsub:
+                                await ws.send("\n".join(batch_unsub))
+                            subscribed.difference_update(removed_hashes)
 
             except asyncio.CancelledError:
                 raise

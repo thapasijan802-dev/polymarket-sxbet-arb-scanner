@@ -169,7 +169,7 @@ _FUTURES_EXCL_KEYWORDS = (
     "finals winner", "make the playoffs", "season", "award",
     "exact score", "halftime result", "toss match", "most sixes", "top batter",
     "goalscorer", "anytime goal", "to score", "2+ goals", "3+ goals",
-    "both teams to score", "btts", "clean sheet", "shots on target",
+    "clean sheet", "shots on target",
     "red card", "yellow card", "corners", "bookings",
     "rebounds", "assists", "3-pointers", "passing yards", "rushing yards",
     "receiving yards", "touchdown", "strikeouts", "home run", "double-double", "triple-double",
@@ -229,12 +229,77 @@ def canonicalize_sport(raw_labels: list[str]) -> str:
     return "other"
 
 
+def is_strict_half_line(line: float | None) -> bool:
+    """Return True strictly for non-integer half-point lines (X.5); reject .0 integers & .25/.75 quarters."""
+    if line is None:
+        return False
+    scaled = line * 2.0
+    rounded = round(scaled)
+    return abs(scaled - rounded) <= 1e-6 and (abs(int(rounded)) % 2 == 1)
+
+
 def _is_half_or_binary_line(line: float | None) -> bool:
-    """Allow moneyline (None) or strictly half-goal lines (.5); reject whole (.0) and quarter (.25/.75) lines."""
+    """Allow moneyline (None) or strictly half-point lines (.5); reject whole (.0) and quarter (.25/.75) lines."""
     if line is None:
         return True
-    frac = abs(line) - int(abs(line))
-    return abs(frac - 0.5) < 1e-6
+    return is_strict_half_line(line)
+
+
+_FIRST_HALF_RE = re.compile(r"\b(?:1st\s+half|first\s+half|1h)\b", re.IGNORECASE)
+_SECOND_HALF_RE = re.compile(r"\b(?:2nd\s+half|second\s+half|2h)\b", re.IGNORECASE)
+_Q_PERIOD_RE = re.compile(r"\b(?:([1-4])(?:st|nd|rd|th)?\s+quarter|([1-4])q|q([1-4]))\b", re.IGNORECASE)
+_P_PERIOD_RE = re.compile(r"\b(?:([1-3])(?:st|nd|rd)?\s+period|([1-3])p|p([1-3]))\b", re.IGNORECASE)
+_SET_PERIOD_RE = re.compile(r"\b(?:set\s*([1-5])|([1-5])(?:st|nd|rd|th)\s+set)\b", re.IGNORECASE)
+_MAP_PERIOD_RE = re.compile(r"\bmap\s*([1-5])\b", re.IGNORECASE)
+_F5_RE = re.compile(r"\b(?:f5|first\s+5\s+innings|first\s+five)\b", re.IGNORECASE)
+
+
+def classify_period_scope(
+    text: str,
+    *,
+    sport: str = "",
+    market_type: int = 0,
+    is_1x2_binary: bool = False,
+) -> str:
+    """Classify settlement timeframe so ``FULL_REGULATION`` never crosses with ``FULL_INCL_OT`` or sub-periods."""
+    low = text.lower()
+    if _FIRST_HALF_RE.search(low):
+        return "FIRST_HALF"
+    if _SECOND_HALF_RE.search(low):
+        return "SECOND_HALF"
+    qm = _Q_PERIOD_RE.search(low)
+    if qm:
+        idx = next(g for g in qm.groups() if g)
+        return f"Q{idx}"
+    pm = _P_PERIOD_RE.search(low)
+    if pm:
+        idx = next(g for g in pm.groups() if g)
+        if sport in {"basketball", "american_football"}:
+            return f"Q{idx}"
+        return f"P{idx}"
+    sm = _SET_PERIOD_RE.search(low)
+    if sm:
+        idx = next(g for g in sm.groups() if g)
+        return f"SET_{idx}"
+    mm = _MAP_PERIOD_RE.search(low)
+    if mm:
+        return f"MAP_{mm.group(1)}"
+    if _F5_RE.search(low):
+        return "F5"
+
+    if any(k in low for k in ("to advance", "qualify", "incl. ot", "including overtime", "incl ot")):
+        return "FULL_INCL_OT"
+    if (
+        is_1x2_binary
+        or (sport == "soccer" and market_type in {1, 2})
+        or any(k in low for k in ("90 min", "regulation", "regular time", "60 min", "end in a draw", "3-way", "3 way", "btts", "both teams to score"))
+    ):
+        return "FULL_REGULATION"
+    if sport in _NATURALLY_TWO_WAY_SPORTS:
+        return "FULL_INCL_OT"
+    if sport == "soccer":
+        return "FULL_REGULATION"
+    return "FULL_INCL_OT"
 
 
 _SPREAD_TERM_RE = re.compile(r"([+-]\d+\.5)\b")
@@ -481,7 +546,9 @@ def _extract_player_prop_details(text: str) -> tuple[str, str]:
         ("strikeouts", "STRIKEOUTS"),
         ("home runs", "HOME_RUNS"),
         ("fantasy points", "FANTASY_POINTS"),
+        ("points + rebounds + assists", "PRA"),
         ("points o/u", "PLAYER_POINTS"),
+        ("points", "PLAYER_POINTS"),
     )
     detected_stat = ""
     for kw, st in stat_map:
@@ -493,7 +560,7 @@ def _extract_player_prop_details(text: str) -> tuple[str, str]:
         prefix, _, suffix = low.partition(":")
         pref_low = prefix.strip()
         if (
-            not re.search(r"\b(?:vs\.?|v\.?)\b|@", low)
+            not re.search(r"\b(?:vs\.?|v\.?)\b|@", pref_low)
             and not pref_low.startswith(
                 ("games total", "match total", "total", "set ", "map ", "1st ", "2nd ", "3rd ", "4th ", "spread", "handicap", "o/u")
             )
@@ -519,17 +586,49 @@ def _canonical_total_stat_type(sport: str, raw_text: str, sx_market_type: int = 
     return "TOTAL_POINTS"
 
 
+def _extract_poly_team_total_target(poly: PolymarketMarket) -> str:
+    """Return normalized team name if Polymarket question is a single-team O/U, else ``''``."""
+    if not _is_polymarket_team_total(poly.question, poly.group_item_title):
+        return ""
+    q_sfx = poly.question.split(":", 1)[1].strip() if ":" in poly.question else poly.group_item_title.strip()
+    team_part = re.split(r"\b(?:o/u|over/under|over|under|team total)\b", q_sfx, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+    return normalize_name(team_part)
+
+
 def parse_poly_canonical(poly: PolymarketMarket, *, outcome_idx: int = 0) -> CanonicalMarket:
-    """Parse a Polymarket binary market and selected leg into the strict canonical schema."""
+    """Parse a Polymarket binary market and selected leg into the strict canonical schema (all 8 families)."""
     sport = canonicalize_sport(poly.sport_tags + [poly.event_slug, poly.event_title])
     event_date_utc = datetime.fromtimestamp(poly.kickoff_ts, tz=timezone.utc).strftime("%Y-%m-%d")
     team_a, team_b = _split_event_teams(poly.event_title)
     kind, line = _classify_poly_kind_and_line(poly)
     out_raw = poly.outcomes[outcome_idx] if 0 <= outcome_idx < len(poly.outcomes) else ""
     out_low = out_raw.strip().lower()
+    poly_outs = [o.strip().lower() for o in poly.outcomes]
+    q_low = poly.question.lower()
 
+    # 1. Both Teams To Score (BTTS)
+    if poly_outs == ["yes", "no"] and ("both teams to score" in q_low or re.search(r"\bbtts\b", q_low)):
+        p_scope = classify_period_scope(poly.question, sport=sport, is_1x2_binary=True)
+        return CanonicalMarket(
+            sport=sport,
+            league=" ".join(poly.sport_tags[:2]),
+            event_date_utc=event_date_utc,
+            team_a=team_a,
+            team_b=team_b,
+            market_type="OTHER",
+            stat_type="BTTS",
+            line=None,
+            outcome_side="YES" if out_low == "yes" else "NO",
+            player_name="",
+            market_family="BTTS",
+            period_scope=p_scope,
+            target_entity="BTTS",
+        )
+
+    # 2. Player Props (Over/Under .5)
     prop_stat, prop_player = _extract_player_prop_details(poly.question)
     if prop_stat or _has_colon_subject_prop(poly.question):
+        p_scope = classify_period_scope(poly.question, sport=sport)
         m_type: Any = "PLAYER_PROP"
         s_type = prop_stat or "OTHER_PLAYER_PROP"
         if out_low == "over" or out_low.startswith("over "):
@@ -549,10 +648,15 @@ def parse_poly_canonical(poly: PolymarketMarket, *, outcome_idx: int = 0) -> Can
             line=line,
             outcome_side=o_side,
             player_name=prop_player,
+            market_family="PLAYER_PROP_HALF",
+            period_scope=p_scope,
+            target_entity=prop_player,
         )
 
+    # 3. Single-Team Totals vs Full Game Totals
     if kind == "total":
-        m_type = "GAME_TOTAL"
+        tt_target = _extract_poly_team_total_target(poly)
+        p_scope = classify_period_scope(f"{poly.question} {poly.group_item_title}", sport=sport, market_type=2 if sport == "soccer" else 28)
         s_type = _canonical_total_stat_type(sport, f"{poly.question} {poly.group_item_title}")
         if out_low == "over" or out_low.startswith("over "):
             o_side = "OVER"
@@ -560,26 +664,110 @@ def parse_poly_canonical(poly: PolymarketMarket, *, outcome_idx: int = 0) -> Can
             o_side = "UNDER"
         else:
             o_side = f"RAW:{out_low}"
-    elif kind == "spread":
+        return CanonicalMarket(
+            sport=sport,
+            league=" ".join(poly.sport_tags[:2]),
+            event_date_utc=event_date_utc,
+            team_a=team_a,
+            team_b=team_b,
+            market_type="GAME_TOTAL",
+            stat_type="TEAM_TOTAL" if tt_target else s_type,
+            line=line,
+            outcome_side=o_side,
+            player_name="",
+            market_family="TEAM_TOTAL_HALF" if tt_target else "TOTAL_HALF",
+            period_scope=p_scope,
+            target_entity=tt_target,
+        )
+
+    # 4. Spread / Handicap (.5)
+    if kind == "spread":
         m_type = "SPREAD"
-        q_low = poly.question.lower()
+        p_scope = classify_period_scope(poly.question, sport=sport)
         if sport == "tennis":
             s_type = "SET_HANDICAP" if ("set handicap" in q_low or "sets" in q_low) else "GAME_HANDICAP"
         elif sport == "esports":
             s_type = "MAP_HANDICAP"
         else:
             s_type = "SPREAD"
-        o_side = f"TEAM:{normalize_name(_SPREAD_TERM_RE.sub('', out_raw))}"
-    else:
-        m_type = "MONEYLINE"
-        poly_outs = [o.strip().lower() for o in poly.outcomes]
-        if poly_outs == ["yes", "no"]:
-            s_type = "DOUBLE_CHANCE_NOT"
-            o_side = f"YES:{normalize_name(poly.group_item_title or poly.question)}"
-        else:
-            s_type = "MATCH_WINNER"
-            o_side = f"TEAM:{normalize_name(out_raw)}"
+        t_clean = normalize_name(_SPREAD_TERM_RE.sub("", out_raw))
+        o_side = f"TEAM:{t_clean}"
+        return CanonicalMarket(
+            sport=sport,
+            league=" ".join(poly.sport_tags[:2]),
+            event_date_utc=event_date_utc,
+            team_a=team_a,
+            team_b=team_b,
+            market_type=m_type,
+            stat_type=s_type,
+            line=line,
+            outcome_side=o_side,
+            player_name="",
+            market_family="SPREAD_HALF",
+            period_scope=p_scope,
+            target_entity=t_clean,
+        )
 
+    # 5. Moneyline / Binary 1X2 / Generic Binary Event Yes-No
+    m_type = "MONEYLINE"
+    if poly_outs == ["yes", "no"]:
+        is_draw_q = ("draw" in q_low or "tie" in q_low) and ("end in a draw" in q_low or "end in a tie" in q_low or poly.group_item_title.strip().lower() == "draw")
+        if is_draw_q:
+            p_scope = classify_period_scope(poly.question, sport=sport, is_1x2_binary=True)
+            return CanonicalMarket(
+                sport=sport,
+                league=" ".join(poly.sport_tags[:2]),
+                event_date_utc=event_date_utc,
+                team_a=team_a,
+                team_b=team_b,
+                market_type="MONEYLINE",
+                stat_type="DOUBLE_CHANCE_NOT",
+                line=None,
+                outcome_side="YES:DRAW" if out_low == "yes" else "NO:DRAW",
+                player_name="",
+                market_family="BINARY_1X2_LEG",
+                period_scope=p_scope,
+                target_entity="DRAW",
+            )
+        is_win_q = "win" in q_low or "to beat" in q_low or sport == "soccer"
+        if is_win_q:
+            p_scope = classify_period_scope(poly.question, sport=sport, is_1x2_binary=True)
+            ent = normalize_name(poly.group_item_title or poly.question)
+            return CanonicalMarket(
+                sport=sport,
+                league=" ".join(poly.sport_tags[:2]),
+                event_date_utc=event_date_utc,
+                team_a=team_a,
+                team_b=team_b,
+                market_type="MONEYLINE",
+                stat_type="DOUBLE_CHANCE_NOT",
+                line=None,
+                outcome_side=f"YES:{ent}" if out_low == "yes" else f"NO:{ent}",
+                player_name="",
+                market_family="BINARY_1X2_LEG",
+                period_scope=p_scope,
+                target_entity=ent,
+            )
+        p_scope = classify_period_scope(poly.question, sport=sport)
+        ent = normalize_name(poly.question)
+        return CanonicalMarket(
+            sport=sport,
+            league=" ".join(poly.sport_tags[:2]),
+            event_date_utc=event_date_utc,
+            team_a=team_a,
+            team_b=team_b,
+            market_type="MONEYLINE",
+            stat_type="BINARY_YES_NO_EVENT",
+            line=None,
+            outcome_side="YES" if out_low == "yes" else "NO",
+            player_name="",
+            market_family="BINARY_YES_NO_EVENT",
+            period_scope=p_scope,
+            target_entity=ent,
+        )
+
+    p_scope = classify_period_scope(poly.question, sport=sport)
+    t_norm = normalize_name(out_raw)
     return CanonicalMarket(
         sport=sport,
         league=" ".join(poly.sport_tags[:2]),
@@ -587,15 +775,18 @@ def parse_poly_canonical(poly: PolymarketMarket, *, outcome_idx: int = 0) -> Can
         team_a=team_a,
         team_b=team_b,
         market_type=m_type,
-        stat_type=s_type,
-        line=line,
-        outcome_side=o_side,
+        stat_type="MATCH_WINNER",
+        line=None,
+        outcome_side=f"TEAM:{t_norm}",
         player_name="",
+        market_family="MONEYLINE_2WAY",
+        period_scope=p_scope,
+        target_entity=t_norm,
     )
 
 
 def parse_sx_canonical(sx: SXBetMarket, *, sx_side: int = 1) -> CanonicalMarket:
-    """Parse an SX Bet market and selected taker leg into the strict canonical schema."""
+    """Parse an SX Bet market and selected taker leg into the strict canonical schema (all 8 families)."""
     sport = canonicalize_sport([sx.sport_label, sx.league_label])
     event_date_utc = datetime.fromtimestamp(sx.kickoff_ts, tz=timezone.utc).strftime("%Y-%m-%d")
     team_a = normalize_name(sx.team_one_name)
@@ -605,13 +796,61 @@ def parse_sx_canonical(sx: SXBetMarket, *, sx_side: int = 1) -> CanonicalMarket:
     o2_low = sx.outcome_two_name.strip().lower()
     target_raw = sx.outcome_one_name if sx_side == 1 else sx.outcome_two_name
     target_low = target_raw.strip().lower()
+    both_out = f"{o1_low} {o2_low}"
 
+    # 1. BTTS
+    if "both teams to score" in both_out or re.search(r"\bbtts\b", both_out):
+        p_scope = classify_period_scope(both_out, sport=sport, market_type=sx.market_type, is_1x2_binary=True)
+        return CanonicalMarket(
+            sport=sport,
+            league=sx.league_label,
+            event_date_utc=event_date_utc,
+            team_a=team_a,
+            team_b=team_b,
+            market_type="OTHER",
+            stat_type="BTTS",
+            line=None,
+            outcome_side="NO" if target_low.endswith(" - no") or target_low == "no" else "YES",
+            player_name="",
+            market_family="BTTS",
+            period_scope=p_scope,
+            target_entity="BTTS",
+        )
+
+    # 2. Named Over/Under or Player Props (distinguish Team Total vs Player Prop cleanly)
     is_named_sx_ou = sx.line is not None and ("over" in o1_low or "under" in o1_low) and not o1_low.startswith(("over", "under"))
-    prop_stat, _ = _extract_player_prop_details(f"{sx.outcome_one_name} {sx.outcome_two_name}")
-    if sx.market_type in {995, 1196, 1200} or is_named_sx_ou or o1_low.endswith(" - yes") or prop_stat:
+    prop_stat, _ = _extract_player_prop_details(both_out)
+    p_scope = classify_period_scope(both_out, sport=sport, market_type=sx.market_type, is_1x2_binary=(sx.market_type == 1))
+
+    if is_named_sx_ou and not prop_stat and sx.market_type not in {995, 1196, 1200, 2400}:
+        subj_raw = re.split(r"\s+(?:over|under)\b", sx.outcome_one_name, maxsplit=1, flags=re.IGNORECASE)[0]
+        subj_norm = normalize_name(subj_raw)
+        if subj_norm and (
+            (team_a and _team_match_score(subj_norm, team_a) >= 0.85)
+            or (team_b and _team_match_score(subj_norm, team_b) >= 0.85)
+        ):
+            o_side = "OVER" if "over" in target_low else ("UNDER" if "under" in target_low else f"RAW:{target_low}")
+            return CanonicalMarket(
+                sport=sport,
+                league=sx.league_label,
+                event_date_utc=event_date_utc,
+                team_a=team_a,
+                team_b=team_b,
+                market_type="GAME_TOTAL",
+                stat_type="TEAM_TOTAL",
+                line=line,
+                outcome_side=o_side,
+                player_name="",
+                market_family="TEAM_TOTAL_HALF",
+                period_scope=p_scope,
+                target_entity=subj_norm,
+            )
+
+    if sx.market_type in {995, 1196, 1200, 2400} or is_named_sx_ou or prop_stat:
         player_raw = re.split(r"\s+(?:over|under|- yes|- no)\b", sx.outcome_one_name, maxsplit=1, flags=re.IGNORECASE)[0]
         s_type = prop_stat or f"SX_PROP_{sx.market_type}"
-        o_side = "OVER" if "over" in target_low else ("UNDER" if "under" in target_low else f"RAW:{target_low}")
+        o_side = "OVER" if "over" in target_low else ("UNDER" if "under" in target_low else ("YES" if target_low.endswith(" - yes") else ("NO" if target_low.endswith(" - no") else f"RAW:{target_low}")))
+        p_norm = normalize_name(player_raw)
         return CanonicalMarket(
             sport=sport,
             league=sx.league_label,
@@ -622,13 +861,37 @@ def parse_sx_canonical(sx: SXBetMarket, *, sx_side: int = 1) -> CanonicalMarket:
             stat_type=s_type,
             line=line,
             outcome_side=o_side,
-            player_name=normalize_name(player_raw),
+            player_name=p_norm,
+            market_family="PLAYER_PROP_HALF",
+            period_scope=p_scope,
+            target_entity=p_norm,
+        )
+
+    # 3. Generic Yes / No binary event (e.g., Overtime - Yes / Overtime - No)
+    if (o1_low.endswith(" - yes") and o2_low.endswith(" - no")) or (o1_low in {"yes", "no"} and o2_low in {"yes", "no"}):
+        ent = normalize_name(re.sub(r"\s*-\s*(?:yes|no)$", "", sx.outcome_one_name, flags=re.IGNORECASE))
+        return CanonicalMarket(
+            sport=sport,
+            league=sx.league_label,
+            event_date_utc=event_date_utc,
+            team_a=team_a,
+            team_b=team_b,
+            market_type="MONEYLINE",
+            stat_type="BINARY_YES_NO_EVENT",
+            line=None,
+            outcome_side="YES" if ("yes" in target_low) else "NO",
+            player_name="",
+            market_family="BINARY_YES_NO_EVENT",
+            period_scope=p_scope,
+            target_entity=ent,
         )
 
     if kind == "total":
         m_type: Any = "GAME_TOTAL"
-        s_type = _canonical_total_stat_type(sport, f"{sx.outcome_one_name} {sx.outcome_two_name}", sx.market_type)
+        s_type = _canonical_total_stat_type(sport, both_out, sx.market_type)
         o_side = "OVER" if "over" in target_low else ("UNDER" if "under" in target_low else f"RAW:{target_low}")
+        fam = "TOTAL_HALF"
+        t_ent = ""
     elif kind == "spread":
         m_type = "SPREAD"
         if sport == "tennis":
@@ -637,18 +900,27 @@ def parse_sx_canonical(sx: SXBetMarket, *, sx_side: int = 1) -> CanonicalMarket:
             s_type = "MAP_HANDICAP"
         else:
             s_type = "SPREAD"
-        o_side = f"TEAM:{normalize_name(_SPREAD_TERM_RE.sub('', target_raw))}"
+        t_ent = normalize_name(_SPREAD_TERM_RE.sub("", target_raw))
+        o_side = f"TEAM:{t_ent}"
+        fam = "SPREAD_HALF"
     else:
         m_type = "MONEYLINE"
         if o2_low.startswith("not ") or o1_low.startswith("not "):
             s_type = "DOUBLE_CHANCE_NOT"
+            fam = "BINARY_1X2_LEG"
             if target_low.startswith("not "):
-                o_side = f"NOT_TEAM:{normalize_name(target_low[4:])}"
+                base_clean = re.sub(r"\(.*?\)", "", target_low[4:]).strip()
+                t_ent = "DRAW" if base_clean in {"tie", "draw"} else normalize_name(base_clean)
+                o_side = f"NOT_TEAM:{t_ent}"
             else:
-                o_side = f"TEAM:{normalize_name(target_raw)}"
+                base_clean = target_low.strip()
+                t_ent = "DRAW" if base_clean in {"tie", "draw"} else normalize_name(target_raw)
+                o_side = f"TEAM:{t_ent}"
         else:
             s_type = "MATCH_WINNER"
-            o_side = f"TEAM:{normalize_name(target_raw)}"
+            fam = "MONEYLINE_2WAY"
+            t_ent = normalize_name(target_raw)
+            o_side = f"TEAM:{t_ent}"
 
     return CanonicalMarket(
         sport=sport,
@@ -661,6 +933,9 @@ def parse_sx_canonical(sx: SXBetMarket, *, sx_side: int = 1) -> CanonicalMarket:
         line=line,
         outcome_side=o_side,
         player_name="",
+        market_family=fam,
+        period_scope=p_scope,
+        target_entity=t_ent,
     )
 
 
@@ -700,6 +975,46 @@ def _is_polymarket_team_total(poly_question: str, group_item_title: str = "") ->
     return False
 
 
+def infer_market_family(pair: MatchedPair) -> str:
+    """Return canonical market_family string for a ``MatchedPair`` (compatible with legacy cached rows)."""
+    if pair.market_family:
+        return pair.market_family
+    q_low = pair.poly_question.lower()
+    o1_low = pair.sx_outcome_one.strip().lower()
+    o2_low = pair.sx_outcome_two.strip().lower()
+    p_out_low = pair.poly_outcome.strip().lower()
+    both = f"{q_low} {o1_low} {o2_low}"
+    if "both teams to score" in both or re.search(r"\bbtts\b", both):
+        return "BTTS"
+    prop_stat, _ = _extract_player_prop_details(f"{pair.poly_question} {pair.sx_outcome_one} {pair.sx_outcome_two}")
+    if pair.sx_market_type in {995, 1196, 1200, 2400} or prop_stat or _has_colon_subject_prop(pair.poly_question):
+        return "PLAYER_PROP_HALF"
+    if _is_polymarket_team_total(pair.poly_question):
+        return "TEAM_TOTAL_HALF"
+    if pair.sx_line is not None:
+        if o1_low.startswith(("over", "under")) or o2_low.startswith(("over", "under")) or p_out_low in {"over", "under"}:
+            return "TOTAL_HALF"
+        return "SPREAD_HALF"
+    if o1_low.startswith("not ") or o2_low.startswith("not "):
+        return "BINARY_1X2_LEG"
+    if p_out_low in {"yes", "no"}:
+        return "BINARY_YES_NO_EVENT"
+    return "MONEYLINE_2WAY"
+
+
+def infer_period_scope(pair: MatchedPair) -> str:
+    """Return canonical period_scope for a ``MatchedPair``."""
+    if pair.period_scope:
+        return pair.period_scope
+    is_1x2 = infer_market_family(pair) == "BINARY_1X2_LEG"
+    return classify_period_scope(
+        f"{pair.poly_question} {pair.sx_outcome_one} {pair.sx_outcome_two}",
+        sport=pair.sport,
+        market_type=pair.sx_market_type,
+        is_1x2_binary=is_1x2,
+    )
+
+
 def validate_matched_pair_fast(
     pair: MatchedPair,
     *,
@@ -721,28 +1036,42 @@ def validate_matched_pair_fast(
     o2_low = pair.sx_outcome_two.strip().lower()
     p_out_low = pair.poly_outcome.strip().lower()
     sx_t_low = pair.sx_target_outcome_name.strip().lower()
+    sx_text_raw = f"{o1_low} {o2_low}"
+    is_btts = ("both teams to score" in q_low or re.search(r"\bbtts\b", q_low)) and (
+        "both teams to score" in sx_text_raw or re.search(r"\bbtts\b", sx_text_raw)
+    )
+    is_poly_tt = _is_polymarket_team_total(pair.poly_question)
+    is_sx_tt = (
+        pair.sx_line is not None
+        and ("over" in o1_low or "under" in o1_low)
+        and not o1_low.startswith(("over", "under"))
+        and pair.sx_market_type not in {995, 1196, 1200, 2400}
+    )
 
-    if not allow_player_props:
+    if not allow_player_props and not (is_poly_tt and is_sx_tt):
         prop_stat, _ = _extract_player_prop_details(f"{pair.poly_question} {pair.sx_outcome_one} {pair.sx_outcome_two}")
         if (
-            pair.sx_market_type in {995, 1196, 1200}
+            pair.sx_market_type in {995, 1196, 1200, 2400}
             or prop_stat
             or _has_colon_subject_prop(pair.poly_question)
             or any(kw in q_low or kw in o1_low or kw in o2_low for kw in _PLAYER_PROP_KEYWORDS)
         ):
             return False, "Player props are disabled by strict matching policy"
 
-    if not allow_spreads:
-        is_spread = (
-            "spread" in q_low
-            or "handicap" in q_low
-            or bool(_SPREAD_TERM_RE.search(pair.poly_outcome))
-            or (pair.sx_line is not None and not o1_low.startswith(("over", "under")) and not o2_low.startswith(("over", "under")))
-        )
-        if is_spread:
+    is_spread = (
+        "spread" in q_low
+        or "handicap" in q_low
+        or bool(_SPREAD_TERM_RE.search(pair.poly_outcome))
+        or (pair.sx_line is not None and not ("over" in o1_low or "under" in o1_low) and not ("over" in o2_low or "under" in o2_low))
+    )
+    if is_spread:
+        if not allow_spreads:
             return False, "Spreads are disabled (restricted to 2-way Moneyline and Game Totals)"
+        if not is_strict_half_line(pair.sx_line):
+            return False, f"Whole/quarter spread line rejected ({pair.sx_line})"
+        if not validate_spread_complement(pair.poly_question, pair.poly_outcome, pair.sx_target_outcome_name):
+            return False, "Spread sides do not form opposite-sign complement"
 
-    sx_text_raw = f"{o1_low} {o2_low}"
     for term in _SUBPERIOD_TERMS:
         if (term in q_low) != (term in sx_text_raw):
             return False, f"Settlement scope mismatch on {term!r}"
@@ -757,8 +1086,23 @@ def validate_matched_pair_fast(
     if poly_sub != sx_sub:
         return False, "Gender/youth/reserve subgroup mismatch"
 
+    p_scope = classify_period_scope(pair.poly_question, sport=pair.sport, is_1x2_binary=(o1_low.startswith("not ") or o2_low.startswith("not ") or bool(is_btts)))
+    s_scope = classify_period_scope(sx_text_raw, sport=pair.sport, market_type=pair.sx_market_type, is_1x2_binary=(o1_low.startswith("not ") or o2_low.startswith("not ") or bool(is_btts)))
+    if p_scope != s_scope:
+        return False, f"period_scope mismatch ({p_scope} vs {s_scope})"
+
+    if is_btts:
+        p_yn = "YES" if p_out_low == "yes" else ("NO" if p_out_low == "no" else "")
+        s_yn = "NO" if (sx_t_low == "no" or sx_t_low.endswith(" - no")) else ("YES" if (sx_t_low == "yes" or sx_t_low.endswith(" - yes")) else "")
+        if {p_yn, s_yn} != {"YES", "NO"}:
+            return False, f"Non-opposing BTTS sides ({pair.poly_outcome} vs {pair.sx_target_outcome_name})"
+        return True, "OK"
+
+    if is_spread:
+        return True, "OK"
+
     is_poly_ou = p_out_low == "over" or p_out_low == "under" or p_out_low.startswith(("over ", "under "))
-    is_sx_ou = pair.sx_line is not None and (o1_low.startswith(("over", "under")) or o2_low.startswith(("over", "under")))
+    is_sx_ou = pair.sx_line is not None and ("over" in o1_low or "under" in o1_low or "over" in o2_low or "under" in o2_low)
 
     if is_poly_ou or is_sx_ou:
         if not (is_poly_ou and is_sx_ou) or pair.sx_line is None:
@@ -767,29 +1111,42 @@ def validate_matched_pair_fast(
         s_side = "OVER" if "over" in sx_t_low else ("UNDER" if "under" in sx_t_low else "")
         if {p_side, s_side} != {"OVER", "UNDER"}:
             return False, f"Non-opposing Over/Under sides ({pair.poly_outcome} vs {pair.sx_target_outcome_name})"
-        if not _is_half_or_binary_line(pair.sx_line):
+        if not is_strict_half_line(pair.sx_line):
             return False, f"Whole/quarter total line rejected ({pair.sx_line})"
         p_stat = _canonical_total_stat_type(pair.sport, pair.poly_question)
         s_stat = _canonical_total_stat_type(pair.sport, f"{pair.sx_outcome_one} {pair.sx_outcome_two}", pair.sx_market_type)
-        if p_stat != s_stat:
+        if p_stat != s_stat and not (is_poly_tt and is_sx_tt) and not (allow_player_props and prop_stat):
             return False, f"stat_type mismatch ({p_stat} vs {s_stat})"
         q_line_m = _OU_QUESTION_LINE_RE.search(pair.poly_question)
         if q_line_m is not None and abs(float(q_line_m.group(1)) - abs(pair.sx_line)) > 1e-6:
             return False, f"Numeric line mismatch ({q_line_m.group(1)} vs {pair.sx_line})"
-        if _is_polymarket_team_total(pair.poly_question):
+        if is_poly_tt and not is_sx_tt:
             return False, "Polymarket Team Total cannot pair with Game Total"
+        if is_sx_tt and not is_poly_tt:
+            return False, "SX Bet Team Total cannot pair with Game Total"
         return True, "OK"
 
     if pair.sx_line is not None and not allow_spreads:
         return False, f"Unexpected numeric line on moneyline ({pair.sx_line})"
 
-    # Moneyline verification
+    # Moneyline / Binary 1X2 / Binary Yes-No verification
     if o1_low.startswith("not ") or o2_low.startswith("not "):
         if p_out_low != "yes" or not sx_t_low.startswith("not "):
             return False, f"Invalid double-chance complement ({pair.poly_outcome} vs {pair.sx_target_outcome_name})"
         target_t = re.sub(r"\(.*?\)", "", sx_t_low[4:]).strip()
+        if target_t in {"tie", "draw"}:
+            if "draw" not in q_low and "tie" not in q_low:
+                return False, "Soccer Draw Yes/Not-Tie alignment mismatch"
+            return True, "OK"
         if not target_t or _team_match_score(pair.poly_question, target_t) < 0.7:
             return False, "Soccer Yes/Not team alignment mismatch"
+        return True, "OK"
+
+    if pair.market_family == "BINARY_YES_NO_EVENT" or (p_out_low in {"yes", "no"} and (sx_t_low.endswith(" - yes") or sx_t_low.endswith(" - no") or sx_t_low in {"yes", "no"})):
+        p_yn = "YES" if p_out_low == "yes" else "NO"
+        s_yn = "NO" if (sx_t_low == "no" or sx_t_low.endswith(" - no")) else "YES"
+        if {p_yn, s_yn} != {"YES", "NO"}:
+            return False, f"Non-opposing binary Yes/No sides ({pair.poly_outcome} vs {pair.sx_target_outcome_name})"
         return True, "OK"
 
     if p_out_low in {"yes", "no", "draw", "tie"} or sx_t_low in {"yes", "no", "draw", "tie"}:
@@ -834,7 +1191,9 @@ def validate_canonical_pair(
         if not allow_spreads:
             return False, "Spreads are disabled (restricted to 2-way Moneyline and Game Totals)"
 
-    if pc.market_type == "OTHER" or sc.market_type == "OTHER":
+    if (pc.market_type == "OTHER" or sc.market_type == "OTHER") and not (
+        pc.market_family == "BTTS" and sc.market_family == "BTTS"
+    ):
         return False, f"Unsupported canonical market_type ({pc.market_type} vs {sc.market_type})"
 
     # 1. Exact same sport and kickoff date within +-12h
@@ -857,24 +1216,53 @@ def validate_canonical_pair(
     if pc.stat_type != sc.stat_type:
         return False, f"stat_type mismatch ({pc.stat_type} vs {sc.stat_type})"
 
-    # 4. Exact same numeric line (when applicable)
-    if pc.market_type in {"GAME_TOTAL", "SPREAD"}:
-        if pc.line is None or sc.line is None or abs(pc.line - sc.line) > 1e-6:
+    if pc.market_type in {"GAME_TOTAL", "SPREAD"} or (pc.market_type == "PLAYER_PROP" and (pc.line is not None or sc.line is not None)):
+        if pc.line is None or sc.line is None or abs(abs(pc.line) - abs(sc.line)) > 1e-6:
             return False, f"Numeric line mismatch ({pc.line} vs {sc.line})"
-    if pc.market_type == "GAME_TOTAL" and _is_polymarket_team_total(poly.question, poly.group_item_title):
+        if not is_strict_half_line(pc.line) or not is_strict_half_line(sc.line):
+            return False, f"Non-half line rejected ({pc.line} / {sc.line})"
+    if pc.period_scope and sc.period_scope and pc.period_scope != sc.period_scope:
+        return False, f"period_scope mismatch ({pc.period_scope} vs {sc.period_scope})"
+    if pc.market_family == "TEAM_TOTAL_HALF" and sc.market_family != "TEAM_TOTAL_HALF":
         return False, "Polymarket Team Total cannot pair with Game Total"
+    if sc.market_family == "TEAM_TOTAL_HALF" and pc.market_family != "TEAM_TOTAL_HALF":
+        return False, "SX Bet Team Total cannot pair with Polymarket Game Total"
+    if pc.market_family and sc.market_family and pc.market_family != sc.market_family:
+        return False, f"market_family mismatch ({pc.market_family} vs {sc.market_family})"
+    if pc.market_family == "TEAM_TOTAL_HALF":
+        if not pc.target_entity or not sc.target_entity or _team_match_score(pc.target_entity, sc.target_entity) < 0.85:
+            return False, f"Team Total team mismatch ({pc.target_entity} vs {sc.target_entity})"
 
     # 5. Strictly opposing outcomes
-    if pc.market_type == "GAME_TOTAL" or (pc.market_type == "PLAYER_PROP" and pc.outcome_side in {"OVER", "UNDER"}):
+    if pc.market_family == "BTTS":
+        if {pc.outcome_side, sc.outcome_side} != {"YES", "NO"}:
+            return False, f"Non-opposing BTTS sides ({pc.outcome_side} vs {sc.outcome_side})"
+    elif pc.market_family == "BINARY_YES_NO_EVENT":
+        if {pc.outcome_side, sc.outcome_side} != {"YES", "NO"}:
+            return False, f"Non-opposing Binary Yes/No sides ({pc.outcome_side} vs {sc.outcome_side})"
+        if not pc.target_entity or not sc.target_entity or not (
+            sc.target_entity in pc.target_entity
+            or pc.target_entity in sc.target_entity
+            or _team_match_score(pc.target_entity, sc.target_entity) >= 0.7
+        ):
+            return False, f"Binary Yes/No proposition mismatch ({pc.target_entity} vs {sc.target_entity})"
+    elif pc.market_type == "GAME_TOTAL" or (pc.market_type == "PLAYER_PROP" and pc.outcome_side in {"OVER", "UNDER"}):
         if {pc.outcome_side, sc.outcome_side} != {"OVER", "UNDER"}:
             return False, f"Non-opposing Over/Under sides ({pc.outcome_side} vs {sc.outcome_side})"
+    elif pc.market_type == "SPREAD":
+        if not validate_spread_complement(poly.question, poly.outcomes[poly_idx], sx.outcome_one_name if sx_side == 1 else sx.outcome_two_name):
+            return False, "Spread sides do not form opposite-sign complement"
     elif pc.market_type == "MONEYLINE":
         if pc.stat_type == "DOUBLE_CHANCE_NOT":
-            if not (pc.outcome_side.startswith("YES:") and sc.outcome_side.startswith("NOT_TEAM:")):
-                return False, f"Invalid double-chance complement ({pc.outcome_side} vs {sc.outcome_side})"
-            target_t = sc.outcome_side.split(":", 1)[1]
-            if _team_match_score(poly.question, target_t) < 0.8:
-                return False, "Soccer Yes/Not team alignment mismatch"
+            if pc.target_entity == "DRAW" or sc.target_entity == "DRAW":
+                if not (pc.outcome_side == "YES:DRAW" and sc.outcome_side == "NOT_TEAM:DRAW"):
+                    return False, f"Invalid draw complement ({pc.outcome_side} vs {sc.outcome_side})"
+            else:
+                if not (pc.outcome_side.startswith("YES:") and sc.outcome_side.startswith("NOT_TEAM:")):
+                    return False, f"Invalid double-chance complement ({pc.outcome_side} vs {sc.outcome_side})"
+                target_t = sc.outcome_side.split(":", 1)[1]
+                if _team_match_score(poly.question, target_t) < 0.8:
+                    return False, "Soccer Yes/Not team alignment mismatch"
         else:
             p_raw = poly.outcomes[poly_idx]
             sx_t_raw = sx.outcome_one_name if sx_side == 1 else sx.outcome_two_name
@@ -943,18 +1331,41 @@ def deterministic_verify_pair(
 
     # Tight kickoff window required for deterministic promotion (30 min)
     within_30m = abs(poly.kickoff_ts - sx.kickoff_ts) <= 1800
+    if len(poly.outcomes) != 2 or len(poly.clob_token_ids) != 2:
+        return "AMBIGUOUS", None, 0.0, ""
+
+    pc0 = parse_poly_canonical(poly, outcome_idx=0)
+    sc1 = parse_sx_canonical(sx, sx_side=1)
 
     # 4. Pre-reject Soccer 3-way / DNB draw traps deterministically
-    if sport == "soccer" and poly_kind == "moneyline":
+    if (
+        sport == "soccer"
+        and poly_kind == "moneyline"
+        and pc0.market_family not in {"BTTS", "BINARY_YES_NO_EVENT"}
+        and sc1.market_family not in {"BTTS", "BINARY_YES_NO_EVENT"}
+    ):
         is_sx_not_dc = o2_low.startswith("not ") or o1_low.startswith("not ")
         if not is_sx_not_dc:
             return "REJECTED", None, 0.99, "Soccer moneyline SX market lacks explicit 'Not Team' 2-way coverage (DNB draw trap)"
         # Ensure Poly "Will X win" asks about the SAME team as SX's Double Chance base team
         poly_outs_low = [o.strip().lower() for o in poly.outcomes]
-        if poly_outs_low == ["yes", "no"] and sx.market_type == 1 and o2_low.startswith("not "):
+        if (
+            poly_outs_low == ["yes", "no"]
+            and sx.market_type == 1
+            and o2_low.startswith("not ")
+            and o1_low not in {"tie", "draw"}
+            and o2_low not in {"not tie", "not draw"}
+        ):
             target_team = sx.outcome_one_name
             other_team = sx.team_two_name if normalize_name(sx.team_one_name) == normalize_name(target_team) else sx.team_one_name
-            q_norm = normalize_name(poly.question)
+            g_clean = poly.group_item_title.strip()
+            win_subj_m = re.search(r"\bwill\s+(.+?)\s+(?:win|beat)\b", poly.question, re.IGNORECASE)
+            subj_raw = (
+                g_clean
+                if (g_clean and g_clean.lower() not in {"draw", "tie"})
+                else (win_subj_m.group(1) if win_subj_m else poly.question)
+            )
+            q_norm = normalize_name(subj_raw)
             target_score = _team_match_score(target_team, q_norm)
             other_score = _team_match_score(other_team, q_norm)
             if target_score < 0.8 or other_score >= target_score:
@@ -985,6 +1396,9 @@ def deterministic_verify_pair(
                     settlement_rule="90min_reg_time_team_vs_not_team_auto",
                     confidence=0.98,
                     matched_at_ts=time.time(),
+                    market_family="BINARY_1X2_LEG",
+                    period_scope="FULL_REGULATION",
+                    verified_by="deterministic",
                 )
                 canon_ok, canon_reason = validate_canonical_pair(
                     poly,
@@ -997,10 +1411,230 @@ def deterministic_verify_pair(
                 if not canon_ok:
                     return "REJECTED", None, 0.99, canon_reason
                 return "MATCHED", pair, 0.98, "Deterministic 2-way soccer Team vs Not Team match"
+        if poly_outs_low == ["yes", "no"] and (o1_low in {"tie", "draw"} and o2_low in {"not tie", "not draw"}) and ("draw" in poly_text_raw or "tie" in poly_text_raw):
+            if within_30m:
+                pair = MatchedPair(
+                    match_key=f"{poly.clob_token_ids[0]}:{sx.market_hash}:2",
+                    sport=sport,
+                    league=sx.league_label,
+                    event_title=f"{sx.team_one_name} vs {sx.team_two_name}",
+                    kickoff_ts=min(poly.kickoff_ts, sx.kickoff_ts),
+                    poly_event_id=poly.event_id,
+                    poly_market_id=poly.market_id,
+                    poly_condition_id=poly.condition_id,
+                    poly_question=poly.question,
+                    poly_outcome=poly.outcomes[0],
+                    poly_token_id=poly.clob_token_ids[0],
+                    poly_event_slug=poly.event_slug,
+                    sx_event_id=sx.event_id,
+                    sx_market_hash=sx.market_hash,
+                    sx_market_type=sx.market_type,
+                    sx_outcome_one=sx.outcome_one_name,
+                    sx_outcome_two=sx.outcome_two_name,
+                    sx_side=2,
+                    sx_target_outcome_name=sx.outcome_two_name,
+                    sx_line=sx.line,
+                    settlement_rule="90min_reg_time_draw_vs_not_tie_auto",
+                    confidence=0.98,
+                    matched_at_ts=time.time(),
+                    market_family="BINARY_1X2_LEG",
+                    period_scope="FULL_REGULATION",
+                    verified_by="deterministic",
+                )
+                canon_ok, canon_reason = validate_canonical_pair(poly, sx, poly_idx=0, sx_side=2, allow_player_props=allow_player_props, allow_spreads=allow_spreads)
+                if not canon_ok:
+                    return "REJECTED", None, 0.99, canon_reason
+                return "MATCHED", pair, 0.98, "Deterministic 2-way soccer Draw vs Not Tie match"
         return "AMBIGUOUS", None, 0.0, ""
 
-    if not within_30m or len(poly.outcomes) != 2 or len(poly.clob_token_ids) != 2:
+    if not within_30m:
         return "AMBIGUOUS", None, 0.0, ""
+
+    # 4b. BTTS (Both Teams To Score) deterministic binary match
+    if pc0.market_family == "BTTS" or sc1.market_family == "BTTS":
+        if pc0.market_family != sc1.market_family:
+            return "REJECTED", None, 0.99, "BTTS cannot pair against non-BTTS market"
+        for p_idx in (0, 1):
+            for sx_side_cand in (1, 2):
+                ok_c, _ = validate_canonical_pair(
+                    poly,
+                    sx,
+                    poly_idx=p_idx,
+                    sx_side=sx_side_cand,
+                    allow_player_props=allow_player_props,
+                    allow_spreads=allow_spreads,
+                )
+                if ok_c:
+                    sx_target = sx.outcome_one_name if sx_side_cand == 1 else sx.outcome_two_name
+                    pair = MatchedPair(
+                        match_key=f"{poly.clob_token_ids[p_idx]}:{sx.market_hash}:{sx_side_cand}",
+                        sport=sport,
+                        league=sx.league_label,
+                        event_title=f"{sx.team_one_name} vs {sx.team_two_name}",
+                        kickoff_ts=min(poly.kickoff_ts, sx.kickoff_ts),
+                        poly_event_id=poly.event_id,
+                        poly_market_id=poly.market_id,
+                        poly_condition_id=poly.condition_id,
+                        poly_question=poly.question,
+                        poly_outcome=poly.outcomes[p_idx],
+                        poly_token_id=poly.clob_token_ids[p_idx],
+                        poly_event_slug=poly.event_slug,
+                        sx_event_id=sx.event_id,
+                        sx_market_hash=sx.market_hash,
+                        sx_market_type=sx.market_type,
+                        sx_outcome_one=sx.outcome_one_name,
+                        sx_outcome_two=sx.outcome_two_name,
+                        sx_side=sx_side_cand,  # type: ignore[arg-type]
+                        sx_target_outcome_name=sx_target,
+                        sx_line=sx.line,
+                        settlement_rule=f"{pc0.period_scope}_btts_auto",
+                        confidence=0.98,
+                        matched_at_ts=time.time(),
+                        market_family="BTTS",
+                        period_scope=pc0.period_scope,
+                        verified_by="deterministic",
+                    )
+                    return "MATCHED", pair, 0.98, "Deterministic BTTS binary match"
+        return "REJECTED", None, 0.99, "BTTS outcomes do not form Yes/No complement"
+
+    # 4c. Player Prop Over/Under .5 deterministic match (only when enabled)
+    if pc0.market_family == "PLAYER_PROP_HALF" or sc1.market_family == "PLAYER_PROP_HALF":
+        if not allow_player_props:
+            return "REJECTED", None, 0.99, "Player props are disabled by strict matching policy"
+        for p_idx in (0, 1):
+            for sx_side_cand in (1, 2):
+                ok_c, _ = validate_canonical_pair(
+                    poly,
+                    sx,
+                    poly_idx=p_idx,
+                    sx_side=sx_side_cand,
+                    allow_player_props=True,
+                    allow_spreads=allow_spreads,
+                )
+                if ok_c:
+                    sx_target = sx.outcome_one_name if sx_side_cand == 1 else sx.outcome_two_name
+                    pair = MatchedPair(
+                        match_key=f"{poly.clob_token_ids[p_idx]}:{sx.market_hash}:{sx_side_cand}",
+                        sport=sport,
+                        league=sx.league_label,
+                        event_title=f"{sx.team_one_name} vs {sx.team_two_name}",
+                        kickoff_ts=min(poly.kickoff_ts, sx.kickoff_ts),
+                        poly_event_id=poly.event_id,
+                        poly_market_id=poly.market_id,
+                        poly_condition_id=poly.condition_id,
+                        poly_question=poly.question,
+                        poly_outcome=poly.outcomes[p_idx],
+                        poly_token_id=poly.clob_token_ids[p_idx],
+                        poly_event_slug=poly.event_slug,
+                        sx_event_id=sx.event_id,
+                        sx_market_hash=sx.market_hash,
+                        sx_market_type=sx.market_type,
+                        sx_outcome_one=sx.outcome_one_name,
+                        sx_outcome_two=sx.outcome_two_name,
+                        sx_side=sx_side_cand,  # type: ignore[arg-type]
+                        sx_target_outcome_name=sx_target,
+                        sx_line=sx.line,
+                        settlement_rule=f"player_prop_{pc0.stat_type}_{pc0.line}_auto",
+                        confidence=0.98,
+                        matched_at_ts=time.time(),
+                        market_family="PLAYER_PROP_HALF",
+                        period_scope=pc0.period_scope,
+                        verified_by="deterministic",
+                    )
+                    return "MATCHED", pair, 0.98, f"Deterministic player prop ({pc0.player_name} {pc0.stat_type} {pc0.line})"
+        return "REJECTED", None, 0.99, "Player prop stat/player/line/side mismatch"
+
+    # 4d. Team Total Over/Under .5 deterministic match
+    if pc0.market_family == "TEAM_TOTAL_HALF" or sc1.market_family == "TEAM_TOTAL_HALF":
+        if pc0.market_family != sc1.market_family:
+            return "REJECTED", None, 0.99, "Team Total cannot pair against Game Total"
+        for p_idx in (0, 1):
+            for sx_side_cand in (1, 2):
+                ok_c, _ = validate_canonical_pair(
+                    poly,
+                    sx,
+                    poly_idx=p_idx,
+                    sx_side=sx_side_cand,
+                    allow_player_props=allow_player_props,
+                    allow_spreads=allow_spreads,
+                )
+                if ok_c:
+                    sx_target = sx.outcome_one_name if sx_side_cand == 1 else sx.outcome_two_name
+                    pair = MatchedPair(
+                        match_key=f"{poly.clob_token_ids[p_idx]}:{sx.market_hash}:{sx_side_cand}",
+                        sport=sport,
+                        league=sx.league_label,
+                        event_title=f"{sx.team_one_name} vs {sx.team_two_name}",
+                        kickoff_ts=min(poly.kickoff_ts, sx.kickoff_ts),
+                        poly_event_id=poly.event_id,
+                        poly_market_id=poly.market_id,
+                        poly_condition_id=poly.condition_id,
+                        poly_question=poly.question,
+                        poly_outcome=poly.outcomes[p_idx],
+                        poly_token_id=poly.clob_token_ids[p_idx],
+                        poly_event_slug=poly.event_slug,
+                        sx_event_id=sx.event_id,
+                        sx_market_hash=sx.market_hash,
+                        sx_market_type=sx.market_type,
+                        sx_outcome_one=sx.outcome_one_name,
+                        sx_outcome_two=sx.outcome_two_name,
+                        sx_side=sx_side_cand,  # type: ignore[arg-type]
+                        sx_target_outcome_name=sx_target,
+                        sx_line=sx.line,
+                        settlement_rule=f"team_total_{pc0.target_entity}_{pc0.line}_auto",
+                        confidence=0.98,
+                        matched_at_ts=time.time(),
+                        market_family="TEAM_TOTAL_HALF",
+                        period_scope=pc0.period_scope,
+                        verified_by="deterministic",
+                    )
+                    return "MATCHED", pair, 0.98, f"Deterministic team total ({pc0.target_entity} {pc0.line})"
+        return "REJECTED", None, 0.99, "Team Total team/line/side mismatch"
+
+    # 4e. Generic mutually-exclusive Binary Yes/No event markets (e.g., Overtime Yes/No)
+    if pc0.market_family == "BINARY_YES_NO_EVENT" and sc1.market_family == "BINARY_YES_NO_EVENT":
+        for p_idx in (0, 1):
+            for sx_side_cand in (1, 2):
+                ok_c, _ = validate_canonical_pair(
+                    poly,
+                    sx,
+                    poly_idx=p_idx,
+                    sx_side=sx_side_cand,
+                    allow_player_props=allow_player_props,
+                    allow_spreads=allow_spreads,
+                )
+                if ok_c:
+                    sx_target = sx.outcome_one_name if sx_side_cand == 1 else sx.outcome_two_name
+                    pair = MatchedPair(
+                        match_key=f"{poly.clob_token_ids[p_idx]}:{sx.market_hash}:{sx_side_cand}",
+                        sport=sport,
+                        league=sx.league_label,
+                        event_title=f"{sx.team_one_name} vs {sx.team_two_name}",
+                        kickoff_ts=min(poly.kickoff_ts, sx.kickoff_ts),
+                        poly_event_id=poly.event_id,
+                        poly_market_id=poly.market_id,
+                        poly_condition_id=poly.condition_id,
+                        poly_question=poly.question,
+                        poly_outcome=poly.outcomes[p_idx],
+                        poly_token_id=poly.clob_token_ids[p_idx],
+                        poly_event_slug=poly.event_slug,
+                        sx_event_id=sx.event_id,
+                        sx_market_hash=sx.market_hash,
+                        sx_market_type=sx.market_type,
+                        sx_outcome_one=sx.outcome_one_name,
+                        sx_outcome_two=sx.outcome_two_name,
+                        sx_side=sx_side_cand,  # type: ignore[arg-type]
+                        sx_target_outcome_name=sx_target,
+                        sx_line=sx.line,
+                        settlement_rule=f"{pc0.period_scope}_binary_yes_no_auto",
+                        confidence=0.97,
+                        matched_at_ts=time.time(),
+                        market_family="BINARY_YES_NO_EVENT",
+                        period_scope=pc0.period_scope,
+                        verified_by="deterministic",
+                    )
+                    return "MATCHED", pair, 0.97, f"Deterministic binary Yes/No event ({sc1.target_entity})"
+        return "REJECTED", None, 0.99, "Binary Yes/No proposition or polarity mismatch"
 
     # 5. Half-point Totals (Over/Under .5) across all sports (strictly Game Total, NEVER Team Total)
     if poly_kind == "total" and _is_polymarket_team_total(poly.question, poly.group_item_title):
@@ -1052,6 +1686,9 @@ def deterministic_verify_pair(
                         settlement_rule=f"half_point_total_{poly_line}_auto",
                         confidence=0.98,
                         matched_at_ts=time.time(),
+                        market_family="TOTAL_HALF",
+                        period_scope=classify_period_scope(f"{poly.question} {sx.outcome_one_name}", sport=sport, market_type=sx.market_type),
+                        verified_by="deterministic",
                     )
                     canon_ok, canon_reason = validate_canonical_pair(
                         poly,
@@ -1084,7 +1721,7 @@ def deterministic_verify_pair(
                         s_same = _team_match_score(poly.outcomes[p_idx], sx_target)
                         other_sx = sx.outcome_two_name if sx_side_cand == 1 else sx.outcome_one_name
                         s_opp = _team_match_score(poly.outcomes[p_idx], other_sx)
-                        if s_opp >= 0.8 and s_same < 0.3:
+                        if s_opp >= 0.8 and s_same < s_opp:
                             pair = MatchedPair(
                                 match_key=f"{poly.clob_token_ids[p_idx]}:{sx.market_hash}:{sx_side_cand}",
                                 sport=sport,
@@ -1109,6 +1746,9 @@ def deterministic_verify_pair(
                                 settlement_rule=f"half_point_spread_{poly_line}_auto",
                                 confidence=0.98,
                                 matched_at_ts=time.time(),
+                                market_family="SPREAD_HALF",
+                                period_scope=classify_period_scope(f"{poly.question} {sx.outcome_one_name}", sport=sport, market_type=sx.market_type),
+                                verified_by="deterministic",
                             )
                             canon_ok, canon_reason = validate_canonical_pair(
                                 poly,
@@ -1171,6 +1811,9 @@ def deterministic_verify_pair(
                     settlement_rule="natural_2way_full_game_incl_ot_auto",
                     confidence=0.98,
                     matched_at_ts=time.time(),
+                    market_family="MONEYLINE_2WAY",
+                    period_scope=classify_period_scope(poly.question, sport=sport, market_type=sx.market_type),
+                    verified_by="deterministic",
                 )
                 canon_ok, canon_reason = validate_canonical_pair(
                     poly,
@@ -1219,6 +1862,8 @@ def _is_poly_market_eligible(
     m: PolymarketMarket,
     now_ts: float,
     post_kickoff_track_sec: float = 14400.0,
+    *,
+    allow_player_props: bool = False,
 ) -> bool:
     if (now_ts - m.kickoff_ts) > post_kickoff_track_sec:
         return False
@@ -1229,11 +1874,12 @@ def _is_poly_market_eligible(
     title_low = m.event_title.lower()
     if any(kw in q_low or kw in title_low for kw in _FUTURES_EXCL_KEYWORDS):
         return False
-    # Exclude explicit draw markets (e.g. "Will Arsenal vs Chelsea end in a draw?")
-    if "draw" in q_low and ("end in a draw" in q_low or "tie" in q_low or m.group_item_title.lower() == "draw"):
+    # Exclude explicit draw markets ONLY if not strictly 2-outcome Yes/No binary leg
+    poly_outs_low = [o.strip().lower() for o in m.outcomes]
+    if "draw" in q_low and poly_outs_low != ["yes", "no"] and ("end in a draw" in q_low or "tie" in q_low or m.group_item_title.lower() == "draw"):
         return False
-    # Exclude player proposition O/U markets (receptions, receiving yards, passing attempts, etc.)
-    if _has_colon_subject_prop(m.question):
+    # Exclude player proposition O/U markets unless explicitly enabled
+    if not allow_player_props and _has_colon_subject_prop(m.question):
         return False
     # Exclude whole-number spread/total lines where push can occur
     if _WHOLE_LINE_EXCL_RE.search(q_low):
@@ -1245,6 +1891,8 @@ def _is_sx_market_eligible(
     m: SXBetMarket,
     now_ts: float,
     post_kickoff_track_sec: float = 14400.0,
+    *,
+    allow_player_props: bool = False,
 ) -> bool:
     if (now_ts - m.kickoff_ts) > post_kickoff_track_sec:
         return False
@@ -1252,19 +1900,27 @@ def _is_sx_market_eligible(
         return False
     if not _is_half_or_binary_line(m.line):
         return False
-    # Exclude all player/team proposition markets (t=995 Yes/No, t=1196/1200 Player O/U, or named Over/Under)
-    if m.market_type in {995, 1196, 1200}:
-        return False
-    # Exclude pure "Draw" or "Tie / Not tie" or player-prop markets
     o1 = m.outcome_one_name.strip().lower()
     o2 = m.outcome_two_name.strip().lower()
-    if any(kw in o1 or kw in o2 for kw in _PLAYER_PROP_KEYWORDS):
+    if m.market_type in {995, 1196, 1200} and not allow_player_props:
         return False
+    if not allow_player_props and any(kw in o1 or kw in o2 for kw in _PLAYER_PROP_KEYWORDS):
+        return False
+    # Named Over/Under: allow if it matches a team in the fixture (TEAM_TOTAL_HALF) OR allow_player_props=True
     if m.line is not None and ("over" in o1 or "under" in o1) and not o1.startswith(("over", "under")):
-        return False
-    if o1 in {"draw", "tie"} or o2 in {"draw", "tie", "not tie"}:
-        return False
-    if o1.endswith(" - yes") or o2.endswith(" - no"):
+        subj_raw = re.split(r"\s+(?:over|under)\b", m.outcome_one_name, maxsplit=1, flags=re.IGNORECASE)[0]
+        subj_norm = normalize_name(subj_raw)
+        is_team_total = bool(
+            subj_norm
+            and (
+                (m.team_one_name and _team_match_score(subj_norm, m.team_one_name) >= 0.85)
+                or (m.team_two_name and _team_match_score(subj_norm, m.team_two_name) >= 0.85)
+            )
+        )
+        if not is_team_total and not allow_player_props:
+            return False
+    # Exclude unhedged draw traps ("Draw" / "Tie" lacking explicit "Not ..." complement)
+    if (o1 in {"draw", "tie"} or o2 == "tie") and not o2.startswith("not ") and not o1.startswith("not "):
         return False
     return True
 
@@ -1472,6 +2128,7 @@ class HybridMatcher:
         self._sleeper = sleeper
         self._active_gemini_model: str = settings.gemini_model
         self._gemini_cooldown_until: float = 0.0
+        self.last_discovery_ts: float = 0.0
 
     async def load_active_pairs(self, now_ts: float | None = None) -> list[MatchedPair]:
         """Load active pre-match & in-play pairs from SQLite (and fall back to JSON if DB empty)."""
@@ -1711,7 +2368,12 @@ class HybridMatcher:
 
         sx_buckets: dict[tuple[str, int], list[SXBetMarket]] = defaultdict(list)
         for sx in sx_markets:
-            if not _is_sx_market_eligible(sx, now, post_kickoff_track_sec=post_track):
+            if not _is_sx_market_eligible(
+                sx,
+                now,
+                post_kickoff_track_sec=post_track,
+                allow_player_props=self.settings.enable_player_props,
+            ):
                 continue
             sport = canonicalize_sport([sx.sport_label, sx.league_label])
             b = int(sx.kickoff_ts // bucket_sec)
@@ -1719,14 +2381,19 @@ class HybridMatcher:
 
         candidates: list[tuple[PolymarketMarket, SXBetMarket, str]] = []
         for poly in poly_markets:
-            if not _is_poly_market_eligible(poly, now, post_kickoff_track_sec=post_track):
+            if not _is_poly_market_eligible(
+                poly,
+                now,
+                post_kickoff_track_sec=post_track,
+                allow_player_props=self.settings.enable_player_props,
+            ):
                 continue
             sport = canonicalize_sport(poly.sport_tags + [poly.event_slug, poly.event_title])
             b = int(poly.kickoff_ts // bucket_sec)
 
-            # Search current and adjacent buckets (±1 hour)
+            # Search buckets within ±2 hours (7200s)
             nearby_sx: list[SXBetMarket] = []
-            for offset in (-1, 0, 1):
+            for offset in (-2, -1, 0, 1, 2):
                 nearby_sx.extend(sx_buckets.get((sport, b + offset), []))
                 if sport == "other":
                     # If Polymarket lacked tags, still check all sports in same time window
@@ -1738,7 +2405,7 @@ class HybridMatcher:
             if poly_kind == "spread" and not self.settings.enable_spreads:
                 continue
             for sx in nearby_sx:
-                if abs(poly.kickoff_ts - sx.kickoff_ts) > bucket_sec:
+                if abs(poly.kickoff_ts - sx.kickoff_ts) > max(bucket_sec * 2, 7200):
                     continue
                 sx_kind, sx_line = _classify_sx_kind_and_line(sx)
                 if poly_kind != sx_kind:
@@ -1773,6 +2440,7 @@ class HybridMatcher:
     ) -> list[MatchedPair]:
         """Execute one full discovery + matching cycle and return all active verified pairs."""
         now_ts = time.time()
+        self.last_discovery_ts = now_ts
         await init_sqlite_db(self.settings.sqlite_db_path)
 
         poly_markets, sx_markets = await asyncio.gather(
@@ -2019,6 +2687,9 @@ class HybridMatcher:
                         settlement_rule=verdict.settlement_rule_summary,
                         confidence=verdict.confidence,
                         matched_at_ts=time.time(),
+                        market_family=parse_poly_canonical(poly, outcome_idx=idx).market_family,
+                        period_scope=parse_poly_canonical(poly, outcome_idx=idx).period_scope,
+                        verified_by="gemini",
                     )
                     logger.info(
                         "Promoted pair [%.2f]: %s | Poly='%s' <-> SX='%s' (%s)",
