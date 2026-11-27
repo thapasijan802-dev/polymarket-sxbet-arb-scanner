@@ -139,6 +139,8 @@ class ArbScanner:
 
         new_verified_cache: dict[str, tuple[bool, str]] = {}
         for mk, pair in new_pairs.items():
+            if mk in self._quarantined_pairs:
+                continue
             new_poly_idx[pair.poly_token_id].append(mk)
             new_sx_idx[(pair.sx_market_hash, pair.sx_side)].append(mk)
             new_verified_cache[mk] = validate_matched_pair_fast(
@@ -156,17 +158,39 @@ class ArbScanner:
                     "sx_ts": 0.0,
                 }
 
-        # Remove expired/dropped keys
+        active_pairs = {mk: p for mk, p in new_pairs.items() if mk not in self._quarantined_pairs}
+        # Remove expired/dropped/quarantined keys
         for stale_mk in list(self.LIVE_BOOK):
-            if stale_mk not in new_pairs:
+            if stale_mk not in active_pairs:
                 self._close_arb_window(stale_mk, time.time())
                 self.LIVE_BOOK.pop(stale_mk, None)
                 self._price_history.pop(stale_mk, None)
 
-        self._pairs = new_pairs
+        self._pairs = active_pairs
         self._poly_index = new_poly_idx
         self._sx_index = new_sx_idx
         self._verified_pair_cache = new_verified_cache
+
+    def _evict_quarantined_pair(self, match_key: str, now_ts: float | None = None) -> None:
+        """Immediately remove a quarantined pair from RAM orderbooks and hot tick indexes."""
+        ts = now_ts if now_ts is not None else time.time()
+        self._close_arb_window(match_key, ts)
+        pair = self._pairs.pop(match_key, None)
+        self.LIVE_BOOK.pop(match_key, None)
+        self._price_history.pop(match_key, None)
+        self._verified_pair_cache.pop(match_key, None)
+        if pair is not None:
+            p_list = self._poly_index.get(pair.poly_token_id)
+            if p_list and match_key in p_list:
+                p_list[:] = [mk for mk in p_list if mk != match_key]
+                if not p_list:
+                    self._poly_index.pop(pair.poly_token_id, None)
+            s_key = (pair.sx_market_hash, pair.sx_side)
+            s_list = self._sx_index.get(s_key)
+            if s_list and match_key in s_list:
+                s_list[:] = [mk for mk in s_list if mk != match_key]
+                if not s_list:
+                    self._sx_index.pop(s_key, None)
 
     def prune_expired_pairs(self, now_ts: float | None = None) -> int:
         """Drop settled/expired pairs past kickoff grace window so WS shards auto-unsubscribe."""
@@ -288,6 +312,8 @@ class ArbScanner:
 
     def evaluate_arb(self, match_key: str, now_ts: float | None = None) -> bool:
         """Pure in-memory hot-path evaluation with stale-data, pre-match, and lifespan tracking."""
+        if match_key in self._quarantined_pairs:
+            return False
         ts = now_ts if now_ts is not None else time.time()
         entry = self.LIVE_BOOK.get(match_key)
         pair = self._pairs.get(match_key)
@@ -346,6 +372,7 @@ class ArbScanner:
 
         # Suspicious-margin circuit breaker (> MAX_NET_MARGIN, e.g. 8% -> likely mismatched market)
         if self.settings.max_net_margin > 0.0 and res.net_margin > self.settings.max_net_margin + 1e-9:
+            already_q = match_key in self._quarantined_pairs
             q_reason = f"Suspicious net margin {res.net_margin*100:.2f}% > {self.settings.max_net_margin*100:.2f}%"
             self._quarantined_pairs[match_key] = {
                 "match_key": match_key,
@@ -362,24 +389,25 @@ class ArbScanner:
                 "net_margin_pct": res.net_margin * 100.0,
                 "ts": ts,
             }
-            logger.critical("QUARANTINE_SUSPICIOUS_MARGIN | %s | %s", pair.event_title, q_reason)
-            self._close_arb_window(match_key, ts)
-            if self.executor is not None:
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    loop = None
-                if loop is not None:
-                    loop.create_task(
-                        self.executor.on_arb_signal(
-                            pair,
-                            res,
-                            p_poly=p_poly,
-                            poly_size_shares=poly_size,
-                            o_sx=o_sx,
-                            sx_size_usd=sx_size,
+            self._evict_quarantined_pair(match_key, ts)
+            if not already_q:
+                logger.critical("QUARANTINE_SUSPICIOUS_MARGIN | %s | %s", pair.event_title, q_reason)
+                if self.executor is not None:
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        loop = None
+                    if loop is not None:
+                        loop.create_task(
+                            self.executor.on_arb_signal(
+                                pair,
+                                res,
+                                p_poly=p_poly,
+                                poly_size_shares=poly_size,
+                                o_sx=o_sx,
+                                sx_size_usd=sx_size,
+                            )
                         )
-                    )
             return False
 
         # Ultra-fast O(1) RAM identity check (~0.1us cached) before opening arb or triggering orders
@@ -392,7 +420,7 @@ class ArbScanner:
             )
             self._verified_pair_cache[match_key] = cached_ok
         if not cached_ok[0]:
-            logger.warning("HOT_PATH_PAIR_REJECTED | %s | %s", pair.event_title, cached_ok[1])
+            already_q = match_key in self._quarantined_pairs
             self._quarantined_pairs[match_key] = {
                 "match_key": match_key,
                 "event_title": pair.event_title,
@@ -408,21 +436,23 @@ class ArbScanner:
                 "net_margin_pct": res.net_margin * 100.0,
                 "ts": ts,
             }
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            if loop is not None:
-                loop.create_task(
-                    quarantine_pair_in_db(
-                        self.settings.sqlite_db_path,
-                        pair,
-                        status="ABORT_INVARIANT_MISMATCH",
-                        reason=cached_ok[1],
-                        now_ts=ts,
+            self._evict_quarantined_pair(match_key, ts)
+            if not already_q:
+                logger.warning("HOT_PATH_PAIR_REJECTED | %s | %s", pair.event_title, cached_ok[1])
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+                if loop is not None:
+                    loop.create_task(
+                        quarantine_pair_in_db(
+                            self.settings.sqlite_db_path,
+                            pair,
+                            status="ABORT_INVARIANT_MISMATCH",
+                            reason=cached_ok[1],
+                            now_ts=ts,
+                        )
                     )
-                )
-            self._close_arb_window(match_key, ts)
             return False
 
         win = self._active_arbs.get(match_key)

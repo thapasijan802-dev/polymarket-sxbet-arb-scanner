@@ -294,6 +294,7 @@ class ArbExecutor:
         self._cached_balances_ts: float = 0.0
         self._dedup_locks: dict[str, float] = {}
         self._dedup_hydrated: bool = False
+        self._quarantined_keys: set[str] = set()
         self._pair_verify_cache: dict[tuple[Any, ...], tuple[bool, str]] = {}
 
     @staticmethod
@@ -1007,10 +1008,14 @@ class ArbExecutor:
         sx_size_usd: float,
     ) -> ExecutionRecord | None:
         """Handle an arbitrage trigger in either DRY_RUN simulation or gated LIVE mode."""
+        if pair.match_key in self._quarantined_keys:
+            return None
         if self._in_flight >= self.settings.max_concurrent_live_trades:
             return None
 
         async with self._exec_lock:
+            if pair.match_key in self._quarantined_keys:
+                return None
             if self._in_flight >= self.settings.max_concurrent_live_trades:
                 return None
             self._in_flight += 1
@@ -1061,6 +1066,7 @@ class ArbExecutor:
 
         t_v0 = time.perf_counter()
         if self.settings.max_net_margin > 0.0 and res.net_margin > self.settings.max_net_margin + 1e-9:
+            self._quarantined_keys.add(pair.match_key)
             q_reason = f"Suspicious net margin {res.net_margin*100:.2f}% > {self.settings.max_net_margin*100:.2f}% ceiling"
             logger.critical("QUARANTINE_SUSPICIOUS_MARGIN | %s | %s", pair.event_title, q_reason)
             await quarantine_pair_in_db(
@@ -1097,6 +1103,7 @@ class ArbExecutor:
             quarantine_status = "QUARANTINE_SUSPICIOUS_MARGIN" if is_suspect else "ABORT_INVARIANT_MISMATCH"
             rec_status = "QUARANTINE_SUSPICIOUS_MARGIN" if is_suspect else "PREFLIGHT_ABORT_SAFE"
             if is_inv_fail or is_suspect:
+                self._quarantined_keys.add(pair.match_key)
                 await quarantine_pair_in_db(
                     self.settings.sqlite_db_path,
                     pair,
@@ -1791,9 +1798,11 @@ class ArbExecutor:
                 total_ms = (time.perf_counter() - t0) * 1000.0
                 if pre_reason.startswith("QUARANTINE_SUSPICIOUS_MARGIN"):
                     st_pre = "QUARANTINE_SUSPICIOUS_MARGIN"
+                    self._quarantined_keys.add(pair.match_key)
                     await quarantine_pair_in_db(self.settings.sqlite_db_path, pair, status=st_pre, reason=pre_reason)
                 elif pre_reason.startswith("ABORT_INVARIANT_MISMATCH"):
                     st_pre = "ABORT_INVARIANT_MISMATCH"
+                    self._quarantined_keys.add(pair.match_key)
                     await quarantine_pair_in_db(self.settings.sqlite_db_path, pair, status=st_pre, reason=pre_reason)
                 else:
                     st_pre = "PREFLIGHT_ABORT_SAFE"

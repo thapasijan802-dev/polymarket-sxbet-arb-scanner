@@ -2362,22 +2362,28 @@ class HybridMatcher:
                 (pair_id, poly_market_id, sx_market_hash, status, confidence, reason, now_ts),
             )
             if matched_pair is not None:
-                await db.execute(
-                    """
-                    INSERT OR REPLACE INTO matched_pairs
-                    (match_key, poly_token_id, sx_market_hash, sx_side, payload_json, kickoff_ts, matched_at_ts)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        matched_pair.match_key,
-                        matched_pair.poly_token_id,
-                        matched_pair.sx_market_hash,
-                        matched_pair.sx_side,
-                        matched_pair.model_dump_json(),
-                        matched_pair.kickoff_ts,
-                        now_ts,
-                    ),
-                )
+                async with db.execute(
+                    "SELECT 1 FROM quarantined_pairs WHERE match_key = ?",
+                    (matched_pair.match_key,),
+                ) as qchk:
+                    is_q = await qchk.fetchone()
+                if is_q is None:
+                    await db.execute(
+                        """
+                        INSERT OR REPLACE INTO matched_pairs
+                        (match_key, poly_token_id, sx_market_hash, sx_side, payload_json, kickoff_ts, matched_at_ts)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            matched_pair.match_key,
+                            matched_pair.poly_token_id,
+                            matched_pair.sx_market_hash,
+                            matched_pair.sx_side,
+                            matched_pair.model_dump_json(),
+                            matched_pair.kickoff_ts,
+                            now_ts,
+                        ),
+                    )
             await db.commit()
 
     def _export_matched_pairs_json(self, pairs: list[MatchedPair]) -> None:

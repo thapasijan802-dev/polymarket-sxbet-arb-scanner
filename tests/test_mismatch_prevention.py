@@ -24,7 +24,7 @@ from math_engine import compute_poly_effective_cost, compute_sx_effective_cost, 
 from models import MatchedPair
 from scripts.audit_and_purge_pairs import audit_and_purge_sqlite
 from venues.polymarket import PolymarketClient, PolymarketMarket
-from venues.sxbet import SXBetMarket
+from venues.sxbet import SXBetClient, SXBetMarket
 
 
 def _poly(
@@ -313,13 +313,82 @@ def test_suspicious_margin_over_8pct_quarantines_and_blocks(tmp_path: Path) -> N
         patch.object(ex, "_submit_sx_fok", sx_mock),
     ):
         rec = asyncio.run(ex.on_arb_signal(pair, res_suspect, p_poly=0.35, poly_size_shares=100.0, o_sx=2.05, sx_size_usd=100.0))
+        rec_dup = asyncio.run(ex.on_arb_signal(pair, res_suspect, p_poly=0.35, poly_size_shares=100.0, o_sx=2.05, sx_size_usd=100.0))
     assert rec is not None
     assert rec.status == "QUARANTINE_SUSPICIOUS_MARGIN"
+    assert rec_dup is None
     assert poly_mock.await_count == 0 and sx_mock.await_count == 0
     with sqlite3.connect(settings.sqlite_db_path) as con:
         q_cnt = con.execute("SELECT COUNT(*) FROM quarantined_pairs WHERE match_key = ?", (pair.match_key,)).fetchone()[0]
+        ex_cnt = con.execute("SELECT COUNT(*) FROM executions WHERE match_key = ?", (pair.match_key,)).fetchone()[0]
     assert q_cnt == 1
+    assert ex_cnt == 1
     asyncio.run(ex.close())
+
+
+def test_scanner_evicts_quarantined_pair_on_first_tick(tmp_path: Path) -> None:
+    from scanner import ArbScanner
+
+    now = time.time() + 3600.0
+    pair = MatchedPair(
+        match_key="t0:0xm:2",
+        sport="tennis",
+        league="ATP",
+        event_title="Player A vs Player B",
+        kickoff_ts=now,
+        poly_event_id="ev1",
+        poly_market_id="m1",
+        poly_condition_id="0xc1",
+        poly_question="Player A vs Player B",
+        poly_outcome="Player A",
+        poly_token_id="t0",
+        sx_event_id="sx1",
+        sx_market_hash="0xm",
+        sx_market_type=52,
+        sx_outcome_one="Player A",
+        sx_outcome_two="Player B",
+        sx_side=2,
+        sx_target_outcome_name="Player B",
+        sx_line=None,
+        settlement_rule="2way",
+        confidence=0.98,
+        matched_at_ts=now,
+        market_family="MONEYLINE_2WAY",
+        period_scope="FULL_INCL_OT",
+        poly_outcome_label="Player A",
+        sx_taker_outcome_label="Player B",
+        sx_is_outcome_one_taker=False,
+    )
+    settings = Settings(
+        min_net_margin=0.005,
+        max_net_margin=0.08,
+        sqlite_db_path=tmp_path / "sc.sqlite",
+        trades_csv_path=tmp_path / "trades.csv",
+        arbs_csv_path=tmp_path / "arbs.csv",
+    )
+    poly_c = PolymarketClient()
+    sx_c = SXBetClient()
+    scanner = ArbScanner(settings, poly_c, sx_c)
+    scanner.update_pairs([pair])
+    scanner._venue_ready["polymarket"] = True
+    scanner._venue_ready["sxbet"] = True
+    scanner.LIVE_BOOK[pair.match_key] = {
+        "poly_ask": 0.35,
+        "poly_size": 100.0,
+        "poly_ts": now,
+        "sx_odds": 2.05,
+        "sx_size": 100.0,
+        "sx_ts": now,
+    }
+    assert scanner.evaluate_arb(pair.match_key, now_ts=now) is False
+    assert pair.match_key in scanner._quarantined_pairs
+    assert pair.match_key not in scanner._pairs
+    assert pair.match_key not in scanner.LIVE_BOOK
+    assert pair.poly_token_id not in scanner._poly_index
+    scanner.update_pairs([pair])
+    assert pair.match_key not in scanner._pairs
+    asyncio.run(poly_c.close())
+    asyncio.run(sx_c.close())
 
 
 def test_post_fee_math_and_bounded_1_to_5_usd_sizing() -> None:
