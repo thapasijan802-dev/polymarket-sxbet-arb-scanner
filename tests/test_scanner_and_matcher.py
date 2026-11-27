@@ -808,3 +808,82 @@ def test_team_and_city_normalization_for_cross_league_fixtures() -> None:
     # 3. Esports xXx wrapper stripping
     assert normalize_name("xXxMasterProMegaTeamxXx") == "masterpromegateam"
     assert normalize_name("MasterProMegaTeam") == "masterpromegateam"
+
+    # 4. WNCAA women's 'W' vs '(W)' subgroup alignment
+    pm_w = PolymarketMarket(
+        event_id="ev_w",
+        event_title="Xavier Musketeers vs. Santa Clara Broncos (W)",
+        event_slug="wncaa-xav-scu",
+        sport_tags=["Basketball", "NCAA", "CWBB"],
+        market_id="pm_w",
+        condition_id="0xw",
+        question="Xavier Musketeers vs. Santa Clara Broncos (W)",
+        group_item_title="",
+        outcomes=["Xavier Musketeers", "Santa Clara Broncos"],
+        clob_token_ids=["tok_x", "tok_s"],
+        outcome_prices=[0.4, 0.6],
+        kickoff_ts=now + 3600,
+        neg_risk=False,
+    )
+    sx_w = SXBetMarket(
+        event_id="sx_w",
+        market_hash="0xsx_w",
+        market_type=226,
+        sport_label="Basketball",
+        league_label="WNCAA",
+        team_one_name="Santa Clara Broncos W",
+        team_two_name="Xavier Musketeers W",
+        outcome_one_name="Santa Clara Broncos W",
+        outcome_two_name="Xavier Musketeers W",
+        outcome_void_name="NO_CONTEST",
+        line=None,
+        kickoff_ts=now + 3600,
+    )
+    vk_w, pair_w, _, reason_w = deterministic_verify_pair(pm_w, sx_w, "basketball")
+    assert vk_w == "MATCHED" and pair_w is not None, reason_w
+
+    # 5. Athletic Club == Athletic Bilbao & SX-driven /public-search parsing
+    assert normalize_name("Athletic Club") == "athletic bilbao"
+    assert normalize_name("Suwon Bluewings") == "suwon samsung bluewings"
+
+    def _mock_search(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/public-search":
+            return httpx.Response(
+                200,
+                json={
+                    "events": [
+                        {
+                            "id": "ev_ps_1",
+                            "title": "Kashiwa Reysol vs. Sanfrecce Hiroshima",
+                            "slug": "j1-kas-hir",
+                            "startTime": "2099-12-01T10:00:00Z",
+                            "closed": False,
+                            "tags": [{"label": "Soccer"}, {"label": "J-League"}],
+                            "markets": [
+                                {
+                                    "id": "m_ps_1",
+                                    "conditionId": "0xps1",
+                                    "question": "Kashiwa Reysol vs. Sanfrecce Hiroshima: O/U 2.5",
+                                    "outcomes": ["Over", "Under"],
+                                    "clobTokenIds": ["tok_ps_o", "tok_ps_u"],
+                                    "outcomePrices": ["0.5", "0.5"],
+                                    "active": True,
+                                    "closed": False,
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    async def _run_search() -> None:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(_mock_search))
+        pm_c = PolymarketClient(http_client=client)
+        found = await pm_c.search_events_for_queries(["Kashiwa Reysol"], now_ts=now, post_kickoff_track_sec=14400.0)
+        assert len(found) == 1
+        assert found[0].event_slug == "j1-kas-hir"
+        assert found[0].market_id == "m_ps_1"
+        await client.aclose()
+
+    asyncio.run(_run_search())

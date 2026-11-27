@@ -69,6 +69,14 @@ TEAM_ALIASES: dict[str, str] = {
     "celtics": "boston celtics",
     "mavs": "dallas mavericks",
     "mavericks": "dallas mavericks",
+    "athletic club": "athletic bilbao",
+    "athletic bilbao": "athletic bilbao",
+    "suwon bluewings": "suwon samsung bluewings",
+    "jeonbuk motors": "jeonbuk hyundai motors",
+    "ulsan hd": "ulsan hyundai",
+    "al fateh saudi club": "al fateh",
+    "omonoia leukosias": "omonia nicosia",
+    "omonia": "omonia nicosia",
 }
 
 _SPORT_CANONICAL: dict[str, str] = {
@@ -190,9 +198,12 @@ def normalize_name(name: str) -> str:
     compact = re.sub(r"\b([a-zA-Z])\.([a-zA-Z])\.", r"\1\2", folded)
     cleaned = _NON_ALNUM_RE.sub(" ", compact.lower())
     cleaned = re.sub(r"\bxxx([a-z0-9]+)xxx\b", r"\1", cleaned)
+    raw_joined = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
+    if raw_joined in TEAM_ALIASES:
+        return TEAM_ALIASES[raw_joined]
     tokens = [
         _CITY_TOKEN_MAP.get(tok, tok)
-        for tok in _MULTI_SPACE_RE.sub(" ", cleaned).strip().split(" ")
+        for tok in raw_joined.split(" ")
         if tok and tok not in _STRIP_TOKENS
     ]
     joined = " ".join(tokens)
@@ -362,7 +373,24 @@ _SUBPERIOD_TERMS = (
 )
 _SUBPERIOD_RE = re.compile(r"\b(1h|2h|1q|2q|3q|4q|q1|q2|q3|q4)\b", re.IGNORECASE)
 _SERIES_LEN_RE = re.compile(r"\b(bo1|bo3|bo5)\b", re.IGNORECASE)
-_SUBGROUP_RE = re.compile(r"\b(women|women's|wnba|u21|u20|u19|u18|u23|reserves|b team)\b|\(w\)", re.IGNORECASE)
+_SUBGROUP_RE = re.compile(
+    r"\b(women|women's|wnba|wncaa|u21|u20|u19|u18|u23|reserves|b team)\b|\(\s*w\s*\)|(?<=[a-z0-9]{3})\s+(w)(?=\s|$)",
+    re.IGNORECASE,
+)
+
+
+def _extract_subgroup_tags(text: str) -> set[str]:
+    """Normalize gender/youth/reserve tags so SX '... W / WNCAA' matches Poly '... (W)' cleanly."""
+    tags: set[str] = set()
+    low = text.lower()
+    for m in _SUBGROUP_RE.finditer(low):
+        raw = m.group(1) or m.group(2) or m.group(0)
+        tok = raw.strip().strip("()").lower()
+        if tok in {"w", "women", "women's", "wnba", "wncaa"}:
+            tags.add("women")
+        elif tok:
+            tags.add(tok)
+    return tags
 _PLAYER_PROP_KEYWORDS = (
     "receptions o/u",
     "receiving yards",
@@ -724,8 +752,8 @@ def validate_matched_pair_fast(
     sx_series = set(_SERIES_LEN_RE.findall(sx_text_raw))
     if poly_series and sx_series and poly_series != sx_series:
         return False, "Esports series format mismatch"
-    poly_sub = set(_SUBGROUP_RE.findall(q_low))
-    sx_sub = set(_SUBGROUP_RE.findall(f"{pair.event_title} {pair.league}".lower()))
+    poly_sub = _extract_subgroup_tags(q_low)
+    sx_sub = _extract_subgroup_tags(f"{pair.event_title} {pair.league}".lower())
     if poly_sub != sx_sub:
         return False, "Gender/youth/reserve subgroup mismatch"
 
@@ -872,8 +900,8 @@ def deterministic_verify_pair(
     sx_text_raw = f"{sx.outcome_one_name} {sx.outcome_two_name}".lower()
 
     # 1. Subgroup / gender / youth mismatch guard
-    poly_sub = set(_SUBGROUP_RE.findall(poly_text_raw))
-    sx_sub = set(_SUBGROUP_RE.findall(f"{sx.team_one_name} {sx.team_two_name} {sx.league_label}".lower()))
+    poly_sub = _extract_subgroup_tags(poly_text_raw)
+    sx_sub = _extract_subgroup_tags(f"{sx.team_one_name} {sx.team_two_name} {sx.league_label}".lower())
     if poly_sub != sx_sub:
         return "REJECTED", None, 0.99, "Gender/youth/reserve subgroup mismatch"
 
@@ -1484,6 +1512,19 @@ class HybridMatcher:
                     decided.add(str(pid))
         return decided
 
+    async def _load_matched_sx_event_ids(self) -> set[str]:
+        matched_evs: set[str] = set()
+        async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
+            async with db.execute("SELECT payload_json FROM matched_pairs") as cursor:
+                async for (raw_json,) in cursor:
+                    try:
+                        ev_id = str(orjson.loads(raw_json).get("sx_event_id") or "")
+                        if ev_id:
+                            matched_evs.add(ev_id)
+                    except Exception:
+                        continue
+        return matched_evs
+
     async def _save_decision_and_pair(
         self,
         pair_id: str,
@@ -1745,6 +1786,54 @@ class HybridMatcher:
                 post_kickoff_track_sec=self.settings.post_kickoff_track_sec,
             ),
         )
+        matched_sx_events = await self._load_matched_sx_event_ids()
+
+        # New reverse SX-first discovery: search Polymarket directly for active unmatched SX fixtures
+        # so games outside Gamma tag pagination/offset=2000 (e.g., La Liga, NCAA, J-League, K2) are found.
+        search_fn = getattr(self.poly_client, "search_events_for_queries", None)
+        if callable(search_fn) and sx_markets:
+            unmatched_ev_sample: dict[str, SXBetMarket] = {}
+            for sm in sx_markets:
+                if (
+                    sm.event_id
+                    and sm.event_id not in matched_sx_events
+                    and sm.event_id not in unmatched_ev_sample
+                    and _is_sx_market_eligible(sm, now_ts, post_kickoff_track_sec=self.settings.post_kickoff_track_sec)
+                    and sm.team_one_name
+                    and sm.team_two_name
+                ):
+                    unmatched_ev_sample[sm.event_id] = sm
+            unmatched_sorted = sorted(unmatched_ev_sample.values(), key=lambda x: x.kickoff_ts)
+            queries: list[str] = []
+            for sm in unmatched_sorted:
+                q_team = re.sub(r"\s+(?:FC|SC|CF|FK|AC|W|\(W\))$", "", sm.team_one_name.strip(), flags=re.IGNORECASE).strip()
+                if len(q_team) >= 3:
+                    queries.append(q_team)
+            if queries:
+                try:
+                    extra_poly = await search_fn(
+                        queries,
+                        now_ts=now_ts,
+                        post_kickoff_track_sec=self.settings.post_kickoff_track_sec,
+                    )
+                    if extra_poly:
+                        existing_keys = {(m.market_id, tuple(m.clob_token_ids)) for m in poly_markets}
+                        added = 0
+                        for pm in extra_poly:
+                            pk = (pm.market_id, tuple(pm.clob_token_ids))
+                            if pk not in existing_keys:
+                                existing_keys.add(pk)
+                                poly_markets.append(pm)
+                                added += 1
+                        if added > 0:
+                            logger.info(
+                                "SX-first reverse Polymarket search added %d binary markets from %d unmatched SX events",
+                                added,
+                                len(unmatched_sorted),
+                            )
+                except Exception as exc:
+                    logger.debug("SX-first reverse Polymarket search skipped: %s", exc)
+
         logger.info(
             "Matcher catalog fetched: %d Polymarket binary pre-match, %d SX Bet pre-match",
             len(poly_markets),
