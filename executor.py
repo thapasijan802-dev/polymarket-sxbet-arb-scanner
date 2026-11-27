@@ -391,14 +391,15 @@ class ArbExecutor:
         raw_implied = p_poly + (1.0 / o_sx)
         if raw_implied >= 1.0:
             return False, f"no_raw_arb(implied={raw_implied:.4f}>=1.0)"
+        s = self.settings
         if (
             not res.is_arb
-            or res.p_total > (1.0 - self.settings.min_net_margin + 1e-9)
-            or (res.net_margin + 1e-9) < self.settings.min_net_margin
+            or res.p_total > (1.0 - s.min_net_margin + 1e-9)
+            or (res.net_margin + 1e-9) < s.min_net_margin
         ):
             return False, f"insufficient_net_arb_margin({res.net_margin*100:.2f}%)"
-        if self.settings.max_net_margin > 0.0 and res.net_margin > self.settings.max_net_margin + 1e-9:
-            return False, f"QUARANTINE_SUSPICIOUS_MARGIN({res.net_margin*100:.2f}%>{self.settings.max_net_margin*100:.2f}%)"
+        if s.max_net_margin > 0.0 and res.net_margin > s.max_net_margin + 1e-9:
+            return False, f"QUARANTINE_SUSPICIOUS_MARGIN({res.net_margin*100:.2f}%>{s.max_net_margin*100:.2f}%)"
 
         cache_key = (
             pair.match_key,
@@ -413,15 +414,18 @@ class ArbExecutor:
             pair.sx_market_type,
             pair.sport,
             pair.event_title,
-            self.settings.enable_player_props,
-            self.settings.enable_spreads,
+            pair.poly_outcome_label,
+            pair.sx_taker_outcome_label,
+            pair.sx_is_outcome_one_taker,
+            s.enable_player_props,
+            s.enable_spreads,
         )
         cached = self._pair_verify_cache.get(cache_key)
         if cached is None:
             cached = validate_matched_pair_fast(
                 pair,
-                allow_player_props=self.settings.enable_player_props,
-                allow_spreads=self.settings.enable_spreads,
+                allow_player_props=s.enable_player_props,
+                allow_spreads=s.enable_spreads,
             )
             if len(self._pair_verify_cache) >= 10_000:
                 self._pair_verify_cache.clear()
