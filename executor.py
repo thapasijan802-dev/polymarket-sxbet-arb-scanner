@@ -1638,7 +1638,7 @@ class ArbExecutor:
         poly_task = self._fetch_poly_book_summary(pair.poly_token_id, plan.poly_limit_price)
         sx_task = self._fetch_sx_book_summary(pair.sx_market_hash, pair.sx_side)
         meta_task = self._fetch_sx_metadata()
-        bal_task = self._fetch_venue_balances()
+        bal_task = self._get_fast_balances()
         poly_book, sx_book, balances, _ = await asyncio.gather(
             poly_task,
             sx_task,
@@ -2018,6 +2018,8 @@ class ArbExecutor:
         # Acquire 60-minute deduplication lock right before submitting Leg 1
         await self.acquire_dedup_lock(pair, trade_id)
 
+        # Invalidate cached balances after any live order submission so next preflight reads fresh balances
+        self._cached_balances_ts = 0.0
         # Leg 1 (thinner venue first)
         leg1_res = await _run_leg(plan.first_venue)
         leg1_ack_ms = int(time.time() * 1000)

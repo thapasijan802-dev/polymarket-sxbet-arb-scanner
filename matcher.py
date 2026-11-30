@@ -81,6 +81,7 @@ TEAM_ALIASES: dict[str, str] = {
 
 _SPORT_CANONICAL: dict[str, str] = {
     "nfl": "american_football",
+    "cfb": "american_football",
     "ncaaf": "american_football",
     "ncaa football": "american_football",
     "college football": "american_football",
@@ -110,6 +111,8 @@ _SPORT_CANONICAL: dict[str, str] = {
     "ligue 1": "soccer",
     "mls": "soccer",
     "nba": "basketball",
+    "cbb": "basketball",
+    "cwbb": "basketball",
     "ncaa basketball": "basketball",
     "ncaab": "basketball",
     "basketball": "basketball",
@@ -1416,9 +1419,9 @@ def deterministic_verify_pair(
     if poly_series and sx_series and poly_series != sx_series:
         return "REJECTED", None, 0.99, "Esports series format mismatch"
 
-    # 3. Void/push outcome hard exclude (ignore SX standard NO_CONTEST / NO_GAME_OR_EVEN cancel clauses)
+    # 3. Void/push outcome hard exclude (ignore SX standard NO_CONTEST / NO_GAME / NO_GAME_OR_EVEN cancel clauses)
     void_up = sx.outcome_void_name.strip().upper()
-    if void_up not in {"", "NO_CONTEST", "NO_GAME_OR_EVEN", "CANCELLED", "CANCELED"}:
+    if void_up not in {"", "NO_CONTEST", "NO_GAME", "NO_GAME_OR_EVEN", "CANCELLED", "CANCELED"}:
         return "REJECTED", None, 0.99, f"SX Bet has draw/push void outcome ({sx.outcome_void_name})"
 
     poly_kind, poly_line = _classify_poly_kind_and_line(poly)

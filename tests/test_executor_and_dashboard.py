@@ -937,6 +937,7 @@ def test_preflight_depth_balance_guard_and_leg2_recovery_and_bailout(tmp_path: P
 
         # 2. Thin Poly book (< 2x cushion) -> PREFLIGHT_ABORT_SAFE
         state["poly_balance_usd"] = 5.00
+        ex._cached_balances_ts = 0.0
         state["poly_ask_sz"] = "3.0"  # < 2 * ~2.5 shares
         with (
             patch.object(ex, "_submit_poly_fok", poly_mock),
