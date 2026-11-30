@@ -274,9 +274,12 @@ class DashboardState:
         self.matcher = matcher
         self.balances: dict[str, float | None] = {"poly_usdc": None, "sx_usdc": None}
         self._last_balance_refresh: float = 0.0
+        self._balance_refresh_task: asyncio.Task[Any] | None = None
         self.sx_wallet: str = ""
         self.transfers: list[dict[str, Any]] = []
         self._last_transfer_refresh: float = 0.0
+        self._cached_report: Any | None = None
+        self._last_report_refresh: float = 0.0
 
     async def refresh_transfers(self) -> list[dict[str, Any]]:
         """Refresh recent Polygon pUSD & SX Rollup USDC deposits/withdrawals (cached 60s)."""
@@ -374,9 +377,25 @@ class DashboardState:
             except Exception:
                 pass
 
-        await self.refresh_transfers()
+        try:
+            await asyncio.wait_for(self.refresh_transfers(), timeout=3.5)
+        except Exception:
+            pass
         self.executor.update_cached_balances(self.balances.get("poly_usdc"), self.balances.get("sx_usdc"))
         return self.balances
+
+    def trigger_background_refresh(self) -> None:
+        """Kick off balance/transfer refresh in the background so HTTP/WS snapshots never stall."""
+        now = time.time()
+        if (now - self._last_balance_refresh) < 30.0:
+            return
+        if self._balance_refresh_task is not None and not self._balance_refresh_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._balance_refresh_task = loop.create_task(self.refresh_balances())
 
     def build_snapshot(self) -> dict[str, Any]:
         """Return complete dashboard JSON snapshot without blocking the scanner."""
@@ -440,8 +459,11 @@ class DashboardState:
             except Exception:
                 pass
 
-        rep = generate_report(self.settings)
         now_ts = time.time()
+        if self._cached_report is None or (now_ts - self._last_report_refresh) >= 15.0:
+            self._cached_report = generate_report(self.settings)
+            self._last_report_refresh = now_ts
+        rep = self._cached_report
         day_start_ms = int((now_ts - (now_ts % 86400.0)) * 1000)
         locked_pnl = sum(
             float(e.get("expected_locked_profit_usd") or 0.0)
@@ -1285,7 +1307,7 @@ function render(s) {
       <td class="mono">${Number(e.total_exec_ms||0).toFixed(0)}ms</td>
       <td><span class="badge ${stCls}">${esc(e.status)}</span><div class="ev-sub mono">${esc((e.poly_order_id||'').slice(0,12))} ${esc((e.sx_order_hash||'').slice(0,12))}</div></td>
     </tr>`;
-  }).join('') || `<tr><td colspan="8" style="color:var(--muted);text-align:center;padding:24px;">No ${tradeModeFilter === 'LIVE' ? 'live real-money' : 'dry-run'} trades yet</td></tr>';
+  }).join('') || `<tr><td colspan="8" style="color:var(--muted);text-align:center;padding:24px;">No ${tradeModeFilter === 'LIVE' ? 'live real-money' : 'dry-run'} trades yet</td></tr>`;
 
   const keyMap = {};
   markets.forEach(m => { keyMap[m.match_key] = `${m.sport.toUpperCase()}: ${m.event_title} — ${m.poly_outcome}`; });
@@ -1405,7 +1427,7 @@ def create_dashboard_app(state: DashboardState) -> FastAPI:
 
     @app.get("/api/snapshot", dependencies=[Depends(_require_auth)])
     async def api_snapshot(request: Request) -> JSONResponse:
-        await state.refresh_balances()
+        state.trigger_background_refresh()
         snap = state.build_snapshot()
         snap["status"]["pin_unlocked"] = is_admin_pin_valid(state.settings, request)
         return JSONResponse(snap)
@@ -1574,7 +1596,7 @@ def create_dashboard_app(state: DashboardState) -> FastAPI:
         await websocket.accept()
         try:
             while True:
-                await state.refresh_balances()
+                state.trigger_background_refresh()
                 await websocket.send_json(state.build_snapshot())
                 await asyncio.sleep(1.0)
         except WebSocketDisconnect:
