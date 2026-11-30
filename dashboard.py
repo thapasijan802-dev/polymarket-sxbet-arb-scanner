@@ -759,6 +759,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <button class="tab-btn" data-tab="trades" onclick="switchTab('trades', this)">Trades &amp; P&amp;L</button>
     <button class="tab-btn" data-tab="activity" onclick="switchTab('activity', this)">Activity Feed</button>
     <button class="tab-btn" data-tab="health" onclick="switchTab('health', this)">Health, Quarantine &amp; Cashflow</button>
+    <button class="tab-btn" data-tab="glossary" onclick="switchTab('glossary', this)">Glossary</button>
   </div>
 
   <div id="tab-scanner" class="tab-pane active">
@@ -899,6 +900,48 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </tr>
         </thead>
         <tbody id="transfers-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="tab-glossary" class="tab-pane">
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Trade Statuses (Trades &amp; P&amp;L)</h2>
+        <span style="font-size:12px;color:var(--muted);">Plain-English meaning of every badge and term</span>
+      </div>
+      <table>
+        <thead><tr><th>Term / Badge</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><span class="badge b-ok">BOTH_FILLED</span></td><td>Both Polymarket and SX Bet legs filled. Your profit is locked regardless of who wins.</td></tr>
+          <tr><td><span class="badge b-ok">BOTH_FILLED_RECOVERED</span></td><td>Leg 1 filled and Leg 2 retried cleanly within tolerance; both sides are hedged.</td></tr>
+          <tr><td><span class="badge b-warn">PREFLIGHT_ABORT_SAFE</span></td><td>Before placing any order, the bot re-checked live order books and saw the edge vanish (or fail checks). <strong>$0 spent, 0 risk.</strong></td></tr>
+          <tr><td><span class="badge b-warn">LEG1_MISSED_SAFE</span></td><td>The first FOK order did not fill at the target price. Second leg was never sent. <strong>$0 spent</strong> (10s retry cooldown).</td></tr>
+          <tr><td><span class="badge b-warn">DEDUP_LOCKED</span></td><td>This game &amp; line already traded recently within the 60-minute cooldown, preventing duplicate orders.</td></tr>
+          <tr><td><span class="badge b-muted">SKIP_MIN_SIZE_OR_BUDGET</span></td><td>Equal-payout sizing fell outside your Min/Max Stake ($1–$5), venue minimum ($1 SX / 5sh Poly), or wallet balance.</td></tr>
+          <tr><td><span class="badge b-bad">QUARANTINE_SUSPICIOUS_MARGIN</span></td><td>Spread exceeded <strong>Max Net Margin</strong> (e.g. &gt;8%). Blocked and quarantined to avoid stale quotes or mismatches.</td></tr>
+          <tr><td><span class="badge b-warn">BAILOUT_UNWOUND</span></td><td>Leg 1 filled on Polymarket, Leg 2 failed on SX, so the bot immediately sold the Polymarket position back to limit risk.</td></tr>
+          <tr><td><span class="badge b-bad">UNHEDGED_CRITICAL</span></td><td>One leg filled and the hedge/unwind failed. Trips the <strong>Kill Switch</strong> immediately to protect funds.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Scanner Badges, Market Types &amp; Controls</h2></div>
+      <table>
+        <thead><tr><th>Term / Badge</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><span class="badge b-ok">READY TO FIRE</span></td><td>All checks pass (net margin in range, synced, liquid, Live Trading armed).</td></tr>
+          <tr><td><span class="badge b-ok">SYNC</span> / <span class="badge b-warn">Stale Quote</span></td><td><strong>SYNC</strong> = both venues updated within the freshness window. <strong>Stale Quote</strong> = one venue quote is older than the other.</td></tr>
+          <tr><td><span class="badge b-muted">Margin &lt; X%</span></td><td>Combined fee-adjusted cost is above break-even or below your <strong>Min Net Margin</strong> target.</td></tr>
+          <tr><td><span class="badge b-muted">Low Liq &lt;$1</span> / <span class="badge b-muted">Cap &gt;$5</span></td><td>Order book depth is under $1, or equal-payout sizing exceeds your Max Stake per Leg.</td></tr>
+          <tr><td class="mono">MONEYLINE_2WAY</td><td>2-way match winner (no draw).</td></tr>
+          <tr><td class="mono">TOTAL_HALF</td><td>Full-game Over/Under on a half-point line (.5) so there is never a tie/push.</td></tr>
+          <tr><td class="mono">BINARY_1X2_LEG</td><td>Single soccer 1X2 leg (e.g., <em>Team A wins</em> vs <em>Team A does not win</em>, or <em>Draw</em> vs <em>Not Draw</em>).</td></tr>
+          <tr><td class="mono">TEAM_TOTAL_HALF</td><td>Single-team Over/Under on a .5 line (never mixed with full-game totals).</td></tr>
+          <tr><td class="mono">Net Margin / bps</td><td>Guaranteed profit % after Polymarket fee and SX 1% win fee. <strong>100 bps = 1.00%</strong> (slippage = fill vs trigger difference).</td></tr>
+          <tr><td class="mono">Run Preflight</td><td>Verifies Austrian proxy, live balances, and <strong>EIP-712</strong> cryptographic dry-signing on both venues without spending money.</td></tr>
+        </tbody>
       </table>
     </div>
   </div>
