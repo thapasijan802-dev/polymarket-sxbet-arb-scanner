@@ -970,6 +970,7 @@ let lastSnap = null;
 let tradeModeFilter = 'LIVE';
 let logCatFilter = 'ALL';
 let chartMatchKey = '';
+let adminPinToken = sessionStorage.getItem('arb_admin_pin') || '';
 
 function esc(v) {
   return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -1010,13 +1011,15 @@ async function submitPin() {
     el.style.display = 'block';
     return;
   }
+  adminPinToken = pin;
+  try { sessionStorage.setItem('arb_admin_pin', pin); } catch (_) {}
   closeModal('pin-modal');
   refreshSnapshot();
 }
 
 function needPinOrRun(fn) {
   const st = (lastSnap || {}).status || {};
-  if (st.pin_required && !st.pin_unlocked) {
+  if (st.pin_required && !st.pin_unlocked && !adminPinToken) {
     openPinModal();
     return;
   }
@@ -1024,12 +1027,16 @@ function needPinOrRun(fn) {
 }
 
 async function apiPost(url, body) {
+  const hdrs = {'Content-Type': 'application/json'};
+  if (adminPinToken) hdrs['X-Admin-Pin'] = adminPinToken;
   const r = await fetch(url, {
     method: 'POST', credentials: 'same-origin',
-    headers: {'Content-Type': 'application/json'},
+    headers: hdrs,
     body: JSON.stringify(body || {})
   });
   if (r.status === 403) {
+    adminPinToken = '';
+    try { sessionStorage.removeItem('arb_admin_pin'); } catch (_) {}
     openPinModal();
     throw new Error('Admin PIN required');
   }
@@ -1229,10 +1236,11 @@ function render(s) {
   document.getElementById('w-pnl').textContent = `$${Number(an.today_live_pnl_usd||0).toFixed(2)} / $${Number(an.cumulative_live_pnl_usd||0).toFixed(2)}`;
 
   const btnUnlock = document.getElementById('btn-unlock');
+  const isUnlocked = !!st.pin_unlocked || !!adminPinToken;
   if (st.pin_required) {
     btnUnlock.style.display = 'inline-block';
-    btnUnlock.textContent = st.pin_unlocked ? 'Controls Unlocked' : 'Unlock Controls';
-    btnUnlock.className = st.pin_unlocked ? 'btn' : 'btn primary';
+    btnUnlock.textContent = isUnlocked ? 'Controls Unlocked' : 'Unlock Controls';
+    btnUnlock.className = isUnlocked ? 'btn' : 'btn primary';
   } else {
     btnUnlock.style.display = 'none';
   }
@@ -1594,10 +1602,16 @@ def create_dashboard_app(state: DashboardState) -> FastAPI:
             await websocket.close(code=1008)
             return
         await websocket.accept()
+        ws_pin = (websocket.cookies.get("arb_admin_pin") or "").strip()
+        ws_unlocked = (not state.settings.dashboard_admin_pin) or (
+            bool(ws_pin) and secrets.compare_digest(ws_pin, state.settings.dashboard_admin_pin)
+        )
         try:
             while True:
                 state.trigger_background_refresh()
-                await websocket.send_json(state.build_snapshot())
+                snap = state.build_snapshot()
+                snap["status"]["pin_unlocked"] = ws_unlocked
+                await websocket.send_json(snap)
                 await asyncio.sleep(1.0)
         except WebSocketDisconnect:
             return
