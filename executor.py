@@ -455,7 +455,8 @@ class ArbExecutor:
         if self.settings.dedup_lock_sec <= 0:
             return False
         now = now_ts if now_ts is not None else time.time()
-        lock_key = self.canonical_lock_key(pair)
+        mode_prefix = "LIVE" if self.is_live_active else "DRY_RUN"
+        lock_key = f"{mode_prefix}:{self.canonical_lock_key(pair)}"
         mem_exp = self._dedup_locks.get(lock_key, 0.0)
         if mem_exp > now:
             return True
@@ -479,13 +480,22 @@ class ArbExecutor:
             logger.debug("Dedup lock SQLite read fallback: %s", exc)
         return False
 
-    async def acquire_dedup_lock(self, pair: MatchedPair, trade_id: str, now_ts: float | None = None) -> None:
-        """Persist 60-minute deduplication lock in memory + SQLite before sending orders."""
-        if self.settings.dedup_lock_sec <= 0:
+    async def acquire_dedup_lock(
+        self,
+        pair: MatchedPair,
+        trade_id: str,
+        now_ts: float | None = None,
+        *,
+        ttl_sec: float | None = None,
+    ) -> None:
+        """Persist deduplication lock in memory + SQLite scoped by mode (DRY_RUN vs LIVE)."""
+        lock_sec = float(ttl_sec) if ttl_sec is not None else float(self.settings.dedup_lock_sec)
+        if lock_sec <= 0:
             return
         now = now_ts if now_ts is not None else time.time()
-        until_ts = now + float(self.settings.dedup_lock_sec)
-        lock_key = self.canonical_lock_key(pair)
+        until_ts = now + lock_sec
+        mode_prefix = "LIVE" if self.is_live_active else "DRY_RUN"
+        lock_key = f"{mode_prefix}:{self.canonical_lock_key(pair)}"
         self._dedup_locks[lock_key] = until_ts
         try:
             self.settings.sqlite_db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2013,6 +2023,8 @@ class ArbExecutor:
         leg1_ack_ms = int(time.time() * 1000)
 
         if not leg1_res.get("filled"):
+            # Shorten lock to 10s when Leg 1 missed ($0 spent) so valid arbs aren't locked out for 60m
+            await self.acquire_dedup_lock(pair, trade_id, ttl_sec=10.0)
             total_ms = (time.perf_counter() - t0) * 1000.0
             rec = ExecutionRecord(
                 trade_id=trade_id,
