@@ -63,6 +63,8 @@ async def _matcher_loop(
             logging.getLogger(__name__).exception("Continuous matcher cycle failed: %s", exc)
 
         try:
+            import time as _t
+            matcher.next_discovery_ts = _t.time() + pause_sec
             await asyncio.wait_for(stop_event.wait(), timeout=pause_sec)
             break
         except asyncio.TimeoutError:
@@ -199,6 +201,13 @@ async def run_engine(
                 logger.warning("Initial matcher discovery failed: %s", exc)
                 if cached_pairs:
                     scanner.update_pairs(cached_pairs)
+
+        sample_tid = next(iter(scanner.get_poly_token_ids()), "")
+        try:
+            pf = await executor.run_live_preflight(sample_poly_token_id=sample_tid)
+            logger.info("Startup live preflight: ready=%s poly_sign=%s sx_sign=%s", pf.get("ready"), pf.get("poly_sign_ok"), pf.get("sx_sign_ok"))
+        except Exception as exc:
+            logger.warning("Startup live preflight skipped: %s", exc)
 
         tasks = [
             scanner.run(stop_event),

@@ -98,7 +98,30 @@ class Settings(BaseModel):
     dashboard_port: int = Field(default=8000, ge=1, le=65535)
     dashboard_user: str = Field(default="admin")
     dashboard_password: str = Field(default="")
+    dashboard_admin_pin: str = Field(default="")
     log_level: str = Field(default="INFO")
+
+
+def persist_env_updates(updates: dict[str, str], env_path: Path | None = None) -> None:
+    """Safely update or append key=value pairs in ``.env`` without disturbing other entries."""
+    target = env_path or (BASE_DIR / ".env")
+    lines: list[str] = []
+    if target.exists():
+        lines = target.read_text(encoding="utf-8").splitlines()
+    remaining = dict(updates)
+    new_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in remaining:
+                new_lines.append(f"{key}={remaining.pop(key)}")
+                continue
+        new_lines.append(line)
+    for key, val in remaining.items():
+        new_lines.append(f"{key}={val}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
 
 def _resolve_path(raw: str | None, default: Path) -> Path:
@@ -178,5 +201,6 @@ def get_settings() -> Settings:
         dashboard_port=_parse_int(os.getenv("DASHBOARD_PORT"), 8000),
         dashboard_user=os.getenv("DASHBOARD_USER", "admin").strip() or "admin",
         dashboard_password=os.getenv("DASHBOARD_PASSWORD", "").strip(),
+        dashboard_admin_pin=os.getenv("DASHBOARD_ADMIN_PIN", "").strip(),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
     )

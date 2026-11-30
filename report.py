@@ -112,8 +112,11 @@ def generate_report(settings: Settings) -> ArbSummaryReport:
     active_count, pair_meta = _load_matched_pair_metadata(settings)
     rows = _load_arb_rows(settings)
 
+    max_margin = settings.max_net_margin if settings.max_net_margin > 0.0 else 1.0
     net_pos_rows = [
-        r for r in rows if float(r.get("peak_net_margin") or 0.0) > settings.min_net_margin
+        r
+        for r in rows
+        if settings.min_net_margin < float(r.get("peak_net_margin") or 0.0) <= (max_margin + 1e-9)
     ]
 
     durations = sorted(float(r.get("duration_ms") or 0.0) for r in net_pos_rows)

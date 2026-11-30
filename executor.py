@@ -6,9 +6,11 @@ import asyncio
 from collections import deque
 import csv
 from dataclasses import dataclass
+import json
 import logging
 import math
 import secrets
+import sqlite3
 import time
 from typing import Any, Callable, Literal
 import uuid
@@ -286,6 +288,9 @@ class ArbExecutor:
         self.geoblocked: bool = False
         self.geoblock_info: dict[str, Any] = {"blocked": None, "country": "", "region": "", "ip": ""}
         self.kill_switch_engaged: bool = False
+        self.kill_switch_reason: str = ""
+        self.kill_switch_ts: float = 0.0
+        self.last_preflight: dict[str, Any] | None = None
         self._exec_lock = asyncio.Lock()
         self._in_flight: int = 0
         self._recent_records: deque[ExecutionRecord] = deque(maxlen=200)
@@ -296,6 +301,7 @@ class ArbExecutor:
         self._dedup_hydrated: bool = False
         self._quarantined_keys: set[str] = set()
         self._pair_verify_cache: dict[tuple[Any, ...], tuple[bool, str]] = {}
+        self._hydrate_kill_switch_sync()
 
     @staticmethod
     def canonical_lock_key(pair: MatchedPair) -> str:
@@ -540,8 +546,54 @@ class ArbExecutor:
         if self._owns_poly_http and self.poly_http is not self.http:
             await self.poly_http.aclose()
 
+    def _hydrate_kill_switch_sync(self) -> None:
+        """Load persisted kill-switch state from SQLite ``engine_state`` if present."""
+        if not self.settings.sqlite_db_path.exists():
+            return
+        try:
+            with sqlite3.connect(self.settings.sqlite_db_path) as con:
+                cols = {r[1] for r in con.execute("PRAGMA table_info(engine_state)")}
+                if not cols:
+                    return
+                row = con.execute(
+                    "SELECT value, updated_at_ts FROM engine_state WHERE key = 'kill_switch'"
+                ).fetchone()
+                if row:
+                    payload = json.loads(row[0]) if isinstance(row[0], str) else {}
+                    self.kill_switch_engaged = bool(payload.get("engaged", False))
+                    self.kill_switch_reason = str(payload.get("reason") or "")
+                    self.kill_switch_ts = float(payload.get("ts") or row[1] or 0.0)
+        except Exception:
+            pass
+
+    def _persist_kill_switch_sync(self) -> None:
+        """Persist kill-switch state + reason + timestamp in SQLite ``engine_state``."""
+        try:
+            self.settings.sqlite_db_path.parent.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(self.settings.sqlite_db_path) as con:
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS engine_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at_ts REAL NOT NULL)"
+                )
+                payload = json.dumps(
+                    {
+                        "engaged": self.kill_switch_engaged,
+                        "reason": self.kill_switch_reason,
+                        "ts": self.kill_switch_ts,
+                    }
+                )
+                con.execute(
+                    "INSERT OR REPLACE INTO engine_state (key, value, updated_at_ts) VALUES ('kill_switch', ?, ?)",
+                    (payload, self.kill_switch_ts or time.time()),
+                )
+                con.commit()
+        except Exception as exc:
+            logger.debug("Kill switch SQLite persist warning: %s", exc)
+
     def set_kill_switch(self, engaged: bool, reason: str = "manual") -> None:
         self.kill_switch_engaged = engaged
+        self.kill_switch_reason = reason
+        self.kill_switch_ts = time.time()
+        self._persist_kill_switch_sync()
         logger.warning("Execution Kill Switch %s (%s)", "ENGAGED" if engaged else "RESET", reason)
 
     @property
@@ -666,9 +718,17 @@ class ArbExecutor:
         self._sx_metadata = body.get("data") or {}
         return self._sx_metadata
 
-    def sign_polymarket_eip712(self, token_id: str, price: float, size_shares: float) -> dict[str, Any]:
+    def sign_polymarket_eip712(
+        self,
+        token_id: str,
+        price: float,
+        size_shares: float,
+        *,
+        allow_dry_sign: bool = False,
+    ) -> dict[str, Any]:
         """Sign a Polymarket CLOB FOK market order locally via EIP-712."""
-        self._assert_live_allowed()
+        if not allow_dry_sign:
+            self._assert_live_allowed()
         client = self._ensure_clob_client()
         try:
             from py_clob_client_v2.clob_types import MarketOrderArgs, OrderType
@@ -696,9 +756,11 @@ class ArbExecutor:
         stake_usd: float,
         *,
         metadata: dict[str, Any] | None = None,
+        allow_dry_sign: bool = False,
     ) -> dict[str, Any]:
         """Sign an SX Bet V3 ``OBv3 Escrow`` order locally via EIP-712."""
-        self._assert_live_allowed()
+        if not allow_dry_sign:
+            self._assert_live_allowed()
         if not self.settings.sx_private_key:
             raise RuntimeError("SX_PRIVATE_KEY is missing in .env")
         meta = metadata or self._sx_metadata
@@ -991,6 +1053,114 @@ class ArbExecutor:
             "error": cancel_reason,
             "raw": body,
         }
+
+    async def run_live_preflight(self, sample_poly_token_id: str = "") -> dict[str, Any]:
+        """Verify proxy, auth, balances, and EIP-712 dry-signing on both venues without posting orders."""
+        ts = time.time()
+        geo = await self.verify_geoblock_guard()
+        proxy_ok = geo.get("blocked") is False
+
+        poly_bal: float | None = None
+        poly_allowances: int | None = None
+        poly_auth_ok = False
+        poly_sign_ok = False
+        poly_err = ""
+        if self.settings.poly_private_key:
+            try:
+                col = await self.refresh_poly_collateral_allowance()
+                poly_bal = float(col.get("balance_usd") or 0.0)
+                poly_allowances = int(col.get("allowances_count") or 0)
+                poly_auth_ok = True
+            except Exception as exc:
+                poly_err = str(exc)
+
+            try:
+                def _dry_sign_poly() -> bool:
+                    client = self._ensure_clob_client()
+                    if sample_poly_token_id:
+                        res = self.sign_polymarket_eip712(
+                            sample_poly_token_id, 0.50, 2.0, allow_dry_sign=True
+                        )
+                        return res.get("signed_order") is not None
+                    try:
+                        from py_clob_client_v2.clob_types import OrderArgs
+                        from py_clob_client_v2.order_builder.constants import BUY
+                    except ImportError:
+                        from py_clob_client.clob_types import OrderArgs  # type: ignore[no-redef]
+                        from py_clob_client.order_builder.constants import BUY  # type: ignore[no-redef]
+                    signed = client.create_order(
+                        OrderArgs(token_id="1", price=0.50, size=2.0, side=BUY)
+                    )
+                    return signed is not None
+
+                poly_sign_ok = await asyncio.to_thread(_dry_sign_poly)
+                if poly_sign_ok:
+                    poly_auth_ok = True
+            except Exception as exc:
+                poly_err = poly_err or str(exc)
+        else:
+            poly_err = "POLY_PRIVATE_KEY missing"
+
+        sx_bal: float | None = None
+        sx_min_usd = SX_EXCHANGE_MIN_USD
+        sx_auth_ok = False
+        sx_sign_ok = False
+        sx_err = ""
+        try:
+            meta = await self._fetch_sx_metadata()
+            sx_min_usd = self._get_sx_min_order_usd()
+            if self.settings.sx_api_key:
+                r = await self.http.get(
+                    f"{self.settings.sx_api_url}/user/balance-v3",
+                    headers={"x-sx-api-key": self.settings.sx_api_key},
+                )
+                if r.status_code == 200:
+                    bals = (r.json().get("data") or {}).get("balances") or []
+                    sx_bal = sum(
+                        max(0.0, (float(b.get("availableAmount") or 0) + float(b.get("pendingAvailableAmount") or 0)) / 1e6)
+                        for b in bals
+                        if isinstance(b, dict)
+                    )
+                    sx_auth_ok = True
+                else:
+                    sx_err = f"balance-v3 HTTP {r.status_code}"
+            else:
+                sx_err = "SX_API_KEY missing"
+
+            if self.settings.sx_private_key and meta:
+                dummy_hash = "0x" + ("11" * 32)
+                payload = self.sign_sxbet_eip712(
+                    dummy_hash, 1, 2.0, max(1.0, sx_min_usd), metadata=meta, allow_dry_sign=True
+                )
+                orders = payload.get("orders") or []
+                sx_sign_ok = bool(orders and str(orders[0].get("orderSignature") or "").startswith("0x"))
+            elif not self.settings.sx_private_key:
+                sx_err = sx_err or "SX_PRIVATE_KEY missing"
+        except Exception as exc:
+            sx_err = sx_err or str(exc)
+
+        if poly_bal is not None or sx_bal is not None:
+            self.update_cached_balances(poly_bal, sx_bal)
+
+        all_ok = bool(proxy_ok and poly_auth_ok and poly_sign_ok and sx_auth_ok and sx_sign_ok)
+        result = {
+            "ts": ts,
+            "ready": all_ok,
+            "proxy_ok": proxy_ok,
+            "geoblock_country": str(geo.get("country") or ""),
+            "poly_auth_ok": poly_auth_ok,
+            "poly_sign_ok": poly_sign_ok,
+            "poly_balance_usd": poly_bal,
+            "poly_allowances": poly_allowances,
+            "poly_error": poly_err,
+            "sx_auth_ok": sx_auth_ok,
+            "sx_sign_ok": sx_sign_ok,
+            "sx_balance_usd": sx_bal,
+            "sx_min_order_usd": sx_min_usd,
+            "sx_error": sx_err,
+        }
+        self.last_preflight = result
+        return result
 
     async def bailout_hedge(self, filled_venue: str, pair: MatchedPair, filled_size_usd: float) -> None:
         """Engage emergency kill switch and log critical unhedged exposure."""

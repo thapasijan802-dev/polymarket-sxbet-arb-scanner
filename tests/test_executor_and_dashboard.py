@@ -298,19 +298,17 @@ def test_dashboard_endpoints_snapshot_and_kill_switch(tmp_path: Path) -> None:
         html_resp = client.get("/")
         assert html_resp.status_code == 200
         assert "Polymarket" in html_resp.text
-        assert "limit-select" in html_resp.text
-        assert "Show: 15 (Show More)" in html_resp.text
-        assert "exec-limit-select" in html_resp.text
-        assert "exec-mode-filter" in html_resp.text
-        assert "live-logs-box" in html_resp.text
-        assert "log-cat-filter" in html_resp.text
-        assert "price-chart-svg" not in html_resp.text
-        assert "chart-market-select" not in html_resp.text
-        assert "modal-chart-svg" in html_resp.text
+        assert "f-limit" in html_resp.text
+        assert "f-sport" in html_resp.text
+        assert "t-live-btn" in html_resp.text
+        assert "t-dry-btn" in html_resp.text
+        assert "activity-box" in html_resp.text
+        assert "cm-svg" in html_resp.text
         assert "chart-modal" in html_resp.text
-        assert "openMarketChartModal" in html_resp.text
-        assert "sport-filter" in html_resp.text
-        assert "kpi-bets" in html_resp.text
+        assert "openChart" in html_resp.text
+        assert "kpi-fills" in html_resp.text
+        assert "pin-modal" in html_resp.text
+        assert "settings-drawer" in html_resp.text
 
         snap_resp = client.get("/api/snapshot")
         assert snap_resp.status_code == 200

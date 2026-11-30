@@ -254,9 +254,11 @@ class ArbScanner:
                     entry["poly_size"] = size
                     entry["poly_ts"] = now_ts
         self._venue_ready["polymarket"] = True
-        for tid in quotes:
+        for idx, tid in enumerate(quotes):
             for mk in self._poly_index.get(tid, ()):
                 self.evaluate_arb(mk, now_ts)
+            if idx and idx % 250 == 0:
+                await asyncio.sleep(0)
 
     async def resync_sxbet(self, market_hashes: list[str]) -> None:
         """Fetch fresh SX Bet orderbook-v3 snapshots into RAM before enabling WS ticks."""
@@ -281,10 +283,12 @@ class ArbScanner:
                         entry["sx_size"] = side2[1]
                         entry["sx_ts"] = now_ts
         self._venue_ready["sxbet"] = True
-        for mh in snapshots:
+        for idx, mh in enumerate(snapshots):
             for side in (1, 2):
                 for mk in self._sx_index.get((mh, side), ()):
                     self.evaluate_arb(mk, now_ts)
+            if idx and idx % 250 == 0:
+                await asyncio.sleep(0)
 
     def on_poly_tick(self, token_id: str, ask_price: float, ask_size: float, now_ts: float) -> None:
         """Hot-path Polymarket tick handler."""
@@ -1090,7 +1094,7 @@ class ArbScanner:
         tg_task = asyncio.create_task(self._telegram_worker(stop_event), name="telegram_worker")
         telemetry_task = asyncio.create_task(self._telemetry_loop(stop_event), name="telemetry_worker")
         rest_refresh_task = asyncio.create_task(
-            self._periodic_rest_refresh_loop(stop_event, interval_sec=15.0),
+            self._periodic_rest_refresh_loop(stop_event, interval_sec=45.0),
             name="rest_refresh_worker",
         )
         gc_task = asyncio.create_task(self._gc_loop(stop_event, interval_sec=600.0), name="gc_worker")
