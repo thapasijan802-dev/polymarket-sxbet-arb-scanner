@@ -51,6 +51,7 @@ class PolymarketMarket:
     neg_risk: bool
     fee_rate_bps: int = 0
     from_reverse_search: bool = False
+    sports_market_type: str = ""
 
 
 def _parse_json_list(raw: Any) -> list[Any]:
@@ -671,6 +672,7 @@ class PolymarketClient:
                         neg_risk=bool(m.get("negRisk", False)),
                         fee_rate_bps=fee_bps,
                         from_reverse_search=from_reverse_search,
+                        sports_market_type=str(m.get("sportsMarketType") or "").strip(),
                     )
                 )
 

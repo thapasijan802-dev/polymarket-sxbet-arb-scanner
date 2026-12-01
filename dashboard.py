@@ -20,6 +20,7 @@ import httpx
 from pydantic import BaseModel
 
 from config import Settings, persist_env_updates
+from active_bets import fetch_sqlite_activity, fetch_sqlite_trades, reconcile_active_bets
 from executor import ArbExecutor
 from report import generate_report
 from scanner import ArbScanner
@@ -756,6 +757,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   <div class="tabs">
     <button class="tab-btn active" data-tab="scanner" onclick="switchTab('scanner', this)">Live Scanner</button>
+    <button class="tab-btn" data-tab="active-bets" onclick="switchTab('active-bets', this); loadActiveBets();">Active Bets (<span id="active-bets-badge">0</span>)</button>
     <button class="tab-btn" data-tab="trades" onclick="switchTab('trades', this)">Trades &amp; P&amp;L</button>
     <button class="tab-btn" data-tab="activity" onclick="switchTab('activity', this)">Activity Feed</button>
     <button class="tab-btn" data-tab="health" onclick="switchTab('health', this)">Health, Quarantine &amp; Cashflow</button>
@@ -810,6 +812,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <span id="scanner-count">Showing 0 markets</span>
         <span>Click any row to open live dual-venue price chart</span>
       </div>
+    </div>
+  </div>
+
+  <div id="tab-active-bets" class="tab-pane">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+      <div>
+        <h3 style="margin:0;color:#ffffff;">Active Bets &amp; Live Market Tracker</h3>
+        <div style="font-size:12px;color:#9ca3af;">Live reconciled positions across Polymarket &amp; SX Bet</div>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn" id="btn-ab-open" onclick="setActiveBetsFilter('open')">Open / Live</button>
+        <button class="btn" id="btn-ab-settled" onclick="setActiveBetsFilter('settled')">Recently Settled</button>
+        <button class="btn" onclick="loadActiveBets()">Refresh</button>
+      </div>
+    </div>
+    <div id="active-bets-container" style="display:grid;gap:12px;">
+      <div style="padding:18px;background:#0A0A0A;border:1px solid rgba(255,255,255,0.12);border-radius:10px;color:#9ca3af;">Loading live positions...</div>
     </div>
   </div>
 
@@ -1420,7 +1439,49 @@ function connectWs() {
   ws.onmessage = ev => render(JSON.parse(ev.data));
   ws.onclose = () => setTimeout(connectWs, 1500);
 }
+let activeBetsMode = 'open';
+let lastActiveBetsData = null;
+function setActiveBetsFilter(mode) {
+  activeBetsMode = mode;
+  renderActiveBets(lastActiveBetsData);
+}
+function badgeColor(badge) {
+  if (badge === 'HEDGED ARB') return 'background:rgba(16,185,129,0.18);color:#34d399;border:1px solid rgba(16,185,129,0.4);';
+  if (badge === 'SETTLING / REDEEMABLE') return 'background:rgba(245,158,11,0.18);color:#fbbf24;border:1px solid rgba(245,158,11,0.4);';
+  return 'background:rgba(239,68,68,0.18);color:#f87171;border:1px solid rgba(239,68,68,0.4);';
+}
+function renderActiveBets(data) {
+  const el = document.getElementById('active-bets-container');
+  if (!el || !data) return;
+  const badgeEl = document.getElementById('active-bets-badge');
+  if (badgeEl) badgeEl.textContent = String(data.open_count || 0);
+  if (activeBetsMode === 'settled') {
+    const rows = data.recently_settled || [];
+    if (!rows.length) { el.innerHTML = '<div style="padding:18px;background:#0A0A0A;border:1px solid rgba(255,255,255,0.12);border-radius:10px;color:#9ca3af;">No recently settled trades found.</div>'; return; }
+    el.innerHTML = rows.map(r => `<div style="padding:14px;background:#0A0A0A;border:1px solid rgba(255,255,255,0.12);border-radius:10px;display:flex;justify-content:space-between;align-items:center;"><div><div style="color:#fff;font-weight:600;">${r.title}</div><div style="font-size:12px;color:#9ca3af;">${r.outcome} · Stake $${Number(r.stake_usd||0).toFixed(2)} @ ${Number(r.avg_odds||0).toFixed(3)}</div></div><div style="font-weight:600;color:${r.won ? '#34d399' : '#f87171'};">${r.won ? 'WON' : 'LOST'}</div></div>`).join('');
+    return;
+  }
+  const cards = data.active_bets || [];
+  if (!cards.length) { el.innerHTML = '<div style="padding:18px;background:#0A0A0A;border:1px solid rgba(255,255,255,0.12);border-radius:10px;color:#9ca3af;">No open positions across Polymarket or SX Bet.</div>'; return; }
+  el.innerHTML = cards.map(c => {
+    const p = c.poly_leg, s = c.sx_leg;
+    const pHtml = p ? `<div style="flex:1;padding:12px;background:#050505;border:1px solid rgba(255,255,255,0.1);border-radius:8px;"><div style="font-size:11px;color:#9ca3af;">POLYMARKET</div><div style="color:#fff;font-weight:600;margin:4px 0;">${p.outcome} (${Number(p.current_size).toFixed(2)} sh)</div><div style="font-size:12px;color:#d1d5db;">${(p.avg_price*100).toFixed(1)}c -> ${(p.cur_price*100).toFixed(1)}c | PnL: $${Number(p.unrealized_pnl).toFixed(2)}</div><a href="${p.url}" target="_blank" style="font-size:11px;color:#fff;text-decoration:underline;">Open on Polymarket</a></div>` : '<div style="flex:1;padding:12px;background:#050505;border:1px solid rgba(255,255,255,0.08);border-radius:8px;color:#6b7280;">No Polymarket leg</div>';
+    const sHtml = s ? `<div style="flex:1;padding:12px;background:#050505;border:1px solid rgba(255,255,255,0.1);border-radius:8px;"><div style="font-size:11px;color:#9ca3af;">SX BET</div><div style="color:#fff;font-weight:600;margin:4px 0;">${s.outcome} ($${Number(s.stake_usd).toFixed(2)})</div><div style="font-size:12px;color:#d1d5db;">Odds: ${Number(s.avg_odds).toFixed(3)} | Payout: $${Number(s.potential_payout_usd).toFixed(2)}</div><a href="${s.url}" target="_blank" style="font-size:11px;color:#fff;text-decoration:underline;">Open on SX Bet</a></div>` : '<div style="flex:1;padding:12px;background:#050505;border:1px solid rgba(255,255,255,0.08);border-radius:8px;color:#6b7280;">No SX Bet leg</div>';
+    const warn = c.warning ? `<div style="margin-top:8px;padding:8px;background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.35);border-radius:6px;font-size:12px;color:#fca5a5;">${c.warning}</div>` : '';
+    return `<div style="padding:16px;background:#0A0A0A;border:1px solid rgba(255,255,255,0.14);border-radius:10px;"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;"><div style="color:#fff;font-weight:700;font-size:15px;">${c.event_title}</div><div style="display:flex;gap:8px;"><span style="padding:3px 8px;border-radius:999px;font-size:11px;background:rgba(255,255,255,0.08);color:#e5e7eb;">${c.status_pill}</span><span style="padding:3px 8px;border-radius:999px;font-size:11px;${badgeColor(c.hedge_badge)}">${c.hedge_badge}</span></div></div><div style="display:flex;gap:10px;flex-wrap:wrap;">${pHtml}${sHtml}</div><div style="margin-top:10px;font-size:12px;color:#d1d5db;">Total Risked: <b>$${Number(c.total_risked_usd).toFixed(2)}</b> · If Poly wins: <b>$${Number(c.if_poly_wins_payout).toFixed(2)} (${c.if_poly_wins_net>=0?'+':''}$${Number(c.if_poly_wins_net).toFixed(2)})</b> · If SX wins: <b>$${Number(c.if_sx_wins_payout).toFixed(2)} (${c.if_sx_wins_net>=0?'+':''}$${Number(c.if_sx_wins_net).toFixed(2)})</b></div>${warn}</div>`;
+  }).join('');
+}
+function loadActiveBets() {
+  fetch('/api/active-bets', {credentials: 'same-origin'}).then(r => r.json()).then(d => { lastActiveBetsData = d; renderActiveBets(d); }).catch(() => {});
+}
+function hydrateDurableHistory() {
+  fetch('/api/trades?mode=all&limit=200', {credentials: 'same-origin'}).then(r => r.json()).catch(() => {});
+  fetch('/api/activity?category=all&limit=200', {credentials: 'same-origin'}).then(r => r.json()).catch(() => {});
+}
 refreshSnapshot();
+hydrateDurableHistory();
+loadActiveBets();
+setInterval(loadActiveBets, 15000);
 connectWs();
 </script>
 </body>
@@ -1487,6 +1548,21 @@ def create_dashboard_app(state: DashboardState) -> FastAPI:
     async def api_history(match_key: str) -> JSONResponse:
         hist = state.scanner.get_price_history_snapshot([match_key]).get(match_key, [])
         return JSONResponse({"match_key": match_key, "points": hist})
+
+    @app.get("/api/trades", dependencies=[Depends(_require_auth)])
+    async def api_trades(mode: str = "all", limit: int = 200) -> JSONResponse:
+        trades = fetch_sqlite_trades(state.settings.sqlite_db_path, mode=mode, limit=limit)
+        return JSONResponse({"mode": mode, "count": len(trades), "trades": trades})
+
+    @app.get("/api/activity", dependencies=[Depends(_require_auth)])
+    async def api_activity(category: str = "all", limit: int = 200) -> JSONResponse:
+        items = fetch_sqlite_activity(state.settings.sqlite_db_path, category=category, limit=limit)
+        return JSONResponse({"category": category, "count": len(items), "activity": items})
+
+    @app.get("/api/active-bets", dependencies=[Depends(_require_auth)])
+    async def api_active_bets() -> JSONResponse:
+        data = await reconcile_active_bets(state.settings, state.executor.http)
+        return JSONResponse(data)
 
     @app.post("/api/auth/unlock", dependencies=[Depends(_require_auth)])
     async def api_auth_unlock(req: AuthUnlockRequest) -> JSONResponse:

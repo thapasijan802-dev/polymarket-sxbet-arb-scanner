@@ -396,7 +396,11 @@ class ArbScanner:
             self._evict_quarantined_pair(match_key, ts)
             if not already_q:
                 logger.critical("QUARANTINE_SUSPICIOUS_MARGIN | %s | %s", pair.event_title, q_reason)
-                if self.executor is not None:
+                if (
+                self.executor is not None
+                and pair.kickoff_ts > 0
+                and ts < (pair.kickoff_ts - float(self.settings.prematch_cutoff_sec))
+            ):
                     try:
                         loop = asyncio.get_running_loop()
                     except RuntimeError:
@@ -483,7 +487,11 @@ class ArbScanner:
             logger.info(msg)
             self._enqueue_alert(msg)
 
-            if self.executor is not None:
+            if (
+                self.executor is not None
+                and pair.kickoff_ts > 0
+                and ts < (pair.kickoff_ts - float(self.settings.prematch_cutoff_sec))
+            ):
                 try:
                     loop = asyncio.get_running_loop()
                 except RuntimeError:

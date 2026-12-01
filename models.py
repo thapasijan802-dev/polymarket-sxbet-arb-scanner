@@ -170,6 +170,8 @@ class ExecutionRecord(BaseModel):
         "GEOBLOCKED",
         "QUARANTINE_SUSPICIOUS_MARGIN",
         "ABORT_INVARIANT_MISMATCH",
+        "SKIP_INPLAY_OR_NEAR_START",
+        "SKIP_ALREADY_EXPOSED",
     ]
     trigger_ts_ms: int
     leg1_ack_ts_ms: int = 0

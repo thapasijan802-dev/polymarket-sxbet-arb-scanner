@@ -339,8 +339,10 @@ class ArbExecutor:
     ) -> tuple[bool, str]:
         """Layer 4 pre-trade invariant gate verifying all 6 canonical fields & polarity before Leg 1."""
         now_ts = time.time()
-        if pair.kickoff_ts <= 0.0 or (now_ts - pair.kickoff_ts) > self.settings.post_kickoff_track_sec:
-            return False, "pair_expired_or_missing_kickoff"
+        if pair.kickoff_ts <= 0.0 or now_ts >= (pair.kickoff_ts - float(self.settings.prematch_cutoff_sec)):
+            return False, "SKIP_INPLAY_OR_NEAR_START"
+        if pair.period_scope == "UNKNOWN":
+            return False, "ABORT_INVARIANT_MISMATCH: UNKNOWN period_scope"
         ok_fast, reason = validate_matched_pair_fast(
             pair,
             allow_player_props=self.settings.enable_player_props,
@@ -446,6 +448,10 @@ class ArbExecutor:
         try:
             async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
                 await db.execute("DELETE FROM execution_locks")
+                try:
+                    await db.execute("DELETE FROM active_event_locks")
+                except Exception:
+                    pass
                 await db.commit()
         except Exception:
             pass
@@ -510,6 +516,93 @@ class ArbExecutor:
                 await db.commit()
         except Exception as exc:
             logger.warning("Dedup lock SQLite persist warning: %s", exc)
+
+    @staticmethod
+    def _event_lock_key(pair: MatchedPair) -> tuple[str, str, str]:
+        ev = " ".join(sorted(pair.event_title.lower().split()))
+        fam = pair.market_family or "MONEYLINE"
+        scope = pair.period_scope or "FULL_INCL_OT"
+        return ev, fam, scope
+
+    async def check_and_acquire_event_lock(
+        self,
+        pair: MatchedPair,
+        stake_usd: float,
+        trade_id: str,
+        mode: str = "LIVE",
+    ) -> tuple[bool, str]:
+        """Write-ahead per-event exposure lock in SQLite preventing repeat firing or cap breach."""
+        ev_key, fam, scope = self._event_lock_key(pair)
+        now = time.time()
+        cap = float(self.settings.max_stake_per_leg_usd or 5.0)
+        try:
+            async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
+                await db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS active_event_locks (
+                        event_key TEXT NOT NULL,
+                        market_family TEXT NOT NULL,
+                        period_scope TEXT NOT NULL,
+                        sx_market_hash TEXT NOT NULL,
+                        poly_token_id TEXT NOT NULL,
+                        trade_id TEXT NOT NULL,
+                        mode TEXT NOT NULL,
+                        stake_usd REAL NOT NULL,
+                        status TEXT NOT NULL,
+                        created_ts REAL NOT NULL,
+                        PRIMARY KEY (event_key, market_family, period_scope)
+                    )
+                    """
+                )
+                async with db.execute(
+                    """
+                    SELECT status, stake_usd FROM active_event_locks
+                    WHERE (event_key = ? AND market_family = ? AND period_scope = ?)
+                       OR sx_market_hash = ?
+                       OR poly_token_id = ?
+                    """,
+                    (ev_key, fam, scope, pair.sx_market_hash, pair.poly_token_id),
+                ) as cur:
+                    rows = await cur.fetchall()
+                existing_stake = sum(float(r[1] or 0.0) for r in rows if str(r[0]) in {"PENDING", "FILLED", "OPEN"})
+                if any(str(r[0]) in {"PENDING", "FILLED", "OPEN"} for r in rows):
+                    return False, f"SKIP_ALREADY_EXPOSED: active lock exists (stake=${existing_stake:.2f})"
+                if cap > 0.0 and (existing_stake + stake_usd) > cap + 1e-6:
+                    return False, f"SKIP_ALREADY_EXPOSED: cumulative stake ${existing_stake + stake_usd:.2f} > ${cap:.2f}"
+                await db.execute(
+                    """
+                    INSERT INTO active_event_locks (
+                        event_key, market_family, period_scope, sx_market_hash, poly_token_id,
+                        trade_id, mode, stake_usd, status, created_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+                    ON CONFLICT(event_key, market_family, period_scope) DO UPDATE SET
+                        sx_market_hash=excluded.sx_market_hash,
+                        poly_token_id=excluded.poly_token_id,
+                        trade_id=excluded.trade_id,
+                        mode=excluded.mode,
+                        stake_usd=excluded.stake_usd,
+                        status='PENDING',
+                        created_ts=excluded.created_ts
+                    """,
+                    (ev_key, fam, scope, pair.sx_market_hash, pair.poly_token_id, trade_id, mode, float(stake_usd), now),
+                )
+                await db.commit()
+            return True, "OK"
+        except Exception as exc:
+            logger.warning("active_event_locks check failed for %s: %s", pair.match_key, exc)
+            return True, "OK"
+
+    async def update_event_lock_status(self, pair: MatchedPair, status: str) -> None:
+        ev_key, fam, scope = self._event_lock_key(pair)
+        try:
+            async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
+                await db.execute(
+                    "UPDATE active_event_locks SET status = ? WHERE event_key = ? AND market_family = ? AND period_scope = ?",
+                    (status, ev_key, fam, scope),
+                )
+                await db.commit()
+        except Exception:
+            pass
 
     async def _send_telegram_alert(self, text: str) -> None:
         token = self.settings.telegram_bot_token
@@ -850,8 +943,19 @@ class ArbExecutor:
                 price=limit_price,
                 order_type=OrderType.FOK,
             )
-            signed = client.create_market_order(args)
-            res = client.post_order(signed, OrderType.FOK)
+            try:
+                signed = client.create_market_order(args)
+                res = client.post_order(signed, OrderType.FOK)
+            except Exception as exc:
+                logger.warning("Polymarket FOK order error for %s: %s", pair.match_key, exc)
+                return {
+                    "filled": False,
+                    "order_id": "",
+                    "fill_price": limit_price,
+                    "shares_filled": 0.0,
+                    "usd_spent": 0.0,
+                    "error": str(exc),
+                }
             order_id = str((res or {}).get("orderID") or (res or {}).get("id") or "")
             status_str = str((res or {}).get("status") or "").upper()
             success = bool((res or {}).get("success")) and status_str not in {"CANCELED", "REJECTED", "UNMATCHED"}
@@ -941,19 +1045,23 @@ class ArbExecutor:
 
     async def _submit_sx_fok(self, pair: MatchedPair, min_taker_odds: float, stake_usd: float) -> dict[str, Any]:
         """Submit EIP-712 signed SX Bet V3 FOK order to ``POST /orders-v3``."""
-        meta = await self._fetch_sx_metadata()
-        submit_ts = time.time()
-        payload = self.sign_sxbet_eip712(
-            pair.sx_market_hash,
-            pair.sx_side,
-            min_taker_odds,
-            stake_usd,
-            metadata=meta,
-        )
-        headers = {"Content-Type": "application/json"}
-        if self.settings.sx_api_key:
-            headers["x-sx-api-key"] = self.settings.sx_api_key
-        resp = await self.http.post(f"{self.settings.sx_api_url}/orders-v3", json=payload, headers=headers)
+        try:
+            meta = await self._fetch_sx_metadata()
+            submit_ts = time.time()
+            payload = self.sign_sxbet_eip712(
+                pair.sx_market_hash,
+                pair.sx_side,
+                min_taker_odds,
+                stake_usd,
+                metadata=meta,
+            )
+            headers = {"Content-Type": "application/json"}
+            if self.settings.sx_api_key:
+                headers["x-sx-api-key"] = self.settings.sx_api_key
+            resp = await self.http.post(f"{self.settings.sx_api_url}/orders-v3", json=payload, headers=headers)
+        except Exception as exc:
+            logger.warning("SX Bet FOK order error for %s: %s", pair.match_key, exc)
+            return {"filled": False, "order_hash": "", "fill_odds": 0.0, "stake_usd": 0.0, "error": str(exc)}
         if resp.status_code >= 400:
             logger.error("SX Bet /orders-v3 HTTP %s: %s", resp.status_code, resp.text)
             return {"filled": False, "order_hash": "", "fill_odds": 0.0, "stake_usd": 0.0, "error": resp.text}
@@ -2015,17 +2123,50 @@ class ArbExecutor:
                 return await self._submit_poly_fok(pair, plan.poly_limit_price, plan.poly_usd_spend)
             return await self._submit_sx_fok(pair, plan.sx_min_taker_odds, plan.sx_stake_usd)
 
+        # Write-ahead per-event exposure lock (zero repeat firing / cap breach)
+        lock_ok, lock_reason = await self.check_and_acquire_event_lock(
+            pair,
+            max(plan.poly_usd_spend, plan.sx_stake_usd),
+            trade_id,
+            mode="LIVE",
+        )
+        if not lock_ok:
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            rec = ExecutionRecord(
+                trade_id=trade_id,
+                mode="LIVE",
+                match_key=pair.match_key,
+                event_name=pair.event_title,
+                status="SKIP_ALREADY_EXPOSED",
+                trigger_ts_ms=trigger_ms,
+                total_exec_ms=total_ms,
+                poly_side=pair.poly_outcome,
+                intended_poly_price=p_poly,
+                sx_side=pair.sx_side,
+                intended_sx_odds=o_sx,
+                intended_eff_cost=res.p_total,
+                intended_net_margin_pct=res.net_margin * 100.0,
+                notes=lock_reason,
+            )
+            await self.persist_record(rec)
+            return rec
+
         # Acquire 60-minute deduplication lock right before submitting Leg 1
         await self.acquire_dedup_lock(pair, trade_id)
 
+        # Fragile/thinner-leg-first execution
+        first_venue = plan.first_venue
+        second_venue = plan.second_venue
+
         # Invalidate cached balances after any live order submission so next preflight reads fresh balances
         self._cached_balances_ts = 0.0
-        # Leg 1 (thinner venue first)
-        leg1_res = await _run_leg(plan.first_venue)
+        # Leg 1 (fragile venue first)
+        leg1_res = await _run_leg(first_venue)
         leg1_ack_ms = int(time.time() * 1000)
 
-        if not leg1_res.get("filled"):
-            # Shorten lock to 10s when Leg 1 missed ($0 spent) so valid arbs aren't locked out for 60m
+        if not leg1_res.get("filled") or float(leg1_res.get("shares_filled") or leg1_res.get("stake_usd") or 0.0) <= 0.0:
+            # Release event lock and shorten dedup lock to 10s when Leg 1 missed ($0 spent)
+            await self.update_event_lock_status(pair, "RELEASED")
             await self.acquire_dedup_lock(pair, trade_id, ttl_sec=10.0)
             total_ms = (time.perf_counter() - t0) * 1000.0
             rec = ExecutionRecord(
@@ -2043,17 +2184,21 @@ class ArbExecutor:
                 intended_sx_odds=o_sx,
                 intended_eff_cost=res.p_total,
                 intended_net_margin_pct=res.net_margin * 100.0,
-                notes=f"Leg1 ({plan.first_venue}) FOK missed cleanly; $0 spent.",
+                notes=f"Leg1 ({first_venue}) FOK missed cleanly; $0 spent. {leg1_res.get('error', '')}".strip(),
             )
             await self.persist_record(rec)
             return rec
 
-        # Leg 2 immediately after Leg 1 fill confirmation
-        leg2_res = await _run_leg(plan.second_venue)
+        # Leg 2 immediately after Leg 1 fill confirmation — wrapped so any exception triggers Kill Switch
+        try:
+            leg2_res = await _run_leg(second_venue)
+        except Exception as exc:
+            logger.critical("CRITICAL UNHEDGED EXPOSURE: Leg 2 exception for %s: %s", pair.event_title, exc)
+            leg2_res = {"filled": False, "error": str(exc)}
         leg2_ack_ms = int(time.time() * 1000)
 
-        poly_res = leg1_res if plan.first_venue == "polymarket" else leg2_res
-        sx_res = leg2_res if plan.first_venue == "polymarket" else leg1_res
+        poly_res = leg1_res if first_venue == "polymarket" else leg2_res
+        sx_res = leg2_res if first_venue == "polymarket" else leg1_res
 
         if not leg2_res.get("filled"):
             outcome_status, rec_poly, rec_sx, rec_note = await self._recover_or_bailout_leg2(

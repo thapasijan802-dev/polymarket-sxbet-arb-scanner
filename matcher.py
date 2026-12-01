@@ -253,8 +253,21 @@ _SECOND_HALF_RE = re.compile(r"\b(?:2nd\s+half|second\s+half|2h)\b", re.IGNORECA
 _Q_PERIOD_RE = re.compile(r"\b(?:([1-4])(?:st|nd|rd|th)?\s+quarter|([1-4])q|q([1-4]))\b", re.IGNORECASE)
 _P_PERIOD_RE = re.compile(r"\b(?:([1-3])(?:st|nd|rd)?\s+period|([1-3])p|p([1-3]))\b", re.IGNORECASE)
 _SET_PERIOD_RE = re.compile(r"\b(?:set\s*([1-5])|([1-5])(?:st|nd|rd|th)\s+set)\b", re.IGNORECASE)
-_MAP_PERIOD_RE = re.compile(r"\bmap\s*([1-5])\b", re.IGNORECASE)
+_MAP_PERIOD_RE = re.compile(r"\b(?:(?:map|game)\s*([1-5])|([1-5])(?:st|nd|rd|th)\s+map)\b", re.IGNORECASE)
+_INNING_1_RE = re.compile(r"\b(?:1st\s+inning|first\s+inning|inning\s*1)\b", re.IGNORECASE)
 _F5_RE = re.compile(r"\b(?:f5|first\s+5\s+innings|first\s+five)\b", re.IGNORECASE)
+
+_FULL_MATCH_SCOPES = frozenset({"FULL_MATCH", "FULL_INCL_OT", "FULL_REGULATION"})
+
+_SX_ESPORTS_FULL_TYPES = frozenset({52, 1536, 3})
+_SX_ESPORTS_MAP_TYPES: dict[int, str] = {
+    13371: "MAP_1", 13378: "MAP_1", 13385: "MAP_1",
+    13372: "MAP_2", 13379: "MAP_2", 13386: "MAP_2",
+    13373: "MAP_3", 13380: "MAP_3", 13387: "MAP_3",
+    13374: "MAP_4", 13381: "MAP_4", 13388: "MAP_4",
+    13375: "MAP_5", 13382: "MAP_5", 13389: "MAP_5",
+}
+_SX_TENNIS_SET_TYPES: dict[int, str] = {202: "SET_1", 203: "SET_2", 204: "SET_3"}
 
 
 def classify_period_scope(
@@ -262,10 +275,28 @@ def classify_period_scope(
     *,
     sport: str = "",
     market_type: int = 0,
+    group1: str = "",
+    sports_market_type: str = "",
     is_1x2_binary: bool = False,
 ) -> str:
     """Classify settlement timeframe so ``FULL_REGULATION`` never crosses with ``FULL_INCL_OT`` or sub-periods."""
-    low = text.lower()
+    # 1. Explicit SX Bet numeric market_type IDs take highest precedence
+    if market_type > 0:
+        if sport == "esports":
+            if market_type in _SX_ESPORTS_MAP_TYPES:
+                return _SX_ESPORTS_MAP_TYPES[market_type]
+            if market_type in _SX_ESPORTS_FULL_TYPES:
+                return "FULL_INCL_OT"
+        elif sport == "tennis":
+            if market_type in _SX_TENNIS_SET_TYPES:
+                return _SX_TENNIS_SET_TYPES[market_type]
+            if market_type in {52, 166, 201}:
+                return "FULL_INCL_OT"
+        elif sport in {"basketball", "american_football"}:
+            if market_type in {63, 77, 53}:
+                return "FIRST_HALF"
+
+    low = f"{text} {group1} {sports_market_type}".lower()
     if _FIRST_HALF_RE.search(low):
         return "FIRST_HALF"
     if _SECOND_HALF_RE.search(low):
@@ -286,9 +317,18 @@ def classify_period_scope(
         return f"SET_{idx}"
     mm = _MAP_PERIOD_RE.search(low)
     if mm:
-        return f"MAP_{mm.group(1)}"
+        idx = next(g for g in mm.groups() if g)
+        return f"MAP_{idx}"
+    if _INNING_1_RE.search(low):
+        return "INNING_1"
     if _F5_RE.search(low):
         return "F5"
+
+    # Never classify unverified SX Bet esports market types as FULL_MATCH/FULL_INCL_OT
+    if sport == "esports" and market_type > 0 and market_type not in _SX_ESPORTS_FULL_TYPES:
+        if any(k in low for k in ("series", "match winner", "bo1", "bo3", "bo5")):
+            return "FULL_INCL_OT"
+        return "UNKNOWN"
 
     if any(k in low for k in ("to advance", "qualify", "incl. ot", "including overtime", "incl ot")):
         return "FULL_INCL_OT"
@@ -613,9 +653,11 @@ def parse_poly_canonical(poly: PolymarketMarket, *, outcome_idx: int = 0) -> Can
     poly_outs = [o.strip().lower() for o in poly.outcomes]
     q_low = poly.question.lower()
 
+    poly_smt = str(getattr(poly, "sports_market_type", "") or "")
+
     # 1. Both Teams To Score (BTTS)
     if poly_outs == ["yes", "no"] and ("both teams to score" in q_low or re.search(r"\bbtts\b", q_low)):
-        p_scope = classify_period_scope(poly.question, sport=sport, is_1x2_binary=True)
+        p_scope = classify_period_scope(poly.question, sport=sport, group1=poly.group_item_title, sports_market_type=poly_smt, is_1x2_binary=True)
         return CanonicalMarket(
             sport=sport,
             league=" ".join(poly.sport_tags[:2]),
@@ -635,7 +677,7 @@ def parse_poly_canonical(poly: PolymarketMarket, *, outcome_idx: int = 0) -> Can
     # 2. Player Props (Over/Under .5)
     prop_stat, prop_player = _extract_player_prop_details(poly.question)
     if prop_stat or _has_colon_subject_prop(poly.question):
-        p_scope = classify_period_scope(poly.question, sport=sport)
+        p_scope = classify_period_scope(poly.question, sport=sport, group1=poly.group_item_title, sports_market_type=poly_smt)
         m_type: Any = "PLAYER_PROP"
         s_type = prop_stat or "OTHER_PLAYER_PROP"
         if out_low == "over" or out_low.startswith("over "):
@@ -663,7 +705,7 @@ def parse_poly_canonical(poly: PolymarketMarket, *, outcome_idx: int = 0) -> Can
     # 3. Single-Team Totals vs Full Game Totals
     if kind == "total":
         tt_target = _extract_poly_team_total_target(poly)
-        p_scope = classify_period_scope(f"{poly.question} {poly.group_item_title}", sport=sport, market_type=2 if sport == "soccer" else 28)
+        p_scope = classify_period_scope(f"{poly.question} {poly.group_item_title}", sport=sport, group1=poly.group_item_title, sports_market_type=poly_smt, market_type=2 if sport == "soccer" else 28)
         s_type = _canonical_total_stat_type(sport, f"{poly.question} {poly.group_item_title}")
         if out_low == "over" or out_low.startswith("over "):
             o_side = "OVER"
@@ -690,7 +732,7 @@ def parse_poly_canonical(poly: PolymarketMarket, *, outcome_idx: int = 0) -> Can
     # 4. Spread / Handicap (.5)
     if kind == "spread":
         m_type = "SPREAD"
-        p_scope = classify_period_scope(poly.question, sport=sport)
+        p_scope = classify_period_scope(poly.question, sport=sport, group1=poly.group_item_title, sports_market_type=poly_smt)
         if sport == "tennis":
             s_type = "SET_HANDICAP" if ("set handicap" in q_low or "sets" in q_low) else "GAME_HANDICAP"
         elif sport == "esports":
@@ -720,7 +762,7 @@ def parse_poly_canonical(poly: PolymarketMarket, *, outcome_idx: int = 0) -> Can
     if poly_outs == ["yes", "no"]:
         is_draw_q = ("draw" in q_low or "tie" in q_low) and ("end in a draw" in q_low or "end in a tie" in q_low or poly.group_item_title.strip().lower() == "draw")
         if is_draw_q:
-            p_scope = classify_period_scope(poly.question, sport=sport, is_1x2_binary=True)
+            p_scope = classify_period_scope(poly.question, sport=sport, group1=poly.group_item_title, sports_market_type=poly_smt, is_1x2_binary=True)
             return CanonicalMarket(
                 sport=sport,
                 league=" ".join(poly.sport_tags[:2]),
@@ -738,7 +780,7 @@ def parse_poly_canonical(poly: PolymarketMarket, *, outcome_idx: int = 0) -> Can
             )
         is_win_q = "win" in q_low or "to beat" in q_low or sport == "soccer"
         if is_win_q:
-            p_scope = classify_period_scope(poly.question, sport=sport, is_1x2_binary=True)
+            p_scope = classify_period_scope(poly.question, sport=sport, group1=poly.group_item_title, sports_market_type=poly_smt, is_1x2_binary=True)
             ent = normalize_name(poly.group_item_title or poly.question)
             return CanonicalMarket(
                 sport=sport,
@@ -755,7 +797,7 @@ def parse_poly_canonical(poly: PolymarketMarket, *, outcome_idx: int = 0) -> Can
                 period_scope=p_scope,
                 target_entity=ent,
             )
-        p_scope = classify_period_scope(poly.question, sport=sport)
+        p_scope = classify_period_scope(poly.question, sport=sport, group1=poly.group_item_title, sports_market_type=poly_smt)
         ent = normalize_name(poly.question)
         return CanonicalMarket(
             sport=sport,
@@ -773,7 +815,7 @@ def parse_poly_canonical(poly: PolymarketMarket, *, outcome_idx: int = 0) -> Can
             target_entity=ent,
         )
 
-    p_scope = classify_period_scope(poly.question, sport=sport)
+    p_scope = classify_period_scope(poly.question, sport=sport, group1=poly.group_item_title, sports_market_type=poly_smt)
     t_norm = normalize_name(out_raw)
     return CanonicalMarket(
         sport=sport,
@@ -804,10 +846,11 @@ def parse_sx_canonical(sx: SXBetMarket, *, sx_side: int = 1) -> CanonicalMarket:
     target_raw = sx.outcome_one_name if sx_side == 1 else sx.outcome_two_name
     target_low = target_raw.strip().lower()
     both_out = f"{o1_low} {o2_low}"
+    sx_group1 = str(getattr(sx, "group1", "") or "")
 
     # 1. BTTS
     if "both teams to score" in both_out or re.search(r"\bbtts\b", both_out):
-        p_scope = classify_period_scope(both_out, sport=sport, market_type=sx.market_type, is_1x2_binary=True)
+        p_scope = classify_period_scope(both_out, sport=sport, market_type=sx.market_type, group1=sx_group1, is_1x2_binary=True)
         return CanonicalMarket(
             sport=sport,
             league=sx.league_label,
@@ -827,7 +870,7 @@ def parse_sx_canonical(sx: SXBetMarket, *, sx_side: int = 1) -> CanonicalMarket:
     # 2. Named Over/Under or Player Props (distinguish Team Total vs Player Prop cleanly)
     is_named_sx_ou = sx.line is not None and ("over" in o1_low or "under" in o1_low) and not o1_low.startswith(("over", "under"))
     prop_stat, _ = _extract_player_prop_details(both_out)
-    p_scope = classify_period_scope(both_out, sport=sport, market_type=sx.market_type, is_1x2_binary=(sx.market_type == 1))
+    p_scope = classify_period_scope(both_out, sport=sport, market_type=sx.market_type, group1=sx_group1, is_1x2_binary=(sx.market_type == 1))
 
     if is_named_sx_ou and not prop_stat and sx.market_type not in {995, 1196, 1200, 2400}:
         subj_raw = re.split(r"\s+(?:over|under)\b", sx.outcome_one_name, maxsplit=1, flags=re.IGNORECASE)[0]
@@ -1184,8 +1227,14 @@ def validate_matched_pair_fast(
 
     p_scope = classify_period_scope(pair.poly_question, sport=pair.sport, is_1x2_binary=(o1_low.startswith("not ") or o2_low.startswith("not ") or bool(is_btts)))
     s_scope = classify_period_scope(sx_text_raw, sport=pair.sport, market_type=pair.sx_market_type, is_1x2_binary=(o1_low.startswith("not ") or o2_low.startswith("not ") or bool(is_btts)))
+    if p_scope == "UNKNOWN" or s_scope == "UNKNOWN" or pair.period_scope == "UNKNOWN":
+        return False, f"Unverified or UNKNOWN period_scope ({p_scope} vs {s_scope})"
+    if (p_scope in _FULL_MATCH_SCOPES) != (s_scope in _FULL_MATCH_SCOPES):
+        return False, f"Hard reject: full-match vs sub-period scope mismatch ({p_scope} vs {s_scope})"
     if p_scope != s_scope:
         return False, f"period_scope mismatch ({p_scope} vs {s_scope})"
+    if pair.period_scope and pair.period_scope != p_scope:
+        return False, f"pair.period_scope ({pair.period_scope}) != verified scope ({p_scope})"
 
     if is_btts:
         p_yn = "YES" if p_out_low == "yes" else ("NO" if p_out_low == "no" else "")
@@ -1391,7 +1440,8 @@ def deterministic_verify_pair(
         return "REJECTED", None, 0.99, "Kickoff timestamp diverges > 1h (3600s)"
 
     poly_text_raw = f"{poly.question} {poly.group_item_title} {poly.event_title}".lower()
-    sx_text_raw = f"{sx.outcome_one_name} {sx.outcome_two_name}".lower()
+    sx_group1 = str(getattr(sx, "group1", "") or "")
+    sx_text_raw = f"{sx.outcome_one_name} {sx.outcome_two_name} {sx_group1}".lower()
 
     # Layer 2 reverse-search hardening: never auto-promote weak/fuzzy reverse-search hits
     if getattr(poly, "from_reverse_search", False):
@@ -1418,6 +1468,23 @@ def deterministic_verify_pair(
     sx_series = set(_SERIES_LEN_RE.findall(sx_text_raw))
     if poly_series and sx_series and poly_series != sx_series:
         return "REJECTED", None, 0.99, "Esports series format mismatch"
+
+    poly_scope_chk = classify_period_scope(
+        poly.question,
+        sport=sport,
+        group1=poly.group_item_title,
+        sports_market_type=str(getattr(poly, "sports_market_type", "") or ""),
+    )
+    sx_scope_chk = classify_period_scope(
+        sx_text_raw,
+        sport=sport,
+        market_type=sx.market_type,
+        group1=sx_group1,
+    )
+    if poly_scope_chk == "UNKNOWN" or sx_scope_chk == "UNKNOWN":
+        return "REJECTED", None, 0.99, f"Unverified or UNKNOWN period_scope ({poly_scope_chk} vs {sx_scope_chk})"
+    if poly_scope_chk != sx_scope_chk and not ("3-way" in poly_text_raw or "3 way" in poly_text_raw):
+        return "REJECTED", None, 0.99, f"Period scope mismatch ({poly_scope_chk} vs {sx_scope_chk})"
 
     # 3. Void/push outcome hard exclude (ignore SX standard NO_CONTEST / NO_GAME / NO_GAME_OR_EVEN cancel clauses)
     void_up = sx.outcome_void_name.strip().upper()

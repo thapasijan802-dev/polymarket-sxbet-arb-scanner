@@ -35,6 +35,7 @@ class SXBetMarket:
     outcome_void_name: str
     line: float | None
     kickoff_ts: float
+    group1: str = ""
 
 
 def _parse_sx_gametime(raw: Any) -> float | None:
@@ -212,6 +213,7 @@ class SXBetClient:
                         outcome_void_name=str(m.get("outcomeVoidName") or "").strip(),
                         line=line_val,
                         kickoff_ts=kickoff,
+                        group1=str(m.get("group1") or "").strip(),
                     )
                 )
 

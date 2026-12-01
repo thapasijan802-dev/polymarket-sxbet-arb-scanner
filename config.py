@@ -59,6 +59,7 @@ class Settings(BaseModel):
     enable_spreads: bool = Field(default=False)
 
     matcher_interval_sec: int = Field(default=5, ge=1)
+    prematch_cutoff_sec: float = Field(default=120.0, ge=0.0)
     post_kickoff_track_sec: float = Field(default=14400.0, ge=0.0)
     stale_tick_max_diff_sec: float = Field(default=2.0, gt=0.0)
     heartbeat_timeout_sec: float = Field(default=15.0, gt=1.0)
@@ -165,6 +166,7 @@ def get_settings() -> Settings:
         enable_player_props=_parse_bool(os.getenv("ENABLE_PLAYER_PROPS"), False),
         enable_spreads=_parse_bool(os.getenv("ENABLE_SPREADS"), False),
         matcher_interval_sec=_parse_int(os.getenv("MATCHER_INTERVAL_SEC"), 5),
+        prematch_cutoff_sec=_parse_float(os.getenv("PREMATCH_CUTOFF_SEC"), 120.0),
         post_kickoff_track_sec=_parse_float(os.getenv("POST_KICKOFF_TRACK_SEC"), 14400.0),
         stale_tick_max_diff_sec=_parse_float(os.getenv("STALE_TICK_MAX_DIFF_SEC"), 2.0),
         heartbeat_timeout_sec=_parse_float(os.getenv("HEARTBEAT_TIMEOUT_SEC"), 15.0),
