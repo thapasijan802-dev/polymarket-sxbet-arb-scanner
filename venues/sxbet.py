@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
+import math
 import time
 from typing import Any
 
@@ -197,6 +198,8 @@ class SXBetClient:
                     try:
                         line_val = float(raw_line)
                     except (TypeError, ValueError):
+                        line_val = None
+                    if line_val is not None and not math.isfinite(line_val):
                         line_val = None
 
                 markets.append(

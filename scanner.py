@@ -130,6 +130,9 @@ class ArbScanner:
         # Pre-verified O(1) pair identity cache so hot-path trigger adds ~0.1us overhead
         self._verified_pair_cache: dict[str, tuple[bool, str]] = {}
         self._quarantined_pairs: dict[str, dict[str, Any]] = {}
+        self.last_hot_refresh_ts: float = 0.0
+        self.last_full_refresh_ts: float = 0.0
+        self.last_full_refresh_duration_sec: float = 0.0
 
     def update_pairs(self, pairs: list[MatchedPair]) -> None:
         """Hot-swap active matched pairs without dropping running WebSocket streams."""
@@ -385,6 +388,7 @@ class ArbScanner:
                 "market_family": infer_market_family(pair),
                 "poly_question": pair.poly_question,
                 "poly_outcome": pair.poly_outcome,
+                "poly_line": pair.poly_line if pair.poly_line is not None else (abs(pair.sx_line) if pair.sx_line is not None else None),
                 "sx_event": f"{pair.sx_outcome_one} vs {pair.sx_outcome_two}",
                 "sx_target_outcome_name": pair.sx_target_outcome_name,
                 "sx_line": pair.sx_line,
@@ -436,6 +440,7 @@ class ArbScanner:
                 "market_family": infer_market_family(pair),
                 "poly_question": pair.poly_question,
                 "poly_outcome": pair.poly_outcome,
+                "poly_line": pair.poly_line if pair.poly_line is not None else (abs(pair.sx_line) if pair.sx_line is not None else None),
                 "sx_event": f"{pair.sx_outcome_one} vs {pair.sx_outcome_two}",
                 "sx_target_outcome_name": pair.sx_target_outcome_name,
                 "sx_line": pair.sx_line,
@@ -806,6 +811,7 @@ class ArbScanner:
                             "verified_by": pair.verified_by,
                             "poly_question": pair.poly_question,
                             "poly_outcome": pair.poly_outcome,
+                "poly_line": pair.poly_line if pair.poly_line is not None else (abs(pair.sx_line) if pair.sx_line is not None else None),
                             "poly_outcome_label": poly_label,
                             "sx_taker_outcome_label": sx_label,
                             "sx_match_desc": sx_match_desc,
@@ -853,6 +859,7 @@ class ArbScanner:
                             "verified_by": pair.verified_by,
                             "poly_question": pair.poly_question,
                             "poly_outcome": pair.poly_outcome,
+                "poly_line": pair.poly_line if pair.poly_line is not None else (abs(pair.sx_line) if pair.sx_line is not None else None),
                             "poly_outcome_label": poly_label,
                             "sx_taker_outcome_label": sx_label,
                             "sx_match_desc": sx_match_desc,
@@ -950,6 +957,7 @@ class ArbScanner:
                         "verified_by": pair.verified_by,
                         "poly_question": pair.poly_question,
                         "poly_outcome": pair.poly_outcome,
+                "poly_line": pair.poly_line if pair.poly_line is not None else (abs(pair.sx_line) if pair.sx_line is not None else None),
                         "poly_outcome_label": poly_label,
                         "sx_taker_outcome_label": sx_label,
                         "sx_match_desc": sx_match_desc,
@@ -1053,6 +1061,8 @@ class ArbScanner:
                 if sync_tasks:
                     await asyncio.gather(*sync_tasks)
                 elapsed = time.perf_counter() - t_sync
+                self.last_full_refresh_ts = time.time()
+                self.last_full_refresh_duration_sec = round(elapsed, 2)
                 logger.info(
                     "Continuous price sync OK (%.1fs) | %d SX hashes & %d Poly tokens refreshed",
                     elapsed,
@@ -1063,6 +1073,55 @@ class ArbScanner:
                 raise
             except Exception as exc:
                 logger.warning("Periodic REST quote refresh error: %s", exc)
+
+    def hot_tier_instruments(self, n: int) -> tuple[list[str], list[str]]:
+        """Poly tokens & SX hashes of the ``n`` pairs closest to an arb (lowest raw implied sum)."""
+        if n <= 0:
+            return [], []
+        scored: list[tuple[float, str]] = []
+        for mk, entry in self.LIVE_BOOK.items():
+            p = float(entry.get("poly_ask") or 0.0)
+            o = float(entry.get("sx_odds") or 0.0)
+            implied = (p + 1.0 / o) if (0.0 < p < 1.0 and o > 1.0) else 9.0
+            scored.append((implied, mk))
+        scored.sort()
+        toks: list[str] = []
+        hashes: list[str] = []
+        for _imp, mk in scored[:n]:
+            pair = self._pairs.get(mk)
+            if pair is None:
+                continue
+            toks.append(pair.poly_token_id)
+            hashes.append(pair.sx_market_hash)
+        return list(dict.fromkeys(toks)), list(dict.fromkeys(hashes))
+
+    async def _hot_tier_refresh_loop(self, stop_event: asyncio.Event, interval_sec: float = 3.0) -> None:
+        """Every ~3s re-snapshot the near-arb tier so its quote freshness stays ~0-5s (full sweep covers the rest)."""
+        n = int(self.settings.quote_hot_tier_size)
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
+                break
+            except asyncio.TimeoutError:
+                pass
+            if n <= 0:
+                continue
+            toks, hashes = self.hot_tier_instruments(n)
+            if not toks and not hashes:
+                continue
+            try:
+                tasks: list[Any] = []
+                if hashes and self._venue_ready.get("sxbet"):
+                    tasks.append(self.resync_sxbet(hashes))
+                if toks and self._venue_ready.get("polymarket"):
+                    tasks.append(self.resync_polymarket(toks))
+                if tasks:
+                    await asyncio.gather(*tasks)
+                self.last_hot_refresh_ts = time.time()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Hot-tier quote refresh error: %s", exc)
 
     async def _gc_loop(self, stop_event: asyncio.Event, interval_sec: float = 600.0) -> None:
         """Periodic garbage collection of expired markets so WebSocket shards auto-unsubscribe."""
@@ -1102,12 +1161,16 @@ class ArbScanner:
         tg_task = asyncio.create_task(self._telegram_worker(stop_event), name="telegram_worker")
         telemetry_task = asyncio.create_task(self._telemetry_loop(stop_event), name="telemetry_worker")
         rest_refresh_task = asyncio.create_task(
-            self._periodic_rest_refresh_loop(stop_event, interval_sec=45.0),
+            self._periodic_rest_refresh_loop(stop_event, interval_sec=float(self.settings.quote_full_refresh_sec)),
             name="rest_refresh_worker",
+        )
+        hot_refresh_task = asyncio.create_task(
+            self._hot_tier_refresh_loop(stop_event, interval_sec=float(self.settings.quote_hot_refresh_sec)),
+            name="hot_refresh_worker",
         )
         gc_task = asyncio.create_task(self._gc_loop(stop_event, interval_sec=600.0), name="gc_worker")
 
         try:
-            await asyncio.gather(poly_task, sx_task, persist_task, tg_task, telemetry_task, rest_refresh_task, gc_task)
+            await asyncio.gather(poly_task, sx_task, persist_task, tg_task, telemetry_task, rest_refresh_task, hot_refresh_task, gc_task)
         finally:
             self.flush_open_arbs()

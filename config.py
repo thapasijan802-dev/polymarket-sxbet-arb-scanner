@@ -68,6 +68,13 @@ class Settings(BaseModel):
     allow_soccer_1x2_binary: bool = Field(default=False)
 
     matcher_interval_sec: int = Field(default=5, ge=1)
+    discovery_interval_sec: float = Field(default=90.0, ge=10.0)
+    gemini_verify_batch_size: int = Field(default=150, ge=1, le=1000)
+    gemini_verify_concurrency: int = Field(default=8, ge=1, le=32)
+    prune_started_pairs: bool = Field(default=True)
+    quote_hot_refresh_sec: float = Field(default=3.0, ge=1.0)
+    quote_hot_tier_size: int = Field(default=150, ge=0, le=2000)
+    quote_full_refresh_sec: float = Field(default=20.0, ge=5.0)
     prematch_cutoff_sec: float = Field(default=120.0, ge=0.0)
     post_kickoff_track_sec: float = Field(default=14400.0, ge=0.0)
     stale_tick_max_diff_sec: float = Field(default=2.0, gt=0.0)
@@ -195,6 +202,13 @@ def get_settings() -> Settings:
         enable_spreads=_parse_bool(os.getenv("ENABLE_SPREADS"), False),
         allow_soccer_1x2_binary=_parse_bool(os.getenv("ALLOW_SOCCER_1X2_BINARY"), False),
         matcher_interval_sec=_parse_int(os.getenv("MATCHER_INTERVAL_SEC"), 5),
+        discovery_interval_sec=_parse_float(os.getenv("DISCOVERY_INTERVAL_SEC"), 90.0),
+        gemini_verify_batch_size=_parse_int(os.getenv("GEMINI_VERIFY_BATCH_SIZE"), 150),
+        gemini_verify_concurrency=_parse_int(os.getenv("GEMINI_VERIFY_CONCURRENCY"), 8),
+        prune_started_pairs=_parse_bool(os.getenv("PRUNE_STARTED_PAIRS"), True),
+        quote_hot_refresh_sec=_parse_float(os.getenv("QUOTE_HOT_REFRESH_SEC"), 3.0),
+        quote_hot_tier_size=_parse_int(os.getenv("QUOTE_HOT_TIER_SIZE"), 150),
+        quote_full_refresh_sec=_parse_float(os.getenv("QUOTE_FULL_REFRESH_SEC"), 20.0),
         prematch_cutoff_sec=_parse_float(os.getenv("PREMATCH_CUTOFF_SEC"), 120.0),
         post_kickoff_track_sec=_parse_float(os.getenv("POST_KICKOFF_TRACK_SEC"), 14400.0),
         stale_tick_max_diff_sec=_parse_float(os.getenv("STALE_TICK_MAX_DIFF_SEC"), 2.0),

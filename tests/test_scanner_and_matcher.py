@@ -504,6 +504,7 @@ def test_hockey_two_way_and_inplay_tracking_until_end(tmp_path) -> None:
         sx_win_fee=0.01,
         min_net_margin=0.005,
         post_kickoff_track_sec=14400.0,
+        prune_started_pairs=False,  # legacy in-play tracking mode
         sqlite_db_path=tmp_path / "db.sqlite",
         matched_pairs_json_path=tmp_path / "pairs.json",
         arbs_csv_path=tmp_path / "arbs.csv",

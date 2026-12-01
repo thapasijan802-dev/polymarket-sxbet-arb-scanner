@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 import logging
 import time
 from typing import Any
@@ -52,6 +53,7 @@ class PolymarketMarket:
     fee_rate_bps: int = 0
     from_reverse_search: bool = False
     sports_market_type: str = ""
+    line: float | None = None
 
 
 def _parse_json_list(raw: Any) -> list[Any]:
@@ -69,6 +71,17 @@ def _parse_json_list(raw: Any) -> list[Any]:
         except orjson.JSONDecodeError:
             return []
     return []
+
+
+def _parse_gamma_line(raw: Any) -> float | None:
+    """Parse Gamma's numeric ``line`` field; None when absent or non-finite."""
+    if raw is None or raw == "":
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
 
 
 def _parse_iso_timestamp(raw: Any) -> float | None:
@@ -673,6 +686,7 @@ class PolymarketClient:
                         fee_rate_bps=fee_bps,
                         from_reverse_search=from_reverse_search,
                         sports_market_type=str(m.get("sportsMarketType") or "").strip(),
+                        line=_parse_gamma_line(m.get("line")),
                     )
                 )
 

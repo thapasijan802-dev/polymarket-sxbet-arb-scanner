@@ -28,6 +28,8 @@ from models import MatchedPair
 
 def _classify_purge_reason(reason: str) -> str:
     low = reason.lower()
+    if "line_value mismatch" in low or "unknown_line" in low or "half line" in low or "quarter" in low:
+        return "line_value_mismatch_or_unknown_line"
     if "settlement parity" in low or "not allowlisted" in low or "unknown polymarket" in low:
         return "settlement_parity_or_unknown_type"
     if "player prop" in low:
@@ -122,7 +124,7 @@ def audit_and_purge_sqlite(
         for qmk, qst, qrsn, qpj in purged_keys:
             # Parity-only purges (legacy rows lacking allowlist stamps) are re-evaluable: the matcher
             # re-derives them under the stricter gate, so they must NOT be permanently quarantined.
-            if _classify_purge_reason(qrsn) != "settlement_parity_or_unknown_type":
+            if _classify_purge_reason(qrsn) not in {"settlement_parity_or_unknown_type", "line_value_mismatch_or_unknown_line"}:
                 con.execute(
                     """
                     INSERT OR REPLACE INTO quarantined_pairs (match_key, status, reason, payload_json, quarantined_at_ts)

@@ -69,6 +69,7 @@ class MatchedPair(BaseModel):
     poly_sports_market_type: str = ""
     poly_group_item_title: str = ""
     settlement_rule_code: str = ""
+    poly_line: float | None = None
 
 
 class OrderBookTick(BaseModel):

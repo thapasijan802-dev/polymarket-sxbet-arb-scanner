@@ -47,25 +47,57 @@ def _configure_logging(level_name: str) -> None:
 async def _matcher_loop(
     matcher: HybridMatcher,
     scanner: ArbScanner,
-    interval_sec: int,
+    interval_sec: float,
     stop_event: asyncio.Event,
 ) -> None:
-    """Continuously 24/7 refresh active catalogs and push verified 2-way pairs into RAM."""
-    pause_sec = max(1.0, float(min(interval_sec, 10)))
+    """24/7 discovery worker: catalogs + deterministic pass every ``interval_sec`` (Gemini runs separately)."""
+    import time as _t
+
+    log = logging.getLogger("matcher")
     while not stop_event.is_set():
+        t0 = _t.time()
         try:
-            logging.getLogger("matcher").info("Continuous 24/7 catalog discovery scan starting...")
-            pairs = await matcher.run_once(drain=False, default_batch_cap=60)
+            log.info("24/7 discovery cycle starting (interval=%.0fs)", interval_sec)
+            pairs = await matcher.run_once(drain=False, run_gemini=False)
             scanner.update_pairs(pairs)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logging.getLogger(__name__).exception("Continuous matcher cycle failed: %s", exc)
-
+            matcher.discovery_stats["last_discovery_error"] = f"{type(exc).__name__}: {exc}"[:300]
+            logging.getLogger(__name__).exception("Discovery cycle failed (loop continues): %s", exc)
+        pause = max(1.0, float(interval_sec) - (_t.time() - t0))
+        matcher.next_discovery_ts = _t.time() + pause
         try:
-            import time as _t
-            matcher.next_discovery_ts = _t.time() + pause_sec
-            await asyncio.wait_for(stop_event.wait(), timeout=pause_sec)
+            await asyncio.wait_for(stop_event.wait(), timeout=pause)
+            break
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _gemini_loop(
+    matcher: HybridMatcher,
+    scanner: ArbScanner,
+    stop_event: asyncio.Event,
+    *,
+    idle_sec: float = 10.0,
+) -> None:
+    """24/7 Gemini worker: drains the ambiguous-candidate queue in concurrent batches, never blocking discovery."""
+    while not stop_event.is_set():
+        worked = False
+        try:
+            res = await matcher.run_gemini_batch()
+            worked = res.get("queried", 0) > 0
+            if res.get("promoted", 0) > 0:
+                scanner.update_pairs(await matcher.load_active_pairs())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logging.getLogger(__name__).exception("Gemini batch failed (loop continues): %s", exc)
+        if worked:
+            await asyncio.sleep(0)
+            continue
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=idle_sec)
             break
         except asyncio.TimeoutError:
             pass
@@ -195,7 +227,7 @@ async def run_engine(
             logger.info("Loaded %d cached verified pairs from storage; starting scanner immediately", len(cached_pairs))
         else:
             try:
-                initial_pairs = await matcher.run_once(drain=drain_init)
+                initial_pairs = await matcher.run_once(drain=drain_init, run_gemini=False)
                 scanner.update_pairs(initial_pairs)
             except Exception as exc:
                 logger.warning("Initial matcher discovery failed: %s", exc)
@@ -211,7 +243,8 @@ async def run_engine(
 
         tasks = [
             scanner.run(stop_event),
-            _matcher_loop(matcher, scanner, settings.matcher_interval_sec, stop_event),
+            _matcher_loop(matcher, scanner, settings.discovery_interval_sec, stop_event),
+            _gemini_loop(matcher, scanner, stop_event),
         ]
         if enable_dashboard:
             tasks.append(_dashboard_loop(settings, scanner, executor, stop_event, matcher=matcher))

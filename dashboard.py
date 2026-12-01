@@ -398,6 +398,27 @@ class DashboardState:
             return
         self._balance_refresh_task = loop.create_task(self.refresh_balances())
 
+    def discovery_status(self, now_ts: float | None = None) -> dict[str, Any]:
+        """24/7 discovery, Gemini worker and quote-refresh telemetry (timestamps, ages, counts)."""
+        now = now_ts if now_ts is not None else time.time()
+        ds = dict(getattr(self.matcher, "discovery_stats", {}) or {})
+
+        def _age(ts: float) -> float | None:
+            return round(now - ts, 1) if ts and ts > 0 else None
+
+        ds["last_discovery_age_sec"] = _age(float(ds.get("last_discovery_ts") or 0.0))
+        ds["last_gemini_batch_age_sec"] = _age(float(ds.get("last_gemini_batch_ts") or 0.0))
+        ds["next_discovery_ts"] = float(getattr(self.matcher, "next_discovery_ts", 0.0) or 0.0)
+        ds["gemini_cooldown_remaining_sec"] = max(0.0, round(float(ds.get("gemini_cooldown_until") or 0.0) - now, 1))
+        ds["quote_hot_refresh_sec"] = float(self.settings.quote_hot_refresh_sec)
+        ds["quote_hot_tier_size"] = int(self.settings.quote_hot_tier_size)
+        ds["quote_full_refresh_sec"] = float(self.settings.quote_full_refresh_sec)
+        ds["last_hot_refresh_age_sec"] = _age(float(getattr(self.scanner, "last_hot_refresh_ts", 0.0) or 0.0))
+        ds["last_full_refresh_age_sec"] = _age(float(getattr(self.scanner, "last_full_refresh_ts", 0.0) or 0.0))
+        ds["last_full_refresh_duration_sec"] = float(getattr(self.scanner, "last_full_refresh_duration_sec", 0.0) or 0.0)
+        ds["tracked_pairs"] = len(getattr(self.scanner, "_pairs", {}) or {})
+        return ds
+
     def build_snapshot(self) -> dict[str, Any]:
         """Return complete dashboard JSON snapshot without blocking the scanner."""
         geo_blocked = self.executor.geoblock_info.get("blocked")
@@ -516,7 +537,7 @@ class DashboardState:
         active_leagues_count = int(getattr(sx_cli, "active_leagues_count", 0) or 0)
         ws_sockets_open = int(getattr(poly_cli, "ws_sockets_open", 0) or 0)
         last_disc = float(getattr(self.matcher, "last_discovery_ts", 0.0) or LIVE_LOG_BUFFER.last_search_ts or 0.0)
-        interval_sec = float(min(max(self.settings.matcher_interval_sec, 1), 300))
+        interval_sec = float(self.settings.discovery_interval_sec)
         next_disc = float(getattr(self.matcher, "next_discovery_ts", 0.0) or 0.0)
         if next_disc > 0.0:
             next_disc_in = max(0, int(round(next_disc - now_ts)))
@@ -551,6 +572,7 @@ class DashboardState:
                 "last_discovery_ts": last_disc,
                 "next_discovery_in_sec": next_disc_in,
                 "family_counts": family_counts,
+                "discovery": self.discovery_status(now_ts),
             },
             "config": {
                 "min_stake_per_leg_usd": self.settings.min_stake_per_leg_usd,
@@ -1353,7 +1375,7 @@ function render(s) {
     const mTxt = hasQ ? `${m.net_margin_pct>=0?'+':''}${Number(m.net_margin_pct).toFixed(2)}%` : '--';
     return `<tr class="mkt-row" onclick="openChart('${esc(m.match_key)}')">
       <td><div class="ev-title">${esc(m.event_title)}</div><div class="ev-sub">${esc(m.sport)} · ${esc(m.league||'N/A')} · ${esc(m.market_family)}</div></td>
-      <td><a class="v-link" href="${esc(m.poly_url)}" target="_blank" onclick="event.stopPropagation()">Poly ↗</a><span class="mono">${esc(m.poly_outcome)} @ ${m.poly_ask>0?m.poly_ask.toFixed(4):'--'}</span></td>
+      <td><a class="v-link" href="${esc(m.poly_url)}" target="_blank" onclick="event.stopPropagation()">Poly ↗</a><span class="mono">${esc(m.poly_outcome)}${(m.poly_line!=null && /^(over|under)$/i.test((m.poly_outcome||'').trim())) ? ' '+Number(m.poly_line).toFixed(1) : ''} @ ${m.poly_ask>0?m.poly_ask.toFixed(4):'--'}</span></td>
       <td><a class="v-link" href="${esc(m.sx_url)}" target="_blank" onclick="event.stopPropagation()">SX ↗</a><span class="mono">${esc(m.sx_target_outcome_name)} @ ${m.sx_odds>1?m.sx_odds.toFixed(4):'--'}</span></td>
       <td class="mono" style="color:${m.net_margin_pct>0?'var(--green)':'var(--muted)'};font-weight:600;">${mTxt}</td>
       <td class="mono">${m.max_exec_usd>0?'$'+Number(m.max_exec_usd).toFixed(2):'--'}</td>
@@ -1543,6 +1565,22 @@ def create_dashboard_app(state: DashboardState) -> FastAPI:
         snap = state.build_snapshot()
         snap["status"]["pin_unlocked"] = is_admin_pin_valid(state.settings, request)
         return JSONResponse(snap)
+
+    @app.get("/api/status", dependencies=[Depends(_require_auth)])
+    async def api_status() -> JSONResponse:
+        ex = state.executor
+        return JSONResponse({
+            "ts": time.time(),
+            "mode": "LIVE TRADING" if ex.is_live_active else "DRY RUN",
+            "dry_run": state.settings.dry_run,
+            "live_trading_enabled": state.settings.live_trading_enabled,
+            "kill_switch_engaged": ex.kill_switch_engaged,
+            "kill_switch_reason": ex.kill_switch_reason,
+            "allow_soccer_1x2_binary": state.settings.allow_soccer_1x2_binary,
+            "max_total_trade_usd": state.settings.max_total_trade_usd,
+            "min_leg_stake_usd": state.settings.min_leg_stake_usd,
+            "discovery": state.discovery_status(),
+        })
 
     @app.get("/api/history/{match_key:path}", dependencies=[Depends(_require_auth)])
     async def api_history(match_key: str) -> JSONResponse:

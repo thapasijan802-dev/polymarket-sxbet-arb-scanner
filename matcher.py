@@ -8,11 +8,13 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 import logging
+import math
 import re
 import sys
 import time
 import unicodedata
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
 from google import genai
@@ -1320,10 +1322,59 @@ def classify_poly_settlement(
 
 
 _POLY_QUESTION_LINE_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)")
+_DECIMAL_NUM_RE = re.compile(r"(?<![\d.])[+-]?\d+\.\d+(?![\d.])")
 
 
 def _poly_question_lines(question: str) -> set[float]:
     return {abs(float(x)) for x in _POLY_QUESTION_LINE_RE.findall(question.replace(",", "")) if "." in x}
+
+
+def extract_poly_line(question: str, group_item_title: str = "", gamma_line: float | None = None) -> float | None:
+    """Exact absolute line for a Polymarket total/spread, or None (``UNKNOWN_LINE``) when ambiguous.
+
+    Candidates come from Gamma's ``line`` field plus every decimal number in the question and
+    ``groupItemTitle``; exactly ONE distinct absolute value must remain, else the line is unknown.
+    """
+    cands: set[float] = set()
+    if gamma_line is not None:
+        cands.add(round(abs(float(gamma_line)), 6))
+    for txt in (question, group_item_title):
+        for tok in _DECIMAL_NUM_RE.findall((txt or "").replace(",", "")):
+            cands.add(round(abs(float(tok)), 6))
+    if len(cands) != 1:
+        return None
+    return next(iter(cands))
+
+
+def verify_line_parity(pair: MatchedPair) -> tuple[bool, str, str]:
+    """For TOTAL_HALF / SPREAD_HALF: exact .5 line on BOTH venues with |poly| == |sx| (else reject).
+
+    Returns ``(ok, reason, line_value_str)``.
+    """
+    if pair.sx_line is None or not math.isfinite(float(pair.sx_line)):
+        return False, "UNKNOWN_LINE: SX Bet line missing", ""
+    sx_abs = abs(float(pair.sx_line))
+    if not is_strict_half_line(sx_abs):
+        return False, f"Integer/quarter SX line rejected ({pair.sx_line})", ""
+    for txt in (pair.sx_outcome_one, pair.sx_outcome_two, pair.sx_target_outcome_name):
+        for tok in _DECIMAL_NUM_RE.findall(txt or ""):
+            if abs(abs(float(tok)) - sx_abs) > 1e-6:
+                return False, f"line_value mismatch inside SX outcomes ({txt!r} vs line {sx_abs})", ""
+    poly_line = pair.poly_line
+    if poly_line is None:
+        poly_line = extract_poly_line(pair.poly_question, pair.poly_group_item_title, None)
+    if poly_line is None:
+        return False, f"UNKNOWN_LINE: no unambiguous Polymarket line in {pair.poly_question!r}", ""
+    poly_abs = abs(float(poly_line))
+    if not is_strict_half_line(poly_abs):
+        return False, f"Integer/quarter Polymarket line rejected ({poly_line})", ""
+    for txt in (pair.poly_question, pair.poly_group_item_title, pair.poly_outcome):
+        for tok in _DECIMAL_NUM_RE.findall(txt or ""):
+            if abs(abs(float(tok)) - poly_abs) > 1e-6:
+                return False, f"line_value mismatch inside Polymarket text ({txt!r} vs line {poly_abs})", ""
+    if abs(poly_abs - sx_abs) >= 1e-6:
+        return False, f"line_value mismatch (Poly {poly_abs} vs SX {sx_abs})", ""
+    return True, "OK", f"{sx_abs:.1f}"
 
 
 SOCCER_3WAY_REJECT = "REJECT_SOCCER_3WAY_MISMATCH"
@@ -1453,12 +1504,9 @@ def verify_settlement_parity(pair: MatchedPair) -> tuple[bool, str, tuple[str, s
             return False, mece_reason, empty
 
     if fam in _LINE_FAMILIES:
-        if pair.sx_line is None or not is_strict_half_line(pair.sx_line):
-            return False, f"Integer/quarter/missing line rejected (sx_line={pair.sx_line})", empty
-        q_lines = _poly_question_lines(f"{pair.poly_question} {pair.poly_group_item_title}")
-        if q_lines and not any(abs(abs(pair.sx_line) - ql) <= 1e-6 for ql in q_lines):
-            return False, f"line_value mismatch (Poly {sorted(q_lines)} vs SX {abs(pair.sx_line)})", empty
-        line_val = f"{abs(pair.sx_line):.1f}"
+        line_ok, line_reason, line_val = verify_line_parity(pair)
+        if not line_ok:
+            return False, line_reason, empty
     else:
         if pair.sx_line is not None:
             return False, f"Unexpected numeric line {pair.sx_line} on {fam}", empty
@@ -1477,6 +1525,9 @@ def stamp_settlement_fields(pair: MatchedPair, poly: PolymarketMarket) -> Matche
         update={
             "poly_sports_market_type": str(getattr(poly, "sports_market_type", "") or ""),
             "poly_group_item_title": str(getattr(poly, "group_item_title", "") or ""),
+            "poly_line": extract_poly_line(
+                poly.question, str(getattr(poly, "group_item_title", "") or ""), getattr(poly, "line", None)
+            ),
             "market_family": "",
             "period_scope": "",
         }
@@ -1880,6 +1931,20 @@ def deterministic_verify_pair(
         ok, parity_reason, _key = verify_settlement_parity(pair)
         if not ok:
             return "REJECTED", None, 0.99, f"Settlement parity reject: {parity_reason}"
+    elif verdict == "AMBIGUOUS":
+        # Never spend a Gemini call on a candidate whose venue-native identifiers already disagree
+        sx_key = classify_sx_settlement(sport, sx.market_type, sx.outcome_one_name, sx.outcome_two_name)
+        poly_key = classify_poly_settlement(
+            sport, str(getattr(poly, "sports_market_type", "") or ""), poly.question, poly.group_item_title, poly.outcomes
+        )
+        if sx_key == UNKNOWN_SETTLEMENT or poly_key == UNKNOWN_SETTLEMENT:
+            return "REJECTED", None, 0.99, f"Settlement parity reject: UNKNOWN type (sx={sx_key}, poly={poly_key})"
+        if sx_key != poly_key:
+            return "REJECTED", None, 0.99, f"Settlement parity reject: canonical mismatch (poly={poly_key} vs sx={sx_key})"
+        if sx_key[0] in _LINE_FAMILIES:
+            p_line = extract_poly_line(poly.question, poly.group_item_title, getattr(poly, "line", None))
+            if p_line is None or sx.line is None or abs(abs(p_line) - abs(float(sx.line))) >= 1e-6:
+                return "REJECTED", None, 0.99, f"Settlement parity reject: line_value mismatch/UNKNOWN_LINE (poly={p_line}, sx={sx.line})"
     return verdict, pair, conf, reason
 
 
@@ -2811,6 +2876,43 @@ class HybridMatcher:
         self._active_gemini_model: str = settings.gemini_model
         self._gemini_cooldown_until: float = 0.0
         self.last_discovery_ts: float = 0.0
+        self.next_discovery_ts: float = 0.0
+        # Ambiguous candidates awaiting Gemini (pair_id -> (poly, sx, sport)); rebuilt every discovery cycle
+        self._gemini_queue: dict[str, tuple[PolymarketMarket, SXBetMarket, str]] = {}
+        self.discovery_stats: dict[str, Any] = {
+            "discovery_cycles": 0,
+            "last_discovery_ts": 0.0,
+            "last_discovery_duration_sec": 0.0,
+            "last_discovery_error": "",
+            "catalog_poly": 0,
+            "catalog_sx": 0,
+            "candidates_total": 0,
+            "candidates_unseen": 0,
+            "deterministic_matched_last": 0,
+            "deterministic_rejected_last": 0,
+            "active_pairs": 0,
+            "pruned_started_last": 0,
+            "gemini_queue": 0,
+            "gemini_batches": 0,
+            "last_gemini_batch_ts": 0.0,
+            "last_gemini_batch_duration_sec": 0.0,
+            "gemini_queried_last": 0,
+            "gemini_promoted_last": 0,
+            "gemini_rejected_last": 0,
+            "gemini_queried_total": 0,
+            "gemini_promoted_total": 0,
+            "gemini_cooldown_until": 0.0,
+            "discovery_interval_sec": float(settings.discovery_interval_sec),
+            "gemini_batch_size": int(settings.gemini_verify_batch_size),
+            "gemini_concurrency": int(settings.gemini_verify_concurrency),
+            "gemini_rpm_limit": int(settings.gemini_rpm_limit),
+        }
+
+    def _is_started_or_dead(self, kickoff_ts: float, now: float) -> bool:
+        """True for missing kickoff or fixtures inside the pre-match cutoff (pruned when PRUNE_STARTED_PAIRS)."""
+        if not self.settings.prune_started_pairs:
+            return False
+        return kickoff_ts <= 0 or now >= kickoff_ts - float(self.settings.prematch_cutoff_sec)
 
     async def load_active_pairs(self, now_ts: float | None = None) -> list[MatchedPair]:
         """Load active pre-match & in-play pairs from SQLite (and fall back to JSON if DB empty)."""
@@ -2835,6 +2937,8 @@ class HybridMatcher:
                         continue
                     if pair.match_key in quarantined_keys:
                         continue
+                    if self._is_started_or_dead(pair.kickoff_ts, now):
+                        continue
                     ok_fast, _ = validate_matched_pair_fast(
                         pair,
                         allow_player_props=self.settings.enable_player_props,
@@ -2849,7 +2953,7 @@ class HybridMatcher:
                 if isinstance(raw, list):
                     for item in raw:
                         pair = MatchedPair.model_validate(item)
-                        if pair.kickoff_ts <= min_keep_kickoff:
+                        if pair.kickoff_ts <= min_keep_kickoff or self._is_started_or_dead(pair.kickoff_ts, now):
                             continue
                         ok_fb, _ = validate_matched_pair_fast(
                             pair,
@@ -3114,8 +3218,12 @@ class HybridMatcher:
             poly_kind, poly_line = _classify_poly_kind_and_line(poly)
             if poly_kind == "spread" and not self.settings.enable_spreads:
                 continue
+            if self._is_started_or_dead(poly.kickoff_ts, now):
+                continue
             for sx in nearby_sx:
                 if sx.kickoff_ts <= 0 or abs(poly.kickoff_ts - sx.kickoff_ts) > 3600:
+                    continue
+                if self._is_started_or_dead(sx.kickoff_ts, now):
                     continue
                 sx_kind, sx_line = _classify_sx_kind_and_line(sx)
                 if poly_kind != sx_kind:
@@ -3141,15 +3249,245 @@ class HybridMatcher:
         )
         return candidates
 
+    async def _gemini_verify_one(
+        self,
+        poly: PolymarketMarket,
+        sx: SXBetMarket,
+        sport: str,
+        stats: dict[str, int],
+        sem: asyncio.Semaphore,
+        quota_exhausted: asyncio.Event,
+        batch_total: int,
+    ) -> None:
+        """Verify ONE ambiguous candidate with Gemini, gate it, and persist the decision (pos or neg)."""
+        if quota_exhausted.is_set():
+            return
+        pair_id = f"{poly.market_id}:{sx.market_hash}"
+        async with sem:
+            if quota_exhausted.is_set():
+                return
+            stats["queried"] += 1
+            try:
+                verdict = await self._verify_with_gemini_raise_429(poly, sx)
+            except _GeminiRateLimitError:
+                if not quota_exhausted.is_set():
+                    self._gemini_cooldown_until = time.time() + 300.0
+                    logger.warning(
+                        "Gemini 429 quota persisted after retries; entering 300s cooldown and pausing remaining %d candidates",
+                        batch_total - stats["queried"],
+                    )
+                    quota_exhausted.set()
+                return
+            if verdict is None:
+                return
+
+            valid_token = verdict.poly_token_id in poly.clob_token_ids
+            spread_ok = True
+            canon_ok = False
+            canon_reason = "Invalid token/side"
+            if valid_token and verdict.sx_side in (1, 2):
+                idx_chk = poly.clob_token_ids.index(verdict.poly_token_id)
+                sx_target_chk = sx.outcome_one_name if verdict.sx_side == 1 else sx.outcome_two_name
+                spread_ok = validate_spread_complement(poly.question, poly.outcomes[idx_chk], sx_target_chk)
+                canon_ok, canon_reason = validate_canonical_pair(
+                    poly,
+                    sx,
+                    poly_idx=idx_chk,
+                    sx_side=verdict.sx_side,
+                    allow_player_props=self.settings.enable_player_props,
+                    allow_spreads=self.settings.enable_spreads,
+                )
+
+            is_promoted = (
+                verdict.is_same_fixture
+                and verdict.settlement_rules_match
+                and verdict.is_strictly_two_way
+                and verdict.confidence >= self.settings.min_match_confidence
+                and valid_token
+                and verdict.sx_market_hash == sx.market_hash
+                and verdict.sx_side in (1, 2)
+                and spread_ok
+                and canon_ok
+            )
+
+            matched_pair: MatchedPair | None = None
+            if is_promoted:
+                stats["promoted"] += 1
+                idx = poly.clob_token_ids.index(verdict.poly_token_id)
+                poly_outcome = poly.outcomes[idx]
+                sx_target = sx.outcome_one_name if verdict.sx_side == 1 else sx.outcome_two_name
+                match_key = f"{verdict.poly_token_id}:{sx.market_hash}:{verdict.sx_side}"
+                matched_pair = MatchedPair(
+                    match_key=match_key,
+                    sport=sport,
+                    league=sx.league_label,
+                    event_title=f"{sx.team_one_name} vs {sx.team_two_name}",
+                    kickoff_ts=min(poly.kickoff_ts, sx.kickoff_ts),
+                    poly_event_id=poly.event_id,
+                    poly_market_id=poly.market_id,
+                    poly_condition_id=poly.condition_id,
+                    poly_question=poly.question,
+                    poly_outcome=poly_outcome,
+                    poly_token_id=verdict.poly_token_id,
+                    poly_event_slug=poly.event_slug,
+                    sx_event_id=sx.event_id,
+                    sx_market_hash=sx.market_hash,
+                    sx_market_type=sx.market_type,
+                    sx_outcome_one=sx.outcome_one_name,
+                    sx_outcome_two=sx.outcome_two_name,
+                    sx_side=verdict.sx_side,
+                    sx_target_outcome_name=sx_target,
+                    sx_line=sx.line,
+                    settlement_rule=verdict.settlement_rule_summary,
+                    confidence=verdict.confidence,
+                    matched_at_ts=time.time(),
+                    market_family=parse_poly_canonical(poly, outcome_idx=idx).market_family,
+                    period_scope=parse_poly_canonical(poly, outcome_idx=idx).period_scope,
+                    verified_by="gemini",
+                    poly_outcome_label=poly_outcome,
+                    sx_taker_outcome_label=sx_target,
+                    sx_is_outcome_one_taker=(verdict.sx_side == 1),
+                    poly_fee_rate_bps=poly.fee_rate_bps,
+                )
+                matched_pair = stamp_settlement_fields(matched_pair, poly)
+                pol_ok, pol_reason = verify_settlement_parity(matched_pair)[:2]
+                if pol_ok:
+                    pol_ok, pol_reason = verify_outcome_polarity(matched_pair, allow_spreads=self.settings.enable_spreads)
+                if not pol_ok:
+                    matched_pair = None
+                    stats["promoted"] -= 1
+                    stats["rejected"] += 1
+                    verdict.reasoning = pol_reason
+                else:
+                    logger.info(
+                        "Promoted pair [%.2f]: %s | Poly='%s' <-> SX='%s' (%s)",
+                        verdict.confidence,
+                        matched_pair.event_title,
+                        poly_outcome,
+                        sx_target,
+                        verdict.settlement_rule_summary,
+                    )
+            else:
+                stats["rejected"] += 1
+
+            await self._save_decision_and_pair(
+                pair_id=pair_id,
+                poly_market_id=poly.market_id,
+                sx_market_hash=sx.market_hash,
+                status="MATCHED" if matched_pair else "REJECTED",
+                confidence=verdict.confidence,
+                reason=verdict.reasoning,
+                matched_pair=matched_pair,
+                now_ts=time.time(),
+            )
+            if stats["queried"] % 10 == 0 or stats["queried"] == batch_total:
+                logger.info(
+                    "Matcher progress: %d/%d queried (promoted=%d, rejected=%d)",
+                    stats["queried"],
+                    batch_total,
+                    stats["promoted"],
+                    stats["rejected"],
+                )
+
+    async def run_gemini_batch(self, *, max_items: int | None = None) -> dict[str, int]:
+        """Decoupled Gemini pass: verify up to GEMINI_VERIFY_BATCH_SIZE queued candidates concurrently.
+
+        Concurrency is bounded by GEMINI_VERIFY_CONCURRENCY *and* the shared RPM pacer; a persistent
+        429 enters a 300s cooldown. Decisions (positive and negative) persist in ``candidate_decisions``
+        so a candidate is never re-sent. Started/expired fixtures are dropped from the queue first.
+        """
+        out = {"queried": 0, "promoted": 0, "rejected": 0, "skipped": 0}
+        ds = self.discovery_stats
+        if self._genai_client is None or not self._gemini_queue:
+            ds["gemini_queue"] = len(self._gemini_queue)
+            return out
+        now = time.time()
+        if now < self._gemini_cooldown_until:
+            ds["gemini_cooldown_until"] = self._gemini_cooldown_until
+            return out
+        t0 = time.perf_counter()
+        try:
+            decided = await self._load_decided_pair_ids()
+        except Exception as exc:
+            logger.warning("Gemini batch: decision cache read failed (%s); skipping batch", exc)
+            return out
+        for pid in list(self._gemini_queue):
+            p, s, _sp = self._gemini_queue[pid]
+            if pid in decided or self._is_started_or_dead(min(p.kickoff_ts, s.kickoff_ts), now):
+                self._gemini_queue.pop(pid, None)
+        items = sorted(self._gemini_queue.items(), key=lambda kv: min(kv[1][0].kickoff_ts, kv[1][1].kickoff_ts))
+        limit = int(self.settings.gemini_verify_batch_size)
+        if max_items is not None:
+            limit = min(limit, int(max_items))
+        batch = items[: max(0, limit)]
+        if not batch:
+            ds["gemini_queue"] = 0
+            return out
+
+        stats = {"queried": 0, "promoted": 0, "rejected": 0}
+        sem = asyncio.Semaphore(max(1, int(self.settings.gemini_verify_concurrency)))
+        quota_exhausted = asyncio.Event()
+        results = await asyncio.gather(
+            *(
+                self._gemini_verify_one(p, s, sp, stats, sem, quota_exhausted, len(batch))
+                for _pid, (p, s, sp) in batch
+            ),
+            return_exceptions=True,
+        )
+        for (pid, _v), r in zip(batch, results):
+            if isinstance(r, BaseException) and not isinstance(r, Exception):
+                raise r
+            if isinstance(r, Exception):
+                out["skipped"] += 1
+                logger.warning("Gemini verify error for %s: %s", pid, r)
+        try:
+            decided_after = await self._load_decided_pair_ids()
+            for pid, _v in batch:
+                if pid in decided_after:
+                    self._gemini_queue.pop(pid, None)
+        except Exception:
+            pass
+        out["queried"] = stats["queried"]
+        out["promoted"] = stats["promoted"]
+        out["rejected"] = stats["rejected"]
+        ds["gemini_batches"] += 1
+        ds["last_gemini_batch_ts"] = time.time()
+        ds["last_gemini_batch_duration_sec"] = round(time.perf_counter() - t0, 2)
+        ds["gemini_queried_last"] = out["queried"]
+        ds["gemini_promoted_last"] = out["promoted"]
+        ds["gemini_rejected_last"] = out["rejected"]
+        ds["gemini_queried_total"] += out["queried"]
+        ds["gemini_promoted_total"] += out["promoted"]
+        ds["gemini_queue"] = len(self._gemini_queue)
+        ds["gemini_cooldown_until"] = self._gemini_cooldown_until
+        logger.info(
+            "Gemini batch done in %.1fs: queried=%d promoted=%d rejected=%d errors=%d | queue_left=%d (concurrency=%d, rpm=%d)",
+            ds["last_gemini_batch_duration_sec"],
+            out["queried"],
+            out["promoted"],
+            out["rejected"],
+            out["skipped"],
+            ds["gemini_queue"],
+            int(self.settings.gemini_verify_concurrency),
+            int(self.settings.gemini_rpm_limit),
+        )
+        return out
+
     async def run_once(
         self,
         *,
         drain: bool = False,
         default_batch_cap: int = 40,
         max_hours_ahead: float | None = None,
+        run_gemini: bool = True,
     ) -> list[MatchedPair]:
-        """Execute one full discovery + matching cycle and return all active verified pairs."""
+        """Discovery + deterministic matching; ambiguous candidates are queued for Gemini.
+
+        ``run_gemini=False`` (24/7 mode) returns immediately after the deterministic pass and leaves
+        the queue to the decoupled :meth:`run_gemini_batch` worker.
+        """
         now_ts = time.time()
+        t_cycle0 = time.perf_counter()
         self.last_discovery_ts = now_ts
         await init_sqlite_db(self.settings.sqlite_db_path)
 
@@ -3293,185 +3631,40 @@ class HybridMatcher:
             else:
                 ambiguous_candidates.append((p, s, sp))
 
-        if not drain and len(ambiguous_candidates) > default_batch_cap:
-            logger.info(
-                "Matcher candidate pairs: %d total, %d unseen (%d in next 24h) | auto=(+%d/-%d) | Gemini queue capped %d/%d",
-                len(candidates),
-                total_unseen,
-                next_24h_count,
-                stats["auto_matched"],
-                stats["auto_rejected"],
-                default_batch_cap,
-                len(ambiguous_candidates),
-            )
-            batch_candidates = ambiguous_candidates[:default_batch_cap]
-        else:
-            logger.info(
-                "Matcher candidate pairs: %d total, %d unseen (%d in next 24h%s) | auto=(+%d/-%d) | Gemini queue=%d",
-                len(candidates),
-                total_unseen,
-                next_24h_count,
-                ", drain=True" if drain else "",
-                stats["auto_matched"],
-                stats["auto_rejected"],
-                len(ambiguous_candidates),
-            )
-            batch_candidates = ambiguous_candidates
+        logger.info(
+            "Matcher candidate pairs: %d total, %d unseen (%d in next 24h%s) | auto=(+%d/-%d) | Gemini queued=%d",
+            len(candidates),
+            total_unseen,
+            next_24h_count,
+            ", drain=True" if drain else "",
+            stats["auto_matched"],
+            stats["auto_rejected"],
+            len(ambiguous_candidates),
+        )
+        self._gemini_queue = {f"{p.market_id}:{s.market_hash}": (p, s, sp) for (p, s, sp) in ambiguous_candidates}
+        ds = self.discovery_stats
+        ds["catalog_poly"] = len(poly_markets)
+        ds["catalog_sx"] = len(sx_markets)
+        ds["candidates_total"] = len(candidates)
+        ds["candidates_unseen"] = total_unseen
+        ds["deterministic_matched_last"] = stats["auto_matched"]
+        ds["deterministic_rejected_last"] = stats["auto_rejected"]
+        ds["gemini_queue"] = len(self._gemini_queue)
 
-        if batch_candidates and self._genai_client is None:
-            logger.warning("GEMINI_API_KEY not configured; skipping %d ambiguous candidates", len(batch_candidates))
-        elif batch_candidates and time.time() < self._gemini_cooldown_until:
-            rem = int(self._gemini_cooldown_until - time.time())
-            logger.info(
-                "Gemini 429 cooldown active (%ds remaining); skipping %d ambiguous candidates this cycle (deterministic matching still ran)",
-                rem,
-                len(batch_candidates),
-            )
-            batch_candidates = []
-
-        # Strictly pace Gemini verification requests (1 at a time via AsyncRpmPacer)
-        sem = asyncio.Semaphore(1)
-        quota_exhausted = asyncio.Event()
-        batch_total = len(batch_candidates)
-
-        async def _process(poly: PolymarketMarket, sx: SXBetMarket, sport: str) -> None:
-            if quota_exhausted.is_set():
-                return
-            pair_id = f"{poly.market_id}:{sx.market_hash}"
-            async with sem:
-                if quota_exhausted.is_set():
-                    return
-                stats["queried"] += 1
-                try:
-                    verdict = await self._verify_with_gemini_raise_429(poly, sx)
-                except _GeminiRateLimitError:
-                    if not quota_exhausted.is_set():
-                        self._gemini_cooldown_until = time.time() + 300.0
-                        logger.warning(
-                            "Gemini 429 quota persisted after retries; entering 300s cooldown and pausing remaining %d candidates",
-                            batch_total - stats["queried"],
-                        )
-                        quota_exhausted.set()
-                    return
-                if verdict is None:
-                    return
-
-                valid_token = verdict.poly_token_id in poly.clob_token_ids
-                spread_ok = True
-                canon_ok = False
-                canon_reason = "Invalid token/side"
-                if valid_token and verdict.sx_side in (1, 2):
-                    idx_chk = poly.clob_token_ids.index(verdict.poly_token_id)
-                    sx_target_chk = sx.outcome_one_name if verdict.sx_side == 1 else sx.outcome_two_name
-                    spread_ok = validate_spread_complement(poly.question, poly.outcomes[idx_chk], sx_target_chk)
-                    canon_ok, canon_reason = validate_canonical_pair(
-                        poly,
-                        sx,
-                        poly_idx=idx_chk,
-                        sx_side=verdict.sx_side,
-                        allow_player_props=self.settings.enable_player_props,
-                        allow_spreads=self.settings.enable_spreads,
-                    )
-
-                is_promoted = (
-                    verdict.is_same_fixture
-                    and verdict.settlement_rules_match
-                    and verdict.is_strictly_two_way
-                    and verdict.confidence >= self.settings.min_match_confidence
-                    and valid_token
-                    and verdict.sx_market_hash == sx.market_hash
-                    and verdict.sx_side in (1, 2)
-                    and spread_ok
-                    and canon_ok
-                )
-
-                matched_pair: MatchedPair | None = None
-                if is_promoted:
-                    stats["promoted"] += 1
-                    idx = poly.clob_token_ids.index(verdict.poly_token_id)
-                    poly_outcome = poly.outcomes[idx]
-                    sx_target = sx.outcome_one_name if verdict.sx_side == 1 else sx.outcome_two_name
-                    match_key = f"{verdict.poly_token_id}:{sx.market_hash}:{verdict.sx_side}"
-                    matched_pair = MatchedPair(
-                        match_key=match_key,
-                        sport=sport,
-                        league=sx.league_label,
-                        event_title=f"{sx.team_one_name} vs {sx.team_two_name}",
-                        kickoff_ts=min(poly.kickoff_ts, sx.kickoff_ts),
-                        poly_event_id=poly.event_id,
-                        poly_market_id=poly.market_id,
-                        poly_condition_id=poly.condition_id,
-                        poly_question=poly.question,
-                        poly_outcome=poly_outcome,
-                        poly_token_id=verdict.poly_token_id,
-                        poly_event_slug=poly.event_slug,
-                        sx_event_id=sx.event_id,
-                        sx_market_hash=sx.market_hash,
-                        sx_market_type=sx.market_type,
-                        sx_outcome_one=sx.outcome_one_name,
-                        sx_outcome_two=sx.outcome_two_name,
-                        sx_side=verdict.sx_side,
-                        sx_target_outcome_name=sx_target,
-                        sx_line=sx.line,
-                        settlement_rule=verdict.settlement_rule_summary,
-                        confidence=verdict.confidence,
-                        matched_at_ts=time.time(),
-                        market_family=parse_poly_canonical(poly, outcome_idx=idx).market_family,
-                        period_scope=parse_poly_canonical(poly, outcome_idx=idx).period_scope,
-                        verified_by="gemini",
-                        poly_outcome_label=poly_outcome,
-                        sx_taker_outcome_label=sx_target,
-                        sx_is_outcome_one_taker=(verdict.sx_side == 1),
-                        poly_fee_rate_bps=poly.fee_rate_bps,
-                    )
-                    matched_pair = stamp_settlement_fields(matched_pair, poly)
-                    pol_ok, pol_reason = verify_settlement_parity(matched_pair)[:2]
-                    if pol_ok:
-                        pol_ok, pol_reason = verify_outcome_polarity(matched_pair, allow_spreads=self.settings.enable_spreads)
-                    if not pol_ok:
-                        matched_pair = None
-                        stats["promoted"] -= 1
-                        stats["rejected"] += 1
-                        verdict.reasoning = pol_reason
-                    else:
-                        logger.info(
-                            "Promoted pair [%.2f]: %s | Poly='%s' <-> SX='%s' (%s)",
-                            verdict.confidence,
-                            matched_pair.event_title,
-                            poly_outcome,
-                            sx_target,
-                            verdict.settlement_rule_summary,
-                        )
-                else:
-                    stats["rejected"] += 1
-
-                await self._save_decision_and_pair(
-                    pair_id=pair_id,
-                    poly_market_id=poly.market_id,
-                    sx_market_hash=sx.market_hash,
-                    status="MATCHED" if matched_pair else "REJECTED",
-                    confidence=verdict.confidence,
-                    reason=verdict.reasoning,
-                    matched_pair=matched_pair,
-                    now_ts=time.time(),
-                )
-                if stats["queried"] % 10 == 0 or stats["queried"] == batch_total:
-                    logger.info(
-                        "Matcher progress: %d/%d queried (promoted=%d, rejected=%d)",
-                        stats["queried"],
-                        batch_total,
-                        stats["promoted"],
-                        stats["rejected"],
-                    )
-
-        if self._genai_client is not None and batch_candidates:
-            for p, s, sp in batch_candidates:
-                if quota_exhausted.is_set():
-                    break
-                await _process(p, s, sp)
+        if run_gemini:
+            g = await self.run_gemini_batch(max_items=None if drain else default_batch_cap)
+            stats["queried"] += g["queried"]
+            stats["promoted"] += g["promoted"]
+            stats["rejected"] += g["rejected"]
 
         active_pairs = await self.load_active_pairs(now_ts=time.time())
         self._export_matched_pairs_json(active_pairs)
+        ds = self.discovery_stats
+        ds["discovery_cycles"] += 1
+        ds["last_discovery_ts"] = time.time()
+        ds["last_discovery_duration_sec"] = round(time.perf_counter() - t_cycle0, 2)
+        ds["active_pairs"] = len(active_pairs)
+        ds["last_discovery_error"] = ""
         logger.info(
             "Matcher cycle complete: queried=%d promoted=%d rejected=%d active_pairs=%d",
             stats["queried"],
