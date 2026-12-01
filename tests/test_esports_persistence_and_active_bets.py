@@ -47,6 +47,7 @@ def _esports_pair(kickoff_offset: float = 3600.0, period_scope: str = "FULL_INCL
         poly_question="Counter-Strike: NIP vs Natus Vincere (BO3)",
         poly_outcome="NIP",
         poly_token_id="tok_nip",
+        poly_sports_market_type="moneyline",
         sx_event_id="sx-ev-nip",
         sx_market_hash="0xsx_nip",
         sx_market_type=52,

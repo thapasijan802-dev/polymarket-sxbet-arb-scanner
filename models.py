@@ -65,6 +65,10 @@ class MatchedPair(BaseModel):
     sx_taker_outcome_label: str = ""
     sx_is_outcome_one_taker: bool | None = None
     poly_fee_rate_bps: int = 0
+    # Venue-native settlement descriptors re-classified at execution time against explicit allowlists
+    poly_sports_market_type: str = ""
+    poly_group_item_title: str = ""
+    settlement_rule_code: str = ""
 
 
 class OrderBookTick(BaseModel):
@@ -172,6 +176,7 @@ class ExecutionRecord(BaseModel):
         "ABORT_INVARIANT_MISMATCH",
         "SKIP_INPLAY_OR_NEAR_START",
         "SKIP_ALREADY_EXPOSED",
+        "SKIP_SIZE_INFEASIBLE_UNDER_5USD_CAP",
     ]
     trigger_ts_ms: int
     leg1_ack_ts_ms: int = 0

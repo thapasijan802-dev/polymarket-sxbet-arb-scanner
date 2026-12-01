@@ -36,6 +36,7 @@ def _poly_mkt(
     group_item_title: str = "",
     sport_tags: list[str] | None = None,
     kickoff_ts: float = 2_000_000_000.0,
+    sports_market_type: str = "moneyline",
 ) -> PolymarketMarket:
     return PolymarketMarket(
         event_id=event_id,
@@ -51,6 +52,7 @@ def _poly_mkt(
         outcome_prices=[0.5, 0.5],
         kickoff_ts=kickoff_ts,
         neg_risk=False,
+        sports_market_type=sports_market_type,
     )
 
 
@@ -65,7 +67,7 @@ def _sx_mkt(
     outcome_one: str = "Boston Celtics",
     outcome_two: str = "New York Knicks",
     outcome_void: str = "NO_CONTEST",
-    market_type: int = 52,
+    market_type: int = 226,
     line: float | None = None,
     kickoff_ts: float = 2_000_000_000.0,
 ) -> SXBetMarket:
@@ -93,24 +95,26 @@ def test_strict_half_line_and_period_scope_classification() -> None:
     assert is_strict_half_line(2.75) is False
     assert is_strict_half_line(None) is False
 
-    assert classify_period_scope("1st Half Total O/U 105.5", sport="basketball") == "FIRST_HALF"
+    assert classify_period_scope("1st Half Total O/U 105.5", sport="basketball") == "HALF_1"
     assert classify_period_scope("1st Set Total Games O/U 9.5", sport="tennis") == "SET_1"
     assert classify_period_scope("Map 2 Winner", sport="esports") == "MAP_2"
-    assert classify_period_scope("Regulation Only Winner", sport="hockey") == "FULL_REGULATION"
+    assert classify_period_scope("Regulation Only Winner", sport="hockey") == "REGULATION"
     assert classify_period_scope("Match Winner Incl. Overtime", sport="hockey") == "FULL_INCL_OT"
 
 
 def test_deterministic_all_eight_market_families() -> None:
-    # 1. MONEYLINE_2WAY
+    """Allowlisted families MATCH with venue-native IDs; families outside the allowlist are REJECTED."""
+    # 1. MONEYLINE_2WAY (SX type 226 = 12 incl. OT <-> Poly 'moneyline')
     ml_poly = _poly_mkt(market_id="ml")
-    ml_sx = _sx_mkt(market_hash="0xml", market_type=52)
+    ml_sx = _sx_mkt(market_hash="0xml", market_type=226)
     v, pair, _, reason = deterministic_verify_pair(ml_poly, ml_sx, "basketball")
     assert v == "MATCHED" and pair is not None, reason
     assert pair.market_family == "MONEYLINE_2WAY"
     assert pair.period_scope == "FULL_INCL_OT"
+    assert pair.settlement_rule_code == "WINNER"
     assert pair.verified_by == "deterministic"
 
-    # 2a. BINARY_1X2_LEG (Soccer Team vs Not Team)
+    # 2a. BINARY_1X2_LEG (Soccer Team vs Not Team, SX type 1)
     s_team_poly = _poly_mkt(
         market_id="s1",
         question="Will Arsenal win vs Chelsea?",
@@ -132,7 +136,8 @@ def test_deterministic_all_eight_market_families() -> None:
     v, pair, _, reason = deterministic_verify_pair(s_team_poly, s_team_sx, "soccer")
     assert v == "MATCHED" and pair is not None, reason
     assert pair.market_family == "BINARY_1X2_LEG"
-    assert pair.period_scope == "FULL_REGULATION"
+    assert pair.period_scope == "REGULATION"
+    assert pair.settlement_rule_code == "WIN_3WAY_LEG"
 
     # 2b. BINARY_1X2_LEG (Soccer Draw Yes vs Not Tie)
     s_draw_poly = _poly_mkt(
@@ -156,18 +161,20 @@ def test_deterministic_all_eight_market_families() -> None:
     v, pair, _, reason = deterministic_verify_pair(s_draw_poly, s_draw_sx, "soccer")
     assert v == "MATCHED" and pair is not None, reason
     assert pair.market_family == "BINARY_1X2_LEG"
+    assert pair.settlement_rule_code == "DRAW_3WAY_LEG"
 
-    # 3. SPREAD_HALF
+    # 3. SPREAD_HALF (SX 342 AH incl. OT <-> Poly 'spreads')
     sp_poly = _poly_mkt(
         market_id="sp",
         question="Spread: Boston Celtics (-4.5)",
         outcomes=["Boston Celtics -4.5", "New York Knicks +4.5"],
+        sports_market_type="spreads",
     )
     sp_sx = _sx_mkt(
         market_hash="0xsp",
         outcome_one="Boston Celtics -4.5",
         outcome_two="New York Knicks +4.5",
-        market_type=3,
+        market_type=342,
         line=-4.5,
     )
     v, pair, _, reason = deterministic_verify_pair(sp_poly, sp_sx, "basketball", allow_spreads=True)
@@ -175,31 +182,33 @@ def test_deterministic_all_eight_market_families() -> None:
     assert pair.market_family == "SPREAD_HALF"
     assert pair.sx_side == 2
 
-    # 4. TOTAL_HALF (with FIRST_HALF period_scope alignment)
+    # 4. TOTAL_HALF on HALF_1 (SX 77 <-> Poly 'first_half_totals')
     tot_poly = _poly_mkt(
         market_id="tot1h",
         question="1st Half Total O/U 105.5",
         outcomes=["Over", "Under"],
+        sports_market_type="first_half_totals",
     )
     tot_sx = _sx_mkt(
         market_hash="0xtot1h",
         outcome_one="Over 105.5 (1st Half)",
         outcome_two="Under 105.5 (1st Half)",
-        market_type=28,
+        market_type=77,
         line=105.5,
     )
     v, pair, _, reason = deterministic_verify_pair(tot_poly, tot_sx, "basketball")
     assert v == "MATCHED" and pair is not None, reason
     assert pair.market_family == "TOTAL_HALF"
-    assert pair.period_scope == "FIRST_HALF"
+    assert pair.period_scope == "HALF_1"
 
-    # 5. BTTS
+    # 5. BTTS: no SX Bet BTTS type id was observed live -> NOT allowlisted -> rejected (zero guessing)
     btts_poly = _poly_mkt(
         market_id="btts",
-        question="Both Teams to Score: Arsenal vs Chelsea?",
+        question="Arsenal vs Chelsea: Both Teams to Score",
         event_title="Arsenal vs Chelsea",
         outcomes=["Yes", "No"],
         sport_tags=["soccer", "epl"],
+        sports_market_type="both_teams_to_score",
     )
     btts_sx = _sx_mkt(
         market_hash="0xbtts",
@@ -212,15 +221,16 @@ def test_deterministic_all_eight_market_families() -> None:
         market_type=77,
     )
     v, pair, _, reason = deterministic_verify_pair(btts_poly, btts_sx, "soccer")
-    assert v == "MATCHED" and pair is not None, reason
-    assert pair.market_family == "BTTS"
+    assert v == "REJECTED" and pair is None
+    assert "not allowlisted" in reason.lower()
 
-    # 6. TEAM_TOTAL_HALF
+    # 6. Team totals / 7. player props / 8. yes-no event props are outside the canonical families -> REJECTED
     tt_poly = _poly_mkt(
         market_id="tt",
         question="Boston Celtics vs. New York Knicks: Boston Celtics Over 112.5",
         outcomes=["Over", "Under"],
         group_item_title="Boston Celtics Total O/U 112.5",
+        sports_market_type="team_totals",
     )
     tt_sx = _sx_mkt(
         market_hash="0xtt",
@@ -229,15 +239,14 @@ def test_deterministic_all_eight_market_families() -> None:
         market_type=28,
         line=112.5,
     )
-    v, pair, _, reason = deterministic_verify_pair(tt_poly, tt_sx, "basketball")
-    assert v == "MATCHED" and pair is not None, reason
-    assert pair.market_family == "TEAM_TOTAL_HALF"
+    v, pair, _, _ = deterministic_verify_pair(tt_poly, tt_sx, "basketball")
+    assert v == "REJECTED" and pair is None
 
-    # 7. PLAYER_PROP_HALF (blocked by default, allowed when enabled)
     pp_poly = _poly_mkt(
         market_id="pp",
         question="Jayson Tatum: Points O/U 27.5 (Boston Celtics vs. New York Knicks)",
         outcomes=["Over", "Under"],
+        sports_market_type="points",
     )
     pp_sx = _sx_mkt(
         market_hash="0xpp",
@@ -246,17 +255,15 @@ def test_deterministic_all_eight_market_families() -> None:
         market_type=1196,
         line=27.5,
     )
-    v_off, _, _, _ = deterministic_verify_pair(pp_poly, pp_sx, "basketball", allow_player_props=False)
-    assert v_off == "REJECTED"
-    v_on, pair, _, reason = deterministic_verify_pair(pp_poly, pp_sx, "basketball", allow_player_props=True)
-    assert v_on == "MATCHED" and pair is not None, reason
-    assert pair.market_family == "PLAYER_PROP_HALF"
+    for allow in (False, True):
+        v_pp, pair_pp, _, _ = deterministic_verify_pair(pp_poly, pp_sx, "basketball", allow_player_props=allow)
+        assert v_pp == "REJECTED" and pair_pp is None
 
-    # 8. BINARY_YES_NO_EVENT (Overtime Yes/No)
     ot_poly = _poly_mkt(
         market_id="ot",
         question="Will Boston Celtics vs. New York Knicks go to Overtime?",
         outcomes=["Yes", "No"],
+        sports_market_type="basketball_game_overtime",
     )
     ot_sx = _sx_mkt(
         market_hash="0xot",
@@ -264,9 +271,8 @@ def test_deterministic_all_eight_market_families() -> None:
         outcome_two="Overtime - No",
         market_type=46,
     )
-    v, pair, _, reason = deterministic_verify_pair(ot_poly, ot_sx, "basketball")
-    assert v == "MATCHED" and pair is not None, reason
-    assert pair.market_family == "BINARY_YES_NO_EVENT"
+    v, pair, _, _ = deterministic_verify_pair(ot_poly, ot_sx, "basketball")
+    assert v == "REJECTED" and pair is None
 
 
 def test_anti_trap_guards_reject_whole_lines_reg_vs_ot_subgroups_and_mismatches() -> None:
@@ -301,7 +307,7 @@ def test_anti_trap_guards_reject_whole_lines_reg_vs_ot_subgroups_and_mismatches(
         outcome_two="New Jersey Devils",
         market_type=52,
     )
-    assert parse_poly_canonical(hk_poly).period_scope == "FULL_REGULATION"
+    assert parse_poly_canonical(hk_poly).period_scope == "REGULATION"
     assert parse_sx_canonical(hk_sx).period_scope == "FULL_INCL_OT"
     v, _, _, _ = deterministic_verify_pair(hk_poly, hk_sx, "hockey")
     assert v == "REJECTED"
@@ -441,7 +447,7 @@ def test_ws_sharding_gc_and_dashboard_family_metrics(tmp_path: Path) -> None:
         confidence=0.98,
         matched_at_ts=now,
         market_family="BTTS",
-        period_scope="FULL_REGULATION",
+        period_scope="REGULATION",
         verified_by="deterministic",
     )
 

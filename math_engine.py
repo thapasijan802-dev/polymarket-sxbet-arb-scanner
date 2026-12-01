@@ -7,6 +7,7 @@ All hot-path functions operate on primitive floats without Pydantic overhead so
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 from models import ArbEvaluation
 
@@ -220,4 +221,202 @@ def evaluate_arb_model(
         stake_poly_usd=res.stake_poly_usd,
         stake_sx_usd=res.stake_sx_usd,
         expected_profit_usd=res.expected_profit_usd,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Equal-payout, profit-maximizing stake solver under a hard combined-stake cap
+# ---------------------------------------------------------------------------
+
+HARD_MAX_TOTAL_TRADE_USD = 5.00
+SKIP_SIZE_INFEASIBLE = "SKIP_SIZE_INFEASIBLE_UNDER_5USD_CAP"
+
+
+@dataclass(slots=True, frozen=True)
+class OptimalStakePlan:
+    """Result of :func:`compute_optimal_arb_stakes` (stakes are cent-rounded when feasible)."""
+
+    feasible: bool
+    reason: str
+    c_poly: float
+    c_sx: float
+    c_total: float
+    p_min: float
+    p_max: float
+    payout_target: float
+    stake_poly_usd: float
+    stake_sx_usd: float
+    total_stake_usd: float
+    payout_if_poly_wins: float
+    payout_if_sx_wins: float
+    profit_if_poly_wins: float
+    profit_if_sx_wins: float
+    guaranteed_profit_usd: float
+    payout_imbalance: float
+
+
+def _infeasible(reason: str, c_poly: float, c_sx: float, p_min: float = 0.0, p_max: float = 0.0) -> OptimalStakePlan:
+    return OptimalStakePlan(
+        feasible=False,
+        reason=reason,
+        c_poly=c_poly,
+        c_sx=c_sx,
+        c_total=c_poly + c_sx,
+        p_min=p_min,
+        p_max=p_max,
+        payout_target=0.0,
+        stake_poly_usd=0.0,
+        stake_sx_usd=0.0,
+        total_stake_usd=0.0,
+        payout_if_poly_wins=0.0,
+        payout_if_sx_wins=0.0,
+        profit_if_poly_wins=0.0,
+        profit_if_sx_wins=0.0,
+        guaranteed_profit_usd=0.0,
+        payout_imbalance=0.0,
+    )
+
+
+def _round_stake_pair(raw_p: float, raw_s: float, cap: float) -> list[tuple[float, float]]:
+    """Candidate cent roundings (nearest first, then floor) that never exceed ``cap`` combined."""
+    out: list[tuple[float, float]] = []
+    near_p = round(raw_p + 1e-9, 2)
+    near_s = round(raw_s + 1e-9, 2)
+    while near_p + near_s > cap + 1e-9:
+        if near_p >= near_s:
+            near_p = round(near_p - 0.01, 2)
+        else:
+            near_s = round(near_s - 0.01, 2)
+    out.append((near_p, near_s))
+    floor_p = math.floor(raw_p * 100.0 + 1e-9) / 100.0
+    floor_s = math.floor(raw_s * 100.0 + 1e-9) / 100.0
+    if (floor_p, floor_s) not in out:
+        out.append((floor_p, floor_s))
+    return out
+
+
+def compute_optimal_arb_stakes(
+    *,
+    c_poly: float,
+    c_sx: float,
+    min_leg_stake_usd: float = 1.00,
+    max_total_trade_usd: float = HARD_MAX_TOTAL_TRADE_USD,
+    min_net_margin: float = 0.005,
+    max_net_margin: float = 0.08,
+    avail_poly_usd: float | None = None,
+    avail_sx_usd: float | None = None,
+    poly_depth_payout: float | None = None,
+    sx_depth_payout: float | None = None,
+    poly_min_payout_shares: float = 0.0,
+    balance_fee_buffer: float = 0.02,
+    min_profit_usd: float = 0.01,
+    max_payout_imbalance: float = 0.02,
+) -> OptimalStakePlan:
+    """Solve balanced (equal-payout) arbitrage stakes that maximize guaranteed dollar profit.
+
+    ``c_poly`` / ``c_sx`` are fee-adjusted costs per $1 of guaranteed payout on each venue.
+    For payout ``P``: ``S_p = P*c_poly``, ``S_s = P*c_sx`` and profit ``= P*(1 - C)``. Profit is
+    linear in ``P`` so the optimum is ``P* = P_max``, bounded by the hard combined cap (never
+    above $5.00), wallet balances (minus fee buffer) and top-of-book depth on both venues.
+    Never forces an unbalanced hedge: returns ``SKIP_SIZE_INFEASIBLE_UNDER_5USD_CAP`` instead.
+    """
+    if not (c_poly > 0.0 and c_sx > 0.0) or not (math.isfinite(c_poly) and math.isfinite(c_sx)):
+        return _infeasible(f"{SKIP_SIZE_INFEASIBLE}: invalid effective costs (c_poly={c_poly}, c_sx={c_sx})", c_poly, c_sx)
+
+    cap = min(float(max_total_trade_usd), HARD_MAX_TOTAL_TRADE_USD)
+    if cap <= 0.0:
+        return _infeasible(f"{SKIP_SIZE_INFEASIBLE}: non-positive total cap", c_poly, c_sx)
+    min_leg = max(1.00, float(min_leg_stake_usd))
+
+    c_total = c_poly + c_sx
+    if c_total > (1.0 - min_net_margin) + 1e-12:
+        return _infeasible(
+            f"SKIP_MARGIN_BELOW_MIN: C={c_total:.5f} > {1.0 - min_net_margin:.5f} (net {(1.0 - c_total) * 100:.2f}%)",
+            c_poly,
+            c_sx,
+        )
+    if max_net_margin > 0.0 and c_total < (1.0 - max_net_margin) - 1e-12:
+        return _infeasible(
+            f"QUARANTINE_SUSPICIOUS_MARGIN: C={c_total:.5f} < {1.0 - max_net_margin:.5f} (net {(1.0 - c_total) * 100:.2f}%)",
+            c_poly,
+            c_sx,
+        )
+
+    p_min = max(min_leg / c_poly, min_leg / c_sx, max(0.0, poly_min_payout_shares))
+    buf = max(0.0, min(0.5, balance_fee_buffer))
+    # Per-leg USD ceilings from wallets & depth (rounded stakes may never exceed these)
+    poly_leg_ceiling = math.inf
+    sx_leg_ceiling = math.inf
+    if avail_poly_usd is not None:
+        poly_leg_ceiling = min(poly_leg_ceiling, max(0.0, avail_poly_usd) * (1.0 - buf))
+    if avail_sx_usd is not None:
+        sx_leg_ceiling = min(sx_leg_ceiling, max(0.0, avail_sx_usd) * (1.0 - buf))
+    if poly_depth_payout is not None:
+        poly_leg_ceiling = min(poly_leg_ceiling, max(0.0, poly_depth_payout) * c_poly)
+    if sx_depth_payout is not None:
+        sx_leg_ceiling = min(sx_leg_ceiling, max(0.0, sx_depth_payout) * c_sx)
+    p_max = min(cap / c_total, poly_leg_ceiling / c_poly, sx_leg_ceiling / c_sx)
+
+    if p_max + 1e-9 < p_min:
+        return _infeasible(
+            (
+                f"{SKIP_SIZE_INFEASIBLE}: P_max={p_max:.4f} < P_min={p_min:.4f} "
+                f"(${min_leg:.2f} min legs need ${p_min * c_total:.2f} total vs cap ${cap:.2f}; "
+                f"c_poly={c_poly:.4f}, c_sx={c_sx:.4f})"
+            ),
+            c_poly,
+            c_sx,
+            p_min,
+            p_max,
+        )
+
+    payout = p_max
+    for s_p, s_s in _round_stake_pair(payout * c_poly, payout * c_sx, cap):
+        total = round(s_p + s_s, 2)
+        pay_p = s_p / c_poly
+        pay_s = s_s / c_sx
+        prof_p = pay_p - total
+        prof_s = pay_s - total
+        imbalance = abs(pay_p - pay_s) / max(pay_p, pay_s, 1e-9)
+        if (
+            s_p + 1e-9 >= min_leg
+            and s_s + 1e-9 >= min_leg
+            and s_p <= poly_leg_ceiling + 1e-9
+            and s_s <= sx_leg_ceiling + 1e-9
+            and total <= cap + 1e-9
+            and total <= HARD_MAX_TOTAL_TRADE_USD + 1e-9
+            and prof_p >= min_profit_usd - 1e-9
+            and prof_s >= min_profit_usd - 1e-9
+            and imbalance <= max_payout_imbalance + 1e-9
+        ):
+            return OptimalStakePlan(
+                feasible=True,
+                reason="OK",
+                c_poly=c_poly,
+                c_sx=c_sx,
+                c_total=c_total,
+                p_min=p_min,
+                p_max=p_max,
+                payout_target=payout,
+                stake_poly_usd=s_p,
+                stake_sx_usd=s_s,
+                total_stake_usd=total,
+                payout_if_poly_wins=pay_p,
+                payout_if_sx_wins=pay_s,
+                profit_if_poly_wins=prof_p,
+                profit_if_sx_wins=prof_s,
+                guaranteed_profit_usd=min(prof_p, prof_s),
+                payout_imbalance=imbalance,
+            )
+
+    return _infeasible(
+        (
+            f"{SKIP_SIZE_INFEASIBLE}: rounded stakes fail post-rounding assertions "
+            f"(legs>=${min_leg:.2f}, total<=${cap:.2f}, profit>=${min_profit_usd:.2f} on both outcomes, "
+            f"imbalance<={max_payout_imbalance * 100:.1f}%) at P={payout:.4f}"
+        ),
+        c_poly,
+        c_sx,
+        p_min,
+        p_max,
     )

@@ -21,8 +21,16 @@ from eth_account.messages import encode_typed_data
 import httpx
 
 from config import Settings
-from matcher import quarantine_pair_in_db, validate_matched_pair_fast, verify_outcome_polarity
-from math_engine import ArbMathResult, compute_poly_effective_cost, compute_sx_effective_cost, evaluate_arb_fast
+from matcher import quarantine_pair_in_db, validate_matched_pair_fast, verify_outcome_polarity, verify_settlement_parity
+from math_engine import (
+    HARD_MAX_TOTAL_TRADE_USD,
+    SKIP_SIZE_INFEASIBLE,
+    ArbMathResult,
+    compute_optimal_arb_stakes,
+    compute_poly_effective_cost,
+    compute_sx_effective_cost,
+    evaluate_arb_fast,
+)
 from models import ExecutionRecord, MatchedPair
 
 logger = logging.getLogger(__name__)
@@ -116,7 +124,7 @@ def size_micro_bankroll_trade(
     o_sx: float,
     sx_size_usd: float,
     res: ArbMathResult,
-    max_total_stake_usd: float = 3.00,
+    max_total_stake_usd: float = HARD_MAX_TOTAL_TRADE_USD,
     min_stake_per_leg_usd: float = 1.00,
     max_stake_per_leg_usd: float = 0.0,
     sx_min_order_usd: float = SX_EXCHANGE_MIN_USD,
@@ -126,121 +134,68 @@ def size_micro_bankroll_trade(
     use_poly_limit_min_shares: bool = False,
     max_poly_wallet_usd: float | None = None,
     max_sx_wallet_usd: float | None = None,
+    min_net_margin: float = 0.0,
+    max_net_margin: float = 0.0,
+    depth_cushion_mult: float = 1.0,
 ) -> MicroSizePlan:
-    """Dynamic equal-payout sizing starting at $1.00 on higher decimal odds, capped at ``max_total_stake_usd`` ($3.00).
+    """Profit-maximizing equal-payout sizing under a HARD combined cap of ``min(max_total_stake_usd, $5.00)``.
 
-    Calculates ``stake_1 = $1.00`` on the higher-odds leg, ``target_payout = stake_1 * odds_1``,
-    ``stake_2 = target_payout / odds_2``, scales both proportionally if combined stake exceeds
-    ``max_total_stake_usd`` (or wallet/liquidity limits), and skips cleanly if scaling down
-    violates exchange minimums ($1.00 / minimum share size) or positive locked profit.
+    Delegates to :func:`math_engine.compute_optimal_arb_stakes`: ``P* = P_max`` bounded by the
+    total cap, wallets (fee buffer), top-of-book depth (optionally divided by ``depth_cushion_mult``)
+    and any legacy per-leg cap. Skips with ``SKIP_SIZE_INFEASIBLE_UNDER_5USD_CAP`` rather than ever
+    exceeding $5.00 total or forcing an unbalanced hedge. Polymarket (stricter FOK) is always Leg 1.
     """
-    first_venue = "polymarket" if (poly_size_shares * res.c_poly) <= sx_size_usd else "sxbet"
-    second_venue = "sxbet" if first_venue == "polymarket" else "polymarket"
+    first_venue = "polymarket"
+    second_venue = "sxbet"
 
-    poly_cap = poly_size_shares * res.c_poly
-    sx_cap = sx_size_usd
-    if max_stake_per_leg_usd > 0.0:
-        poly_cap = min(poly_cap, max_stake_per_leg_usd)
-        sx_cap = min(sx_cap, max_stake_per_leg_usd)
-    if max_poly_wallet_usd is not None and max_poly_wallet_usd > 0.0:
-        poly_cap = min(poly_cap, max_poly_wallet_usd * 0.98)
-    if max_sx_wallet_usd is not None and max_sx_wallet_usd > 0.0:
-        sx_cap = min(sx_cap, max_sx_wallet_usd * 0.99)
-
-    poly_min_usd = max(POLY_EXCHANGE_MIN_USD, min_stake_per_leg_usd)
-    if use_poly_limit_min_shares:
-        poly_min_usd = max(poly_min_usd, max(POLY_LIMIT_MIN_SHARES, poly_min_order_size) * res.c_poly)
-    sx_min_usd = max(SX_EXCHANGE_MIN_USD, min_stake_per_leg_usd, sx_min_order_usd)
+    def _skip(reason: str) -> MicroSizePlan:
+        return MicroSizePlan(
+            eligible=False,
+            reason=reason,
+            first_venue=first_venue,
+            second_venue=second_venue,
+            payout_shares=0.0,
+            poly_limit_price=p_poly,
+            poly_usd_spend=0.0,
+            sx_min_taker_odds=o_sx,
+            sx_stake_usd=0.0,
+            expected_profit_usd=0.0,
+        )
 
     if res.c_poly <= 0.0 or res.c_sx <= 0.0 or not res.is_arb:
-        return MicroSizePlan(
-            eligible=False,
-            reason="SKIP_MIN_SIZE_OR_BUDGET: non-positive arbitrage edge or invalid effective costs",
-            first_venue=first_venue,
-            second_venue=second_venue,
-            payout_shares=0.0,
-            poly_limit_price=p_poly,
-            poly_usd_spend=0.0,
-            sx_min_taker_odds=o_sx,
-            sx_stake_usd=0.0,
-            expected_profit_usd=0.0,
-        )
+        return _skip("SKIP_MIN_SIZE_OR_BUDGET: non-positive arbitrage edge or invalid effective costs")
 
-    # Equal-payout sizing starting from venue minimum base on the higher decimal odds leg
-    poly_eff_odds = 1.0 / res.c_poly
-    sx_eff_odds = res.sx_eff_odds if res.sx_eff_odds > 0.0 else (1.0 / res.c_sx)
-    if poly_eff_odds >= sx_eff_odds:
-        base_poly = poly_min_usd
-        target_payout = base_poly * poly_eff_odds
-        base_sx = target_payout / sx_eff_odds
-    else:
-        base_sx = sx_min_usd
-        target_payout = base_sx * sx_eff_odds
-        base_poly = target_payout / poly_eff_odds
+    min_leg = max(POLY_EXCHANGE_MIN_USD, SX_EXCHANGE_MIN_USD, min_stake_per_leg_usd, sx_min_order_usd)
+    cushion = max(1.0, float(depth_cushion_mult))
+    poly_depth_payout = max(0.0, poly_size_shares) / cushion
+    sx_depth_payout = (max(0.0, sx_size_usd) / cushion) / res.c_sx
+    if max_stake_per_leg_usd > 0.0:
+        poly_depth_payout = min(poly_depth_payout, max_stake_per_leg_usd / res.c_poly)
+        sx_depth_payout = min(sx_depth_payout, max_stake_per_leg_usd / res.c_sx)
+    poly_min_payout = max(POLY_LIMIT_MIN_SHARES, poly_min_order_size) if use_poly_limit_min_shares else 0.0
+    cap = HARD_MAX_TOTAL_TRADE_USD if max_total_stake_usd <= 0.0 else min(max_total_stake_usd, HARD_MAX_TOTAL_TRADE_USD)
 
-    if max_total_stake_usd > 0.0 and (base_poly + base_sx) > max_total_stake_usd:
-        scale = max_total_stake_usd / (base_poly + base_sx)
-        base_poly *= scale
-        base_sx *= scale
+    opt = compute_optimal_arb_stakes(
+        c_poly=res.c_poly,
+        c_sx=res.c_sx,
+        min_leg_stake_usd=min_leg,
+        max_total_trade_usd=cap,
+        min_net_margin=min_net_margin,
+        max_net_margin=max_net_margin,
+        avail_poly_usd=max_poly_wallet_usd if (max_poly_wallet_usd is not None and max_poly_wallet_usd > 0.0) else None,
+        avail_sx_usd=max_sx_wallet_usd if (max_sx_wallet_usd is not None and max_sx_wallet_usd > 0.0) else None,
+        poly_depth_payout=poly_depth_payout,
+        sx_depth_payout=sx_depth_payout,
+        poly_min_payout_shares=poly_min_payout,
+    )
+    if not opt.feasible:
+        return _skip(opt.reason)
 
-    # Also enforce per-leg depth/wallet caps if tighter (never exceed available caps)
-    scale_caps = 1.0
-    if base_poly > poly_cap and base_poly > 0.0:
-        scale_caps = min(scale_caps, poly_cap / base_poly)
-    if base_sx > sx_cap and base_sx > 0.0:
-        scale_caps = min(scale_caps, sx_cap / base_sx)
-    if scale_caps < 1.0:
-        base_poly *= scale_caps
-        base_sx *= scale_caps
+    # Hard assertions immediately before any order can be built from this plan
+    assert opt.stake_poly_usd + 1e-9 >= min_leg and opt.stake_sx_usd + 1e-9 >= min_leg
+    assert opt.stake_poly_usd + opt.stake_sx_usd <= cap + 1e-9 <= HARD_MAX_TOTAL_TRADE_USD + 2e-9
+    assert opt.profit_if_poly_wins >= 0.01 - 1e-9 and opt.profit_if_sx_wins >= 0.01 - 1e-9
 
-    # Round down safely inside hard cap when scaled at ceiling, else standard cent rounding
-    p_usd = math.floor(base_poly * 100.0 + 1e-9) / 100.0 if (max_total_stake_usd > 0.0 and (base_poly + base_sx) >= max_total_stake_usd - 0.02) else round(base_poly, 2)
-    s_usd = math.floor(base_sx * 100.0 + 1e-9) / 100.0 if (max_total_stake_usd > 0.0 and (base_poly + base_sx) >= max_total_stake_usd - 0.02) else round(base_sx, 2)
-
-    if (
-        p_usd < poly_min_usd - 1e-6
-        or s_usd < sx_min_usd - 1e-6
-        or p_usd > poly_cap + 1e-6
-        or s_usd > sx_cap + 1e-6
-        or (max_total_stake_usd > 0.0 and (p_usd + s_usd) > max_total_stake_usd + 1e-6)
-    ):
-        req_poly = max(poly_min_usd, base_poly)
-        req_sx = max(sx_min_usd, base_sx)
-        cap_desc = f"total_cap=${max_total_stake_usd:.2f}" if max_total_stake_usd > 0.0 else "wallet/depth"
-        return MicroSizePlan(
-            eligible=False,
-            reason=(
-                f"SKIP_MIN_SIZE_OR_BUDGET: equal-payout sizing (${p_usd:.2f}+${s_usd:.2f}=${p_usd+s_usd:.2f}, "
-                f"req Poly>=${req_poly:.2f}, SX>=${req_sx:.2f}) violates minimums or {cap_desc} "
-                f"(caps Poly=${poly_cap:.2f}, SX=${sx_cap:.2f})"
-            ),
-            first_venue=first_venue,
-            second_venue=second_venue,
-            payout_shares=0.0,
-            poly_limit_price=p_poly,
-            poly_usd_spend=0.0,
-            sx_min_taker_odds=o_sx,
-            sx_stake_usd=0.0,
-            expected_profit_usd=0.0,
-        )
-
-    n_target = min(p_usd / res.c_poly, s_usd / res.c_sx)
-    locked = n_target - (p_usd + s_usd)
-    if locked <= 0.0:
-        return MicroSizePlan(
-            eligible=False,
-            reason="SKIP_MIN_SIZE_OR_BUDGET: rounded equal-payout stakes do not yield strictly positive locked profit",
-            first_venue=first_venue,
-            second_venue=second_venue,
-            payout_shares=0.0,
-            poly_limit_price=p_poly,
-            poly_usd_spend=0.0,
-            sx_min_taker_odds=o_sx,
-            sx_stake_usd=0.0,
-            expected_profit_usd=0.0,
-        )
-
-    poly_usd, sx_usd, expected_profit = p_usd, s_usd, locked
     poly_cap_px = round_price_to_tick(p_poly * (1.0 + max_slippage_bps / 10_000.0), poly_tick_size)
     if poly_cap_px < p_poly:
         poly_cap_px = round_price_to_tick(p_poly, poly_tick_size) or p_poly
@@ -251,12 +206,12 @@ def size_micro_bankroll_trade(
         reason="OK",
         first_venue=first_venue,
         second_venue=second_venue,
-        payout_shares=n_target,
+        payout_shares=opt.payout_if_poly_wins,
         poly_limit_price=poly_cap_px,
-        poly_usd_spend=poly_usd,
+        poly_usd_spend=opt.stake_poly_usd,
         sx_min_taker_odds=sx_min_odds,
-        sx_stake_usd=sx_usd,
-        expected_profit_usd=expected_profit,
+        sx_stake_usd=opt.stake_sx_usd,
+        expected_profit_usd=opt.guaranteed_profit_usd,
     )
 
 
@@ -301,6 +256,9 @@ class ArbExecutor:
         self._dedup_hydrated: bool = False
         self._quarantined_keys: set[str] = set()
         self._pair_verify_cache: dict[tuple[Any, ...], tuple[bool, str]] = {}
+        self._exposure_snapshot: dict[str, Any] | None = None
+        self._exposure_snapshot_ts: float = 0.0
+        self._recovery_bypass_trade_id: str = ""
         self._hydrate_kill_switch_sync()
 
     @staticmethod
@@ -341,8 +299,11 @@ class ArbExecutor:
         now_ts = time.time()
         if pair.kickoff_ts <= 0.0 or now_ts >= (pair.kickoff_ts - float(self.settings.prematch_cutoff_sec)):
             return False, "SKIP_INPLAY_OR_NEAR_START"
-        if pair.period_scope == "UNKNOWN":
-            return False, "ABORT_INVARIANT_MISMATCH: UNKNOWN period_scope"
+        if pair.period_scope == "UNKNOWN" or pair.market_family == "UNKNOWN":
+            return False, "ABORT_INVARIANT_MISMATCH: UNKNOWN period_scope/market_family"
+        parity_ok, parity_reason, _parity_key = verify_settlement_parity(pair)
+        if not parity_ok:
+            return False, f"ABORT_INVARIANT_MISMATCH: {parity_reason}"
         ok_fast, reason = validate_matched_pair_fast(
             pair,
             allow_player_props=self.settings.enable_player_props,
@@ -517,12 +478,147 @@ class ArbExecutor:
         except Exception as exc:
             logger.warning("Dedup lock SQLite persist warning: %s", exc)
 
+    # ------------------------------------------------------------------
+    # Single-shot exposure locks (persistent, WAL, settlement-released only)
+    # ------------------------------------------------------------------
+    _LOCK_BLOCKING_STATUSES = ("PENDING", "LOCKED_OPEN", "FILLED", "OPEN")
+
+    @staticmethod
+    def normalized_event_key(pair: MatchedPair) -> str:
+        """``sport|kickoff_utc_date|teamA|teamB`` (teams normalized & sorted) — venue/title-order independent."""
+        from datetime import datetime, timezone
+
+        from matcher import _split_event_teams
+
+        ta, tb = _split_event_teams(pair.event_title)
+        teams = "|".join(sorted(t for t in (ta, tb) if t)) or " ".join(sorted(pair.event_title.lower().split()))
+        day = datetime.fromtimestamp(pair.kickoff_ts, tz=timezone.utc).strftime("%Y-%m-%d") if pair.kickoff_ts > 0 else "nodate"
+        return f"{pair.sport}|{day}|{teams}"
+
+    @classmethod
+    def canonical_pick_key(cls, pair: MatchedPair) -> tuple[str, str, str, str]:
+        """``(normalized_event_key, market_family, period_scope, line_value)``."""
+        from matcher import verify_settlement_parity
+
+        ok, _reason, key = verify_settlement_parity(pair)
+        fam = key[0] if ok else (pair.market_family or "UNKNOWN")
+        scope = key[1] if ok else (pair.period_scope or "UNKNOWN")
+        line_val = key[3] if ok else (f"{abs(pair.sx_line):.1f}" if pair.sx_line is not None else "NONE")
+        return cls.normalized_event_key(pair), fam, scope, line_val
+
     @staticmethod
     def _event_lock_key(pair: MatchedPair) -> tuple[str, str, str]:
-        ev = " ".join(sorted(pair.event_title.lower().split()))
-        fam = pair.market_family or "MONEYLINE"
-        scope = pair.period_scope or "FULL_INCL_OT"
+        ev, fam, scope, _line = ArbExecutor.canonical_pick_key(pair)
         return ev, fam, scope
+
+    async def _ensure_lock_table(self, db: aiosqlite.Connection) -> None:
+        await db.execute("PRAGMA journal_mode=WAL;")
+        await db.execute("PRAGMA busy_timeout=5000;")
+        async with db.execute("PRAGMA table_info(active_event_locks)") as cur:
+            cols = {str(r[1]) for r in await cur.fetchall()}
+        if cols and "pick_key" not in cols:
+            # Migrate legacy (event_key, market_family, period_scope)-keyed table WITHOUT dropping exposure
+            legacy = f"active_event_locks_legacy_{int(time.time())}"
+            await db.execute(f"ALTER TABLE active_event_locks RENAME TO {legacy}")
+            cols = set()
+            await self._create_lock_table(db)
+            await db.execute(
+                f"""
+                INSERT OR IGNORE INTO active_event_locks (
+                    lock_id, mode, event_key, market_family, period_scope, line_value, pick_key,
+                    sx_market_hash, poly_condition_id, poly_token_id, match_key, event_title, kickoff_ts,
+                    stake_usd, status, reason, created_ts, updated_ts
+                )
+                SELECT trade_id, mode, event_key, market_family, period_scope, 'ANY',
+                       event_key || '#' || market_family || '#' || period_scope || '#ANY',
+                       sx_market_hash, '', poly_token_id, '', event_key, 0.0, stake_usd,
+                       CASE WHEN status IN ('PENDING','FILLED','OPEN','LOCKED_OPEN') THEN 'LOCKED_OPEN'
+                            ELSE 'ABORTED_NO_FILL' END,
+                       'migrated_from_legacy', created_ts, created_ts
+                FROM {legacy}
+                """
+            )
+        if not cols:
+            await self._create_lock_table(db)
+
+    @staticmethod
+    async def _create_lock_table(db: aiosqlite.Connection) -> None:
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS active_event_locks (
+                lock_id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                event_key TEXT NOT NULL,
+                market_family TEXT NOT NULL,
+                period_scope TEXT NOT NULL,
+                line_value TEXT NOT NULL,
+                pick_key TEXT NOT NULL,
+                sx_market_hash TEXT NOT NULL,
+                poly_condition_id TEXT NOT NULL,
+                poly_token_id TEXT NOT NULL,
+                match_key TEXT NOT NULL,
+                event_title TEXT NOT NULL,
+                kickoff_ts REAL NOT NULL,
+                stake_usd REAL NOT NULL,
+                status TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                created_ts REAL NOT NULL,
+                updated_ts REAL NOT NULL
+            )
+            """
+        )
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_ael_pick ON active_event_locks(pick_key, status)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_ael_event ON active_event_locks(event_key, status)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_ael_sx ON active_event_locks(sx_market_hash, status)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_ael_poly ON active_event_locks(poly_condition_id, poly_token_id, status)")
+
+    async def _find_blocking_lock(self, db: aiosqlite.Connection, pair: MatchedPair, mode: str) -> tuple[str, str] | None:
+        ev_key, fam, scope, line_val = self.canonical_pick_key(pair)
+        pick_key = f"{ev_key}#{fam}#{scope}#{line_val}"
+        placeholders = ",".join("?" for _ in self._LOCK_BLOCKING_STATUSES)
+        cond_id = (pair.poly_condition_id or "").strip()
+        async with db.execute(
+            f"""
+            SELECT lock_id, status, pick_key, event_key, sx_market_hash, poly_condition_id, poly_token_id
+            FROM active_event_locks
+            WHERE mode = ? AND status IN ({placeholders})
+              AND (
+                    pick_key = ?
+                 OR event_key = ?
+                 OR sx_market_hash = ?
+                 OR poly_token_id = ?
+                 OR (? != '' AND poly_condition_id = ?)
+              )
+            LIMIT 1
+            """,
+            (mode, *self._LOCK_BLOCKING_STATUSES, pick_key, ev_key, pair.sx_market_hash, pair.poly_token_id, cond_id, cond_id),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        lock_id, status, r_pick, r_ev, r_sx, r_cid, r_tok = (str(x or "") for x in row)
+        if r_pick == pick_key:
+            which = "canonical pick"
+        elif r_sx == pair.sx_market_hash:
+            which = "sx_market_hash"
+        elif r_tok == pair.poly_token_id or (cond_id and r_cid == cond_id):
+            which = "poly_condition_id/token_id"
+        else:
+            which = "event (same match)"
+        return lock_id, f"SKIP_ALREADY_EXPOSED: {status} lock {lock_id} on {which} ({r_pick})"
+
+    async def is_event_exposed(self, pair: MatchedPair, mode: str) -> tuple[bool, str]:
+        """Read-only pre-dispatch check; FAILS CLOSED (exposed=True) if the lock store is unreadable."""
+        try:
+            self.settings.sqlite_db_path.parent.mkdir(parents=True, exist_ok=True)
+            async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
+                await self._ensure_lock_table(db)
+                await db.commit()
+                hit = await self._find_blocking_lock(db, pair, mode)
+            return (True, hit[1]) if hit else (False, "OK")
+        except Exception as exc:
+            logger.error("active_event_locks read failed (fail-closed) for %s: %s", pair.match_key, exc)
+            return True, f"SKIP_ALREADY_EXPOSED: lock store unavailable, fail-closed ({exc})"
 
     async def check_and_acquire_event_lock(
         self,
@@ -531,78 +627,172 @@ class ArbExecutor:
         trade_id: str,
         mode: str = "LIVE",
     ) -> tuple[bool, str]:
-        """Write-ahead per-event exposure lock in SQLite preventing repeat firing or cap breach."""
-        ev_key, fam, scope = self._event_lock_key(pair)
+        """Atomically (``BEGIN IMMEDIATE``) verify no exposure on pick/market/event and write a PENDING lock.
+
+        Written BEFORE Leg 1 is sent. Never expires on a timer: only ``ABORTED_NO_FILL`` (Leg 1 filled
+        nothing) or ``SETTLED`` (event settled + confirmed on both venues) stop it from blocking.
+        Fails CLOSED on any SQLite error.
+        """
+        ev_key, fam, scope, line_val = self.canonical_pick_key(pair)
+        pick_key = f"{ev_key}#{fam}#{scope}#{line_val}"
         now = time.time()
-        cap = float(self.settings.max_stake_per_leg_usd or 5.0)
         try:
-            async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
-                await db.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS active_event_locks (
-                        event_key TEXT NOT NULL,
-                        market_family TEXT NOT NULL,
-                        period_scope TEXT NOT NULL,
-                        sx_market_hash TEXT NOT NULL,
-                        poly_token_id TEXT NOT NULL,
-                        trade_id TEXT NOT NULL,
-                        mode TEXT NOT NULL,
-                        stake_usd REAL NOT NULL,
-                        status TEXT NOT NULL,
-                        created_ts REAL NOT NULL,
-                        PRIMARY KEY (event_key, market_family, period_scope)
+            self.settings.sqlite_db_path.parent.mkdir(parents=True, exist_ok=True)
+            async with aiosqlite.connect(self.settings.sqlite_db_path, isolation_level=None) as db:
+                await self._ensure_lock_table(db)
+                await db.execute("BEGIN IMMEDIATE")
+                try:
+                    hit = await self._find_blocking_lock(db, pair, mode)
+                    if hit is not None:
+                        await db.execute("ROLLBACK")
+                        return False, hit[1]
+                    await db.execute(
+                        """
+                        INSERT INTO active_event_locks (
+                            lock_id, mode, event_key, market_family, period_scope, line_value, pick_key,
+                            sx_market_hash, poly_condition_id, poly_token_id, match_key, event_title, kickoff_ts,
+                            stake_usd, status, reason, created_ts, updated_ts
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', '', ?, ?)
+                        """,
+                        (
+                            trade_id, mode, ev_key, fam, scope, line_val, pick_key,
+                            pair.sx_market_hash, (pair.poly_condition_id or "").strip(), pair.poly_token_id,
+                            pair.match_key, pair.event_title, float(pair.kickoff_ts), float(stake_usd), now, now,
+                        ),
                     )
-                    """
-                )
-                async with db.execute(
-                    """
-                    SELECT status, stake_usd FROM active_event_locks
-                    WHERE (event_key = ? AND market_family = ? AND period_scope = ?)
-                       OR sx_market_hash = ?
-                       OR poly_token_id = ?
-                    """,
-                    (ev_key, fam, scope, pair.sx_market_hash, pair.poly_token_id),
-                ) as cur:
-                    rows = await cur.fetchall()
-                existing_stake = sum(float(r[1] or 0.0) for r in rows if str(r[0]) in {"PENDING", "FILLED", "OPEN"})
-                if any(str(r[0]) in {"PENDING", "FILLED", "OPEN"} for r in rows):
-                    return False, f"SKIP_ALREADY_EXPOSED: active lock exists (stake=${existing_stake:.2f})"
-                if cap > 0.0 and (existing_stake + stake_usd) > cap + 1e-6:
-                    return False, f"SKIP_ALREADY_EXPOSED: cumulative stake ${existing_stake + stake_usd:.2f} > ${cap:.2f}"
-                await db.execute(
-                    """
-                    INSERT INTO active_event_locks (
-                        event_key, market_family, period_scope, sx_market_hash, poly_token_id,
-                        trade_id, mode, stake_usd, status, created_ts
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
-                    ON CONFLICT(event_key, market_family, period_scope) DO UPDATE SET
-                        sx_market_hash=excluded.sx_market_hash,
-                        poly_token_id=excluded.poly_token_id,
-                        trade_id=excluded.trade_id,
-                        mode=excluded.mode,
-                        stake_usd=excluded.stake_usd,
-                        status='PENDING',
-                        created_ts=excluded.created_ts
-                    """,
-                    (ev_key, fam, scope, pair.sx_market_hash, pair.poly_token_id, trade_id, mode, float(stake_usd), now),
-                )
-                await db.commit()
+                    await db.execute("COMMIT")
+                except BaseException:
+                    try:
+                        await db.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
             return True, "OK"
         except Exception as exc:
-            logger.warning("active_event_locks check failed for %s: %s", pair.match_key, exc)
-            return True, "OK"
+            logger.error("active_event_locks write failed (fail-closed) for %s: %s", pair.match_key, exc)
+            return False, f"SKIP_ALREADY_EXPOSED: lock store unavailable, fail-closed ({exc})"
 
-    async def update_event_lock_status(self, pair: MatchedPair, status: str) -> None:
-        ev_key, fam, scope = self._event_lock_key(pair)
+    async def update_event_lock_status(
+        self,
+        pair: MatchedPair,
+        status: str,
+        *,
+        trade_id: str | None = None,
+        reason: str = "",
+    ) -> None:
+        """Transition a lock (PENDING -> LOCKED_OPEN | ABORTED_NO_FILL, LOCKED_OPEN -> SETTLED)."""
+        ev_key, fam, scope, line_val = self.canonical_pick_key(pair)
+        pick_key = f"{ev_key}#{fam}#{scope}#{line_val}"
         try:
             async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
-                await db.execute(
-                    "UPDATE active_event_locks SET status = ? WHERE event_key = ? AND market_family = ? AND period_scope = ?",
-                    (status, ev_key, fam, scope),
+                await self._ensure_lock_table(db)
+                if trade_id:
+                    await db.execute(
+                        "UPDATE active_event_locks SET status = ?, reason = ?, updated_ts = ? WHERE lock_id = ?",
+                        (status, reason, time.time(), trade_id),
+                    )
+                else:
+                    await db.execute(
+                        "UPDATE active_event_locks SET status = ?, reason = ?, updated_ts = ? WHERE pick_key = ? AND status = 'PENDING'",
+                        (status, reason, time.time(), pick_key),
+                    )
+                await db.commit()
+        except Exception as exc:
+            logger.error("active_event_locks status update to %s failed for %s: %s", status, pair.match_key, exc)
+
+    async def settle_event_locks(self, lock_ids: list[str], reason: str) -> int:
+        """Mark LOCKED_OPEN locks SETTLED (called only after settlement is confirmed on both venues)."""
+        if not lock_ids:
+            return 0
+        try:
+            async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
+                await self._ensure_lock_table(db)
+                placeholders = ",".join("?" for _ in lock_ids)
+                cur = await db.execute(
+                    f"UPDATE active_event_locks SET status = 'SETTLED', reason = ?, updated_ts = ? "
+                    f"WHERE status = 'LOCKED_OPEN' AND lock_id IN ({placeholders})",
+                    (reason, time.time(), *lock_ids),
                 )
                 await db.commit()
-        except Exception:
-            pass
+                return int(cur.rowcount or 0)
+        except Exception as exc:
+            logger.error("settle_event_locks failed: %s", exc)
+            return 0
+
+    async def reconcile_settled_locks(self, snapshot: dict[str, Any]) -> int:
+        """Release LIVE locks only when SX shows the market settled AND Polymarket has no open (unredeemed) position."""
+        settled_sx = {str(t.get("market_hash") or "") for t in (snapshot.get("recently_settled") or [])}
+        open_sx = {str(t.get("market_hash") or "") for t in (snapshot.get("sx_open_trades") or [])}
+        open_poly_tokens = {
+            str(p.get("token_id") or "") for p in (snapshot.get("poly_positions") or []) if not p.get("redeemable")
+        }
+        if not snapshot.get("poly_fetch_ok") or not snapshot.get("sx_fetch_ok"):
+            return 0
+        now = time.time()
+        to_settle: list[str] = []
+        try:
+            async with aiosqlite.connect(self.settings.sqlite_db_path) as db:
+                await self._ensure_lock_table(db)
+                await db.commit()
+                async with db.execute(
+                    "SELECT lock_id, sx_market_hash, poly_token_id, kickoff_ts FROM active_event_locks "
+                    "WHERE mode = 'LIVE' AND status = 'LOCKED_OPEN'"
+                ) as cur:
+                    for lock_id, sx_hash, tok, kick in await cur.fetchall():
+                        if float(kick or 0.0) > now:
+                            continue
+                        if sx_hash in settled_sx and sx_hash not in open_sx and tok not in open_poly_tokens:
+                            to_settle.append(str(lock_id))
+        except Exception as exc:
+            logger.error("reconcile_settled_locks read failed: %s", exc)
+            return 0
+        return await self.settle_event_locks(to_settle, "settled_confirmed_both_venues")
+
+    async def check_exchange_exposure(self, pair: MatchedPair) -> tuple[bool, str]:
+        """LIVE-only: block if either venue already shows an open position on this market/event (fail-closed)."""
+        from active_bets import reconcile_active_bets
+        from matcher import _split_event_teams, normalize_name
+
+        now = time.time()
+        snap = self._exposure_snapshot
+        if snap is None or (now - self._exposure_snapshot_ts) > 20.0:
+            try:
+                snap = await reconcile_active_bets(self.settings, self.http)
+            except Exception as exc:
+                return True, f"SKIP_ALREADY_EXPOSED: exchange reconciliation failed, fail-closed ({exc})"
+            self._exposure_snapshot = snap
+            self._exposure_snapshot_ts = now
+            try:
+                await self.reconcile_settled_locks(snap)
+            except Exception:
+                pass
+        if self.settings.poly_funder_address and not snap.get("poly_fetch_ok"):
+            return True, "SKIP_ALREADY_EXPOSED: Polymarket positions unavailable, fail-closed"
+        if self.settings.sx_safe_address and not snap.get("sx_fetch_ok"):
+            return True, "SKIP_ALREADY_EXPOSED: SX Bet open trades unavailable, fail-closed"
+
+        cond_id = (pair.poly_condition_id or "").strip().lower()
+        for pos in snap.get("poly_positions") or []:
+            if pos.get("redeemable"):
+                continue
+            if str(pos.get("token_id") or "") == pair.poly_token_id or (
+                cond_id and str(pos.get("condition_id") or "").strip().lower() == cond_id
+            ):
+                return True, f"SKIP_ALREADY_EXPOSED: open Polymarket position on market {cond_id or pair.poly_token_id}"
+        for t in snap.get("sx_open_trades") or []:
+            if str(t.get("market_hash") or "") == pair.sx_market_hash:
+                return True, f"SKIP_ALREADY_EXPOSED: open SX Bet trade on market {pair.sx_market_hash}"
+
+        ta, tb = _split_event_teams(pair.event_title)
+        if ta and tb:
+            items = [*(snap.get("poly_positions") or []), *(snap.get("sx_open_trades") or [])]
+            for it in items:
+                if it.get("redeemable"):
+                    continue
+                title = normalize_name(str(it.get("title") or ""))
+                if ta in title and tb in title:
+                    return True, f"SKIP_ALREADY_EXPOSED: open venue position on same event ({it.get('title')})"
+        return False, "OK"
 
     async def _send_telegram_alert(self, text: str) -> None:
         token = self.settings.telegram_bot_token
@@ -742,7 +932,7 @@ class ArbExecutor:
             raise RuntimeError("Live execution requires LIVE_TRADING_ENABLED=True.")
         if self.geoblocked:
             raise RuntimeError("GEOBLOCKED_ABORT: Polymarket API geoblock active.")
-        if self.kill_switch_engaged:
+        if self.kill_switch_engaged and not self._recovery_bypass_trade_id:
             raise RuntimeError("Execution blocked: Emergency Kill Switch is engaged.")
 
     @staticmethod
@@ -1449,6 +1639,27 @@ class ArbExecutor:
                 await self.persist_record(rec)
                 return rec
 
+        exposed, exposed_reason = await self.is_event_exposed(pair, mode)
+        if exposed:
+            logger.info("SKIP_ALREADY_EXPOSED | %s | %s", pair.event_title, exposed_reason)
+            rec = ExecutionRecord(
+                trade_id=trade_id,
+                mode=mode,  # type: ignore[arg-type]
+                match_key=pair.match_key,
+                event_name=pair.event_title,
+                status="SKIP_ALREADY_EXPOSED",
+                trigger_ts_ms=trigger_ms,
+                poly_side=pair.poly_outcome,
+                intended_poly_price=p_poly,
+                sx_side=pair.sx_side,
+                intended_sx_odds=o_sx,
+                intended_eff_cost=res.p_total,
+                intended_net_margin_pct=res.net_margin * 100.0,
+                notes=exposed_reason,
+            )
+            await self.persist_record(rec)
+            return rec
+
         if await self.is_dedup_locked(pair):
             lock_key = self.canonical_lock_key(pair)
             logger.info("DEDUP_LOCKED | Skipping %s (%s) inside %ds cooldown", pair.event_title, lock_key, self.settings.dedup_lock_sec)
@@ -1496,16 +1707,19 @@ class ArbExecutor:
             poly_min_order_size=min_shares,
             poly_tick_size=tick_size,
             max_slippage_bps=self.settings.max_slippage_bps,
+            min_net_margin=self.settings.min_net_margin,
+            max_net_margin=self.settings.max_net_margin,
         )
 
         if not plan.eligible:
-            logger.info("SKIP_MIN_SIZE_OR_BUDGET | %s | %s", pair.event_title, plan.reason)
+            skip_status = SKIP_SIZE_INFEASIBLE if plan.reason.startswith(SKIP_SIZE_INFEASIBLE) else "SKIP_MIN_SIZE_OR_BUDGET"
+            logger.info("%s | %s | %s", skip_status, pair.event_title, plan.reason)
             rec = ExecutionRecord(
                 trade_id=trade_id,
                 mode=mode,  # type: ignore[arg-type]
                 match_key=pair.match_key,
                 event_name=pair.event_title,
-                status="SKIP_MIN_SIZE_OR_BUDGET",
+                status=skip_status,  # type: ignore[arg-type]
                 trigger_ts_ms=trigger_ms,
                 poly_side=pair.poly_outcome,
                 intended_poly_price=p_poly,
@@ -1519,7 +1733,28 @@ class ArbExecutor:
             return rec
 
         if mode == "DRY_RUN":
-            await self.acquire_dedup_lock(pair, trade_id)
+            lock_ok, lock_reason = await self.check_and_acquire_event_lock(
+                pair, plan.poly_usd_spend + plan.sx_stake_usd, trade_id, mode="DRY_RUN"
+            )
+            if not lock_ok:
+                rec = ExecutionRecord(
+                    trade_id=trade_id,
+                    mode="DRY_RUN",
+                    match_key=pair.match_key,
+                    event_name=pair.event_title,
+                    status="SKIP_ALREADY_EXPOSED",
+                    trigger_ts_ms=trigger_ms,
+                    poly_side=pair.poly_outcome,
+                    intended_poly_price=p_poly,
+                    sx_side=pair.sx_side,
+                    intended_sx_odds=o_sx,
+                    intended_eff_cost=res.p_total,
+                    intended_net_margin_pct=res.net_margin * 100.0,
+                    notes=lock_reason,
+                )
+                await self.persist_record(rec)
+                return rec
+            await self.update_event_lock_status(pair, "LOCKED_OPEN", trade_id=trade_id, reason="dry_run_simulated_fill")
             now_ms = int(time.time() * 1000)
             rec = ExecutionRecord(
                 trade_id=trade_id,
@@ -1572,6 +1807,7 @@ class ArbExecutor:
             sx_size_usd=res.stake_sx_usd,
             res=res,
             max_total_stake_usd=self.settings.max_total_stake_usd,
+            min_stake_per_leg_usd=self.settings.min_stake_per_leg_usd,
             max_stake_per_leg_usd=self.settings.max_stake_per_leg_usd,
             poly_min_order_size=min_shares,
             poly_tick_size=tick_size,
@@ -1835,6 +2071,9 @@ class ArbExecutor:
             max_slippage_bps=self.settings.max_slippage_bps,
             max_poly_wallet_usd=balances.get("poly_usdc"),
             max_sx_wallet_usd=balances.get("sx_usdc"),
+            min_net_margin=self.settings.min_net_margin,
+            max_net_margin=self.settings.max_net_margin,
+            depth_cushion_mult=max(1.0, float(self.settings.min_depth_cushion_mult)),
         )
         if not live_plan.eligible:
             return False, f"live_size_ineligible:{live_plan.reason}", live_plan, live_res, live_poly_px, live_sx_odds, balances
@@ -2067,6 +2306,24 @@ class ArbExecutor:
             notes=notes,
         )
 
+    @staticmethod
+    def _filled_amount(venue: str, leg_res: dict[str, Any]) -> float:
+        """USD actually committed on a leg (Polymarket usd_spent or SX stake_usd)."""
+        if venue == "polymarket":
+            amt = float(leg_res.get("usd_spent") or 0.0)
+            if amt <= 0.0 and float(leg_res.get("shares_filled") or 0.0) > 0.0:
+                amt = float(leg_res.get("shares_filled") or 0.0) * float(leg_res.get("fill_price") or 0.0)
+            return amt
+        return float(leg_res.get("stake_usd") or 0.0)
+
+    def _leg_fill_ratio(self, venue: str, leg_res: dict[str, Any], plan: MicroSizePlan) -> float:
+        """Fraction of the planned leg actually filled (Polymarket: shares vs spend/limit; SX: stake)."""
+        if venue == "polymarket":
+            min_shares = plan.poly_usd_spend / max(1e-9, plan.poly_limit_price)
+            got = float(leg_res.get("shares_filled") or 0.0)
+            return got / max(1e-9, min_shares)
+        return float(leg_res.get("stake_usd") or 0.0) / max(1e-9, plan.sx_stake_usd)
+
     async def _execute_live_sequential(
         self,
         pair: MatchedPair,
@@ -2124,12 +2381,16 @@ class ArbExecutor:
             return await self._submit_sx_fok(pair, plan.sx_min_taker_odds, plan.sx_stake_usd)
 
         # Write-ahead per-event exposure lock (zero repeat firing / cap breach)
-        lock_ok, lock_reason = await self.check_and_acquire_event_lock(
-            pair,
-            max(plan.poly_usd_spend, plan.sx_stake_usd),
-            trade_id,
-            mode="LIVE",
-        )
+        exch_exposed, exch_reason = await self.check_exchange_exposure(pair)
+        if exch_exposed:
+            lock_ok, lock_reason = False, exch_reason
+        else:
+            lock_ok, lock_reason = await self.check_and_acquire_event_lock(
+                pair,
+                plan.poly_usd_spend + plan.sx_stake_usd,
+                trade_id,
+                mode="LIVE",
+            )
         if not lock_ok:
             total_ms = (time.perf_counter() - t0) * 1000.0
             rec = ExecutionRecord(
@@ -2151,22 +2412,51 @@ class ArbExecutor:
             await self.persist_record(rec)
             return rec
 
-        # Acquire 60-minute deduplication lock right before submitting Leg 1
-        await self.acquire_dedup_lock(pair, trade_id)
-
         # Fragile/thinner-leg-first execution
         first_venue = plan.first_venue
         second_venue = plan.second_venue
 
         # Invalidate cached balances after any live order submission so next preflight reads fresh balances
         self._cached_balances_ts = 0.0
-        # Leg 1 (fragile venue first)
-        leg1_res = await _run_leg(first_venue)
+        # Leg 1 (stricter/fragile venue first: Polymarket FOK)
+        try:
+            leg1_res = await _run_leg(first_venue)
+        except BaseException as exc:
+            # Fill status unknown -> treat as exposed: keep lock, halt all live execution
+            reason = f"LEG1_UNKNOWN_FILL_EXCEPTION trade_id={trade_id} {type(exc).__name__}: {exc}"
+            await self.update_event_lock_status(pair, "LOCKED_OPEN", trade_id=trade_id, reason=reason)
+            self.set_kill_switch(True, reason=reason)
+            if not isinstance(exc, Exception):
+                raise
+            leg1_res = {"filled": False, "error": str(exc), "unknown": True}
         leg1_ack_ms = int(time.time() * 1000)
 
-        if not leg1_res.get("filled") or float(leg1_res.get("shares_filled") or leg1_res.get("stake_usd") or 0.0) <= 0.0:
-            # Release event lock and shorten dedup lock to 10s when Leg 1 missed ($0 spent)
-            await self.update_event_lock_status(pair, "RELEASED")
+        leg1_filled_amt = self._filled_amount(first_venue, leg1_res)
+        if leg1_res.get("unknown"):
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            rec = ExecutionRecord(
+                trade_id=trade_id,
+                mode="LIVE",
+                match_key=pair.match_key,
+                event_name=pair.event_title,
+                status="UNHEDGED_CRITICAL",
+                trigger_ts_ms=trigger_ms,
+                leg1_ack_ts_ms=leg1_ack_ms,
+                total_exec_ms=total_ms,
+                poly_side=pair.poly_outcome,
+                intended_poly_price=p_poly,
+                sx_side=pair.sx_side,
+                intended_sx_odds=o_sx,
+                intended_eff_cost=res.p_total,
+                intended_net_margin_pct=res.net_margin * 100.0,
+                notes=f"Leg1 ({first_venue}) raised; fill unknown. Kill switch engaged; lock kept LOCKED_OPEN. {leg1_res.get('error', '')}",
+            )
+            await self.persist_record(rec)
+            return rec
+
+        if not leg1_res.get("filled") or leg1_filled_amt <= 0.0:
+            # Clean miss: $0 spent -> lock becomes ABORTED_NO_FILL (non-blocking); 10s anti-hammer cooldown
+            await self.update_event_lock_status(pair, "ABORTED_NO_FILL", trade_id=trade_id, reason=str(leg1_res.get("error") or "no_fill"))
             await self.acquire_dedup_lock(pair, trade_id, ttl_sec=10.0)
             total_ms = (time.perf_counter() - t0) * 1000.0
             rec = ExecutionRecord(
@@ -2189,21 +2479,53 @@ class ArbExecutor:
             await self.persist_record(rec)
             return rec
 
-        # Leg 2 immediately after Leg 1 fill confirmation — wrapped so any exception triggers Kill Switch
+        # Leg 1 filled (> 0): exposure is real -> lock stays LOCKED_OPEN until settlement is confirmed
+        await self.update_event_lock_status(pair, "LOCKED_OPEN", trade_id=trade_id, reason=f"leg1_{first_venue}_filled")
+        leg1_ratio = self._leg_fill_ratio(first_venue, leg1_res, plan)
+        leg1_partial = leg1_ratio < 0.98
+
+        # Leg 2: atomic unhedged kill switch. ANY failure/reject/partial/exception persists KILL_SWITCH first.
+        leg2_res: dict[str, Any] = {"filled": False, "error": "not_sent"}
+        leg2_failure = ""
+        leg2_partial = False
         try:
-            leg2_res = await _run_leg(second_venue)
-        except Exception as exc:
-            logger.critical("CRITICAL UNHEDGED EXPOSURE: Leg 2 exception for %s: %s", pair.event_title, exc)
+            if leg1_partial:
+                leg2_failure = f"LEG1_PARTIAL_FILL(ratio={leg1_ratio:.3f}); Leg2 withheld"
+            else:
+                leg2_res = await _run_leg(second_venue)
+                leg2_amt = self._filled_amount(second_venue, leg2_res)
+                leg2_ratio = self._leg_fill_ratio(second_venue, leg2_res, plan)
+                if not leg2_res.get("filled") or leg2_amt <= 0.0:
+                    leg2_failure = f"LEG2_REJECTED_OR_UNFILLED({leg2_res.get('error') or 'no_fill'})"
+                elif leg2_ratio < 0.98:
+                    leg2_partial = True
+                    leg2_failure = f"LEG2_PARTIAL_FILL(ratio={leg2_ratio:.3f})"
+        except BaseException as exc:
+            leg2_failure = f"LEG2_EXCEPTION({type(exc).__name__}: {exc})"
             leg2_res = {"filled": False, "error": str(exc)}
+            if not isinstance(exc, Exception):
+                self.set_kill_switch(True, reason=f"UNHEDGED trade_id={trade_id} {leg2_failure}")
+                raise
+        finally:
+            if leg2_failure:
+                self.set_kill_switch(True, reason=f"UNHEDGED trade_id={trade_id} {leg2_failure}")
+                logger.critical("KILL SWITCH ENGAGED | %s | trade_id=%s | %s", pair.event_title, trade_id, leg2_failure)
         leg2_ack_ms = int(time.time() * 1000)
 
         poly_res = leg1_res if first_venue == "polymarket" else leg2_res
         sx_res = leg2_res if first_venue == "polymarket" else leg1_res
 
-        if not leg2_res.get("filled"):
-            outcome_status, rec_poly, rec_sx, rec_note = await self._recover_or_bailout_leg2(
-                pair, plan, leg1_res, leg2_res
-            )
+        if leg2_failure:
+            if leg1_partial or leg2_partial:
+                outcome_status, rec_poly, rec_sx, rec_note = "UNHEDGED_CRITICAL", poly_res, sx_res, f"CRITICAL: {leg2_failure}"
+            else:
+                self._recovery_bypass_trade_id = trade_id
+                try:
+                    outcome_status, rec_poly, rec_sx, rec_note = await self._recover_or_bailout_leg2(
+                        pair, plan, leg1_res, leg2_res
+                    )
+                finally:
+                    self._recovery_bypass_trade_id = ""
             total_ms = (time.perf_counter() - t0) * 1000.0
             leg2_ack_ms = int(time.time() * 1000)
 
@@ -2260,7 +2582,8 @@ class ArbExecutor:
                 await self.persist_record(rec)
                 return rec
 
-            self.set_kill_switch(True, reason=f"UNHEDGED_CRITICAL trade_id={trade_id}")
+            if not self.kill_switch_engaged:
+                self.set_kill_switch(True, reason=f"UNHEDGED_CRITICAL trade_id={trade_id}")
             crit_msg = (
                 f"CRITICAL UNHEDGED EXPOSURE | {pair.event_title} | trade_id={trade_id} | "
                 f"Leg1 ({plan.first_venue}) FILLED, Leg2 ({plan.second_venue}) FAILED! "

@@ -19,7 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 import httpx
 from pydantic import BaseModel
 
-from config import Settings, persist_env_updates
+from config import HARD_MAX_TOTAL_TRADE_USD, Settings, persist_env_updates
 from active_bets import fetch_sqlite_activity, fetch_sqlite_trades, reconcile_active_bets
 from executor import ArbExecutor
 from report import generate_report
@@ -1645,12 +1645,16 @@ def create_dashboard_app(state: DashboardState) -> FastAPI:
         s = state.settings
         min_leg = req.min_stake_per_leg_usd if req.min_stake_per_leg_usd is not None else s.min_stake_per_leg_usd
         max_leg = req.max_stake_per_leg_usd if req.max_stake_per_leg_usd is not None else s.max_stake_per_leg_usd
-        max_tot = req.max_total_stake_usd if req.max_total_stake_usd is not None else max(s.max_total_stake_usd, max_leg * 2.0)
+        max_tot = req.max_total_stake_usd if req.max_total_stake_usd is not None else s.max_total_stake_usd
         min_m = req.min_net_margin if req.min_net_margin is not None else s.min_net_margin
         max_m = req.max_net_margin if req.max_net_margin is not None else s.max_net_margin
         max_loss = req.max_daily_realized_loss_usd if req.max_daily_realized_loss_usd is not None else s.max_daily_realized_loss_usd
         slip = req.max_slippage_bps if req.max_slippage_bps is not None else s.max_slippage_bps
 
+        if max_tot <= 0.0 or max_tot > HARD_MAX_TOTAL_TRADE_USD + 1e-9:
+            raise HTTPException(status_code=422, detail=f"max_total_stake_usd must be in (0, {HARD_MAX_TOTAL_TRADE_USD:.2f}] (hard combined cap)")
+        if max_tot < 2.0 * min_leg - 1e-9:
+            raise HTTPException(status_code=422, detail="max_total_stake_usd must be >= 2 x min_stake_per_leg_usd")
         if min_leg < 1.0:
             raise HTTPException(status_code=422, detail="min_stake_per_leg_usd must be >= $1.00")
         if max_leg < min_leg or max_leg > 25.0:
@@ -1666,7 +1670,9 @@ def create_dashboard_app(state: DashboardState) -> FastAPI:
 
         s.min_stake_per_leg_usd = round(float(min_leg), 2)
         s.max_stake_per_leg_usd = round(float(max_leg), 2)
-        s.max_total_stake_usd = round(float(max(max_tot, max_leg * 2.0)), 2)
+        s.max_total_stake_usd = round(min(float(max_tot), HARD_MAX_TOTAL_TRADE_USD), 2)
+        s.max_total_trade_usd = s.max_total_stake_usd
+        s.min_leg_stake_usd = s.min_stake_per_leg_usd
         s.min_net_margin = float(min_m)
         s.max_net_margin = float(max_m)
         s.max_daily_realized_loss_usd = round(float(max_loss), 2)
@@ -1675,6 +1681,8 @@ def create_dashboard_app(state: DashboardState) -> FastAPI:
             "MIN_STAKE_PER_LEG_USD": f"{s.min_stake_per_leg_usd:.2f}",
             "MAX_STAKE_PER_LEG_USD": f"{s.max_stake_per_leg_usd:.2f}",
             "MAX_TOTAL_STAKE_USD": f"{s.max_total_stake_usd:.2f}",
+            "MAX_TOTAL_TRADE_USD": f"{s.max_total_trade_usd:.2f}",
+            "MIN_LEG_STAKE_USD": f"{s.min_leg_stake_usd:.2f}",
             "MIN_NET_MARGIN": f"{s.min_net_margin:.4f}",
             "MAX_NET_MARGIN": f"{s.max_net_margin:.4f}",
             "MAX_DAILY_REALIZED_LOSS_USD": f"{s.max_daily_realized_loss_usd:.2f}",

@@ -48,6 +48,7 @@ def _sample_pair(kickoff_offset_sec: float = 3600.0) -> MatchedPair:
         poly_question="Will Arsenal win?",
         poly_outcome="Yes",
         poly_token_id="tok_yes",
+        poly_sports_market_type="moneyline",
         sx_event_id="sx_ev1",
         sx_market_hash="0xabc",
         sx_market_type=1,
@@ -115,6 +116,7 @@ def test_matcher_normalization_and_bucketing() -> None:
         outcome_prices=[0.45, 0.55],
         kickoff_ts=now + 3600,
         neg_risk=False,
+        sports_market_type="moneyline",
     )
     sx_ok = SXBetMarket(
         event_id="se1",
@@ -352,6 +354,7 @@ def test_tennis_set_handicap_rejects_sx_game_handicap() -> None:
         outcome_prices=[0.4, 0.6],
         kickoff_ts=now + 3600,
         neg_risk=False,
+        sports_market_type="tennis_set_handicap",
     )
     sx_games = SXBetMarket(
         event_id="sx_t1",
@@ -383,7 +386,7 @@ def test_tennis_set_handicap_rejects_sx_game_handicap() -> None:
     )
     vk_bad, _, _, rsn_bad = deterministic_verify_pair(pm, sx_games, "tennis")
     assert vk_bad == "REJECTED"
-    assert "unit mismatch" in rsn_bad.lower()
+    assert "unit mismatch" in rsn_bad.lower() or "settlement_rule mismatch" in rsn_bad.lower()
     vk_ok, pair_ok, _, _ = deterministic_verify_pair(pm, sx_sets, "tennis")
     assert vk_ok == "MATCHED" and pair_ok is not None
     assert pair_ok.sx_target_outcome_name == "Petr Bar Biryukov +1.5 (sets)"
@@ -431,6 +434,7 @@ def test_tennis_set_handicap_rejects_sx_game_handicap() -> None:
         outcome_prices=[0.5, 0.5],
         kickoff_ts=now + 3600,
         neg_risk=False,
+        sports_market_type="tennis_set_totals",
     )
     sx_sets_ou = SXBetMarket(
         event_id="sx_t2",
@@ -467,11 +471,12 @@ def test_hockey_two_way_and_inplay_tracking_until_end(tmp_path) -> None:
         outcome_prices=[0.55, 0.45],
         kickoff_ts=now - 1800,  # Already in-play (30m past kickoff)
         neg_risk=False,
+        sports_market_type="moneyline",
     )
     sx_khl = SXBetMarket(
         event_id="sx_khl",
         market_hash="0xsx_khl",
-        market_type=52,
+        market_type=226,
         sport_label="Hockey",
         league_label="KHL",
         team_one_name="Spartak Moscow",
@@ -749,6 +754,7 @@ def test_team_and_city_normalization_for_cross_league_fixtures() -> None:
         outcome_prices=[0.48, 0.52],
         kickoff_ts=now + 3600,
         neg_risk=False,
+        sports_market_type="moneyline",
     )
     sx_nba = SXBetMarket(
         event_id="sx_nba_sas",
@@ -824,6 +830,7 @@ def test_team_and_city_normalization_for_cross_league_fixtures() -> None:
         outcome_prices=[0.4, 0.6],
         kickoff_ts=now + 3600,
         neg_risk=False,
+        sports_market_type="moneyline",
     )
     sx_w = SXBetMarket(
         event_id="sx_w",

@@ -11,6 +11,9 @@ from pydantic import BaseModel, Field
 
 BASE_DIR = Path(__file__).resolve().parent
 
+# Absolute, non-configurable ceiling on combined stake (stake_poly + stake_sx) for any single trade.
+HARD_MAX_TOTAL_TRADE_USD = 5.00
+
 
 def _parse_bool(val: str | None, default: bool) -> bool:
     if val is None:
@@ -42,10 +45,14 @@ class Settings(BaseModel):
 
     poly_fee_rate: float = Field(default=0.05, ge=0.0, le=0.5)
     sx_win_fee: float = Field(default=0.01, ge=0.0, le=0.5)
-    min_net_margin: float = Field(default=0.02, ge=0.0, le=0.5)
+    min_net_margin: float = Field(default=0.005, ge=0.0, le=0.5)
     max_net_margin: float = Field(default=0.08, ge=0.0, le=1.0)
     max_cap_usd: float = Field(default=500.0, gt=0.0)
-    max_total_stake_usd: float = Field(default=3.00, ge=0.0)
+    # Canonical names: MAX_TOTAL_TRADE_USD (hard-clamped to $5.00) and MIN_LEG_STAKE_USD.
+    # ``max_total_stake_usd`` / ``min_stake_per_leg_usd`` are kept as synchronized aliases for older callers.
+    max_total_trade_usd: float = Field(default=5.00, gt=0.0, le=HARD_MAX_TOTAL_TRADE_USD)
+    min_leg_stake_usd: float = Field(default=1.00, ge=1.00)
+    max_total_stake_usd: float = Field(default=5.00, ge=0.0, le=HARD_MAX_TOTAL_TRADE_USD)
     min_stake_per_leg_usd: float = Field(default=1.00, ge=0.0)
     max_stake_per_leg_usd: float = Field(default=5.00, ge=0.0)
     max_concurrent_live_trades: int = Field(default=1, ge=1)
@@ -125,6 +132,23 @@ def persist_env_updates(updates: dict[str, str], env_path: Path | None = None) -
     target.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
 
+def _resolve_total_trade_cap() -> float:
+    raw = os.getenv("MAX_TOTAL_TRADE_USD")
+    if raw is None or raw.strip() == "":
+        raw = os.getenv("MAX_TOTAL_STAKE_USD")
+    val = _parse_float(raw, HARD_MAX_TOTAL_TRADE_USD)
+    if val <= 0.0:
+        val = HARD_MAX_TOTAL_TRADE_USD
+    return min(val, HARD_MAX_TOTAL_TRADE_USD)
+
+
+def _resolve_min_leg_stake() -> float:
+    raw = os.getenv("MIN_LEG_STAKE_USD")
+    if raw is None or raw.strip() == "":
+        raw = os.getenv("MIN_STAKE_PER_LEG_USD")
+    return max(1.00, _parse_float(raw, 1.00))
+
+
 def _resolve_path(raw: str | None, default: Path) -> Path:
     if not raw or not raw.strip():
         return default
@@ -150,11 +174,13 @@ def get_settings() -> Settings:
         gemini_rpm_limit=_parse_int(os.getenv("GEMINI_RPM_LIMIT"), 15),
         poly_fee_rate=_parse_float(os.getenv("POLY_FEE_RATE"), 0.05),
         sx_win_fee=_parse_float(os.getenv("SX_WIN_FEE"), 0.01),
-        min_net_margin=_parse_float(os.getenv("MIN_NET_MARGIN"), 0.02),
+        min_net_margin=_parse_float(os.getenv("MIN_NET_MARGIN"), 0.005),
         max_net_margin=_parse_float(os.getenv("MAX_NET_MARGIN"), 0.08),
         max_cap_usd=_parse_float(os.getenv("MAX_CAP_USD"), 500.0),
-        max_total_stake_usd=_parse_float(os.getenv("MAX_TOTAL_STAKE_USD"), 3.00),
-        min_stake_per_leg_usd=_parse_float(os.getenv("MIN_STAKE_PER_LEG_USD"), 1.00),
+        max_total_trade_usd=_resolve_total_trade_cap(),
+        min_leg_stake_usd=_resolve_min_leg_stake(),
+        max_total_stake_usd=_resolve_total_trade_cap(),
+        min_stake_per_leg_usd=_resolve_min_leg_stake(),
         max_stake_per_leg_usd=_parse_float(os.getenv("MAX_STAKE_PER_LEG_USD"), 5.00),
         max_concurrent_live_trades=_parse_int(os.getenv("MAX_CONCURRENT_LIVE_TRADES"), 1),
         max_daily_realized_loss_usd=_parse_float(os.getenv("MAX_DAILY_REALIZED_LOSS_USD"), 5.00),

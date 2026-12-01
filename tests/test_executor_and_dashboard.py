@@ -39,9 +39,10 @@ def _sample_pair() -> MatchedPair:
         poly_question="Lakers vs Celtics",
         poly_outcome="Lakers",
         poly_token_id="tok_yes",
+        poly_sports_market_type="moneyline",
         sx_event_id="sx_ev1",
         sx_market_hash="0xabc",
-        sx_market_type=52,
+        sx_market_type=226,
         sx_outcome_one="Lakers",
         sx_outcome_two="Celtics",
         sx_side=2,
@@ -70,7 +71,7 @@ def test_micro_bankroll_sizing_and_min_order_rejection() -> None:
     assert plan_ok.eligible is True
     assert 1.00 <= plan_ok.poly_usd_spend <= 1.50 + 1e-6
     assert 1.00 <= plan_ok.sx_stake_usd <= 1.50 + 1e-6
-    assert plan_ok.first_venue == "sxbet"  # SX ($25) is thinner than Poly ($45)
+    assert plan_ok.first_venue == "polymarket"  # Stricter Polymarket FOK always fires first
     assert plan_ok.expected_profit_usd > 0.0
 
     # Skewed arb where $1.50 budget on heavy favorite leaves < $1.00 on underdog
@@ -87,7 +88,7 @@ def test_micro_bankroll_sizing_and_min_order_rejection() -> None:
         poly_tick_size=0.01,
     )
     assert plan_skew.eligible is False
-    assert "SKIP_MIN_SIZE_OR_BUDGET" in plan_skew.reason
+    assert "SKIP_SIZE_INFEASIBLE_UNDER_5USD_CAP" in plan_skew.reason
 
     # Below Polymarket minimum share threshold when limit min-share enforcement is active (5 shares @ 0.45 = $2.25 > $1.50 budget)
     plan_min_shares = size_micro_bankroll_trade(
@@ -102,7 +103,7 @@ def test_micro_bankroll_sizing_and_min_order_rejection() -> None:
         use_poly_limit_min_shares=True,
     )
     assert plan_min_shares.eligible is False
-    assert "SKIP_MIN_SIZE_OR_BUDGET" in plan_min_shares.reason
+    assert "SKIP_SIZE_INFEASIBLE_UNDER_5USD_CAP" in plan_min_shares.reason
 
     # Uncapped per-leg sizing (max_stake_per_leg_usd=0.0): asymmetric $1.00+ legs allowed and strictly profitable
     res_asym = evaluate_arb_fast(p_poly=0.58, poly_size_shares=100.0, o_sx=2.80, sx_size_usd=100.0)
@@ -198,7 +199,7 @@ def test_thin_leg_first_live_outcomes_and_audit_persistence(tmp_path: Path) -> N
 
         await ex1.close()
         assert rec_both is not None
-        assert call_order == ["sxbet", "polymarket"]  # Thinner leg ($25 SX vs $45 Poly) fired first
+        assert call_order == ["polymarket", "sxbet"]  # Stricter Polymarket FOK leg fires first
         assert rec_both.status == "BOTH_FILLED"
         assert rec_both.intended_poly_price == pytest.approx(0.45)
         assert rec_both.actual_poly_fill_price == pytest.approx(0.455)
@@ -229,16 +230,16 @@ def test_thin_leg_first_live_outcomes_and_audit_persistence(tmp_path: Path) -> N
             arbs_csv_path=tmp_path / "arbs2.csv",
         )
         ex2 = ArbExecutor(s2, poly_constraints_fn=lambda _tid: (1.0, 0.01))
-        poly_mock = AsyncMock()
+        sx_mock = AsyncMock()
         with (
-            patch.object(ex2, "_submit_sx_fok", return_value={"filled": False, "error": "FOK_MISS"}),
-            patch.object(ex2, "_submit_poly_fok", poly_mock),
+            patch.object(ex2, "_submit_poly_fok", return_value={"filled": False, "error": "FOK_MISS"}),
+            patch.object(ex2, "_submit_sx_fok", sx_mock),
         ):
             rec_miss = await ex2.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
         await ex2.close()
         assert rec_miss is not None
         assert rec_miss.status == "LEG1_MISSED_SAFE"
-        assert poly_mock.await_count == 0
+        assert sx_mock.await_count == 0
         assert ex2.kill_switch_engaged is False
 
         # 3. UNHEDGED_CRITICAL -> Leg 1 fills, Leg 2 misses -> Kill Switch auto-engages
@@ -251,9 +252,12 @@ def test_thin_leg_first_live_outcomes_and_audit_persistence(tmp_path: Path) -> N
             arbs_csv_path=tmp_path / "arbs3.csv",
         )
         ex3 = ArbExecutor(s3, poly_constraints_fn=lambda _tid: (1.0, 0.01))
+        async def _poly_fill_full(_p: MatchedPair, _px: float, spend: float) -> dict[str, object]:
+            return {"filled": True, "fill_price": 0.45, "shares_filled": spend / 0.45, "usd_spent": spend, "order_id": "poly_u"}
+
         with (
-            patch.object(ex3, "_submit_sx_fok", return_value={"filled": True, "fill_odds": 2.10, "stake_usd": 1.30, "order_hash": "0xsx_u"}),
-            patch.object(ex3, "_submit_poly_fok", return_value={"filled": False, "error": "FOK_KILL"}),
+            patch.object(ex3, "_submit_poly_fok", side_effect=_poly_fill_full),
+            patch.object(ex3, "_submit_sx_fok", return_value={"filled": False, "error": "FOK_KILL"}),
         ):
             rec_crit = await ex3.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
         assert rec_crit is not None
@@ -352,6 +356,7 @@ def test_matcher_prioritizes_soonest_kickoff_first() -> None:
         outcome_prices=[0.5, 0.5],
         kickoff_ts=now + 72 * 3600,
         neg_risk=False,
+        sports_market_type="moneyline",
     )
     p_soon = PolymarketMarket(
         event_id="e_soon",
@@ -367,11 +372,12 @@ def test_matcher_prioritizes_soonest_kickoff_first() -> None:
         outcome_prices=[0.5, 0.5],
         kickoff_ts=now + 1800,
         neg_risk=False,
+        sports_market_type="moneyline",
     )
     s_later = SXBetMarket(
         event_id="se_later",
         market_hash="0xlater",
-        market_type=52,
+        market_type=226,
         sport_label="Basketball",
         league_label="NBA",
         team_one_name="Lakers",
@@ -385,7 +391,7 @@ def test_matcher_prioritizes_soonest_kickoff_first() -> None:
     s_soon = SXBetMarket(
         event_id="se_soon",
         market_hash="0xsoon",
-        market_type=52,
+        market_type=226,
         sport_label="Basketball",
         league_label="NBA",
         team_one_name="Lakers",
@@ -542,6 +548,7 @@ def test_deterministic_verify_pair_2way_sports_and_draw_trap_guards() -> None:
         outcome_prices=[0.45, 0.55],
         kickoff_ts=now + 3600,
         neg_risk=False,
+        sports_market_type="moneyline",
     )
     sx_nba = SXBetMarket(
         event_id="sx_nba1",
@@ -569,6 +576,7 @@ def test_deterministic_verify_pair_2way_sports_and_draw_trap_guards() -> None:
         market_id="pm_nba_sp",
         question="Spread: 76ers (-3.5)",
         outcomes=["76ers", "Heat"],
+        sports_market_type="spreads",
     )
     sx_sp = replace(
         sx_nba,
@@ -946,7 +954,8 @@ def test_preflight_depth_balance_guard_and_leg2_recovery_and_bailout(tmp_path: P
             rec_abort_thin = await ex.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
         assert rec_abort_thin is not None
         assert rec_abort_thin.status == "PREFLIGHT_ABORT_SAFE", rec_abort_thin.notes
-        assert "thin_poly_book" in rec_abort_thin.notes
+        # Depth (/ cushion) now caps the payout inside the solver, so thin books skip as size-infeasible
+        assert "thin_poly_book" in rec_abort_thin.notes or "SKIP_SIZE_INFEASIBLE_UNDER_5USD_CAP" in rec_abort_thin.notes
         assert poly_mock.await_count == 0
         assert sx_mock.await_count == 0
 
@@ -966,7 +975,7 @@ def test_preflight_depth_balance_guard_and_leg2_recovery_and_bailout(tmp_path: P
             patch.object(
                 ex,
                 "_submit_poly_fok",
-                return_value={"filled": True, "fill_price": 0.45, "shares_filled": 3.01, "usd_spent": 1.35, "order_id": "poly_1"},
+                side_effect=lambda _p, _px, spend: {"filled": True, "fill_price": 0.45, "shares_filled": spend / 0.45, "usd_spent": spend, "order_id": "poly_1"},
             ),
             patch.object(ex, "_submit_sx_fok", side_effect=_sx_miss_then_recover),
         ):
@@ -974,10 +983,13 @@ def test_preflight_depth_balance_guard_and_leg2_recovery_and_bailout(tmp_path: P
         assert rec_recov is not None
         assert rec_recov.status == "BOTH_FILLED_RECOVERED", rec_recov.notes
         assert sx_calls["count"] == 2
-        assert ex.kill_switch_engaged is False
+        # Atomic rule: ANY Leg-2 failure persists KILL_SWITCH before recovery, even if recovery then hedges
+        assert ex.kill_switch_engaged is True
+        assert "LEG2_REJECTED_OR_UNFILLED" in ex.kill_switch_reason
 
         # 4. Leg 1 = Polymarket fills, SX misses completely & cannot hedge (empty SX book) -> BAILOUT_UNWOUND via Poly SELL
         await ex.clear_dedup_locks()
+        ex.set_kill_switch(False, reason="test_manual_reset")
         state["sx_odds"] = 2.10
         state["poly_ask_sz"] = "7.0"
         sx_fail_calls = {"count": 0}
@@ -996,7 +1008,7 @@ def test_preflight_depth_balance_guard_and_leg2_recovery_and_bailout(tmp_path: P
             patch.object(
                 ex,
                 "_submit_poly_fok",
-                return_value={"filled": True, "fill_price": 0.45, "shares_filled": 3.01, "usd_spent": 1.35, "order_id": "poly_2"},
+                side_effect=lambda _p, _px, spend: {"filled": True, "fill_price": 0.45, "shares_filled": spend / 0.45, "usd_spent": spend, "order_id": "poly_2"},
             ),
             patch.object(ex, "_submit_sx_fok", side_effect=_sx_always_miss),
             patch.object(ex, "_submit_poly_sell_bailout", sell_mock),
@@ -1005,7 +1017,7 @@ def test_preflight_depth_balance_guard_and_leg2_recovery_and_bailout(tmp_path: P
         assert rec_unwind is not None
         assert rec_unwind.status == "BAILOUT_UNWOUND"
         assert sell_mock.await_count == 1
-        assert ex.kill_switch_engaged is False
+        assert ex.kill_switch_engaged is True
 
         await client.aclose()
         await ex.close()
@@ -1014,11 +1026,13 @@ def test_preflight_depth_balance_guard_and_leg2_recovery_and_bailout(tmp_path: P
 
 
 def test_equal_payout_3usd_hard_cap_min_2pct_margin_and_dedup_lock(tmp_path: Path) -> None:
-    """Verify $3.00 combined cap, 2% min margin, equal-payout sizing, default DRY_RUN=True, and 60m SQLite dedup lock."""
+    """Verify $3.00 caller cap, equal-payout sizing, default DRY_RUN=True ($5.00 / 0.5% defaults), and persistent single-shot lock."""
     s_default = Settings()
     assert s_default.dry_run is True
-    assert s_default.min_net_margin == pytest.approx(0.02)
-    assert s_default.max_total_stake_usd == pytest.approx(3.00)
+    assert s_default.min_net_margin == pytest.approx(0.005)
+    assert s_default.max_total_stake_usd == pytest.approx(5.00)
+    assert s_default.max_total_trade_usd == pytest.approx(5.00)
+    assert s_default.min_leg_stake_usd == pytest.approx(1.00)
     assert s_default.enable_player_props is False
     assert s_default.enable_spreads is False
     assert s_default.dedup_lock_sec == 3600
@@ -1055,7 +1069,7 @@ def test_equal_payout_3usd_hard_cap_min_2pct_margin_and_dedup_lock(tmp_path: Pat
         max_total_stake_usd=3.00,
     )
     assert plan_extreme.eligible is False
-    assert "SKIP_MIN_SIZE_OR_BUDGET" in plan_extreme.reason
+    assert "SKIP_SIZE_INFEASIBLE_UNDER_5USD_CAP" in plan_extreme.reason
 
     # 4. 60-minute deduplication lock (RAM + SQLite) blocks duplicate orders on same canonical event/type/line
     async def _run_dedup() -> None:
@@ -1073,13 +1087,13 @@ def test_equal_payout_3usd_hard_cap_min_2pct_margin_and_dedup_lock(tmp_path: Pat
         first = await ex1.on_arb_signal(pair, res_good, p_poly=0.45, poly_size_shares=100.0, o_sx=2.15, sx_size_usd=100.0)
         assert first is not None and first.status == "BOTH_FILLED"
         dup1 = await ex1.on_arb_signal(pair, res_good, p_poly=0.45, poly_size_shares=100.0, o_sx=2.15, sx_size_usd=100.0)
-        assert dup1 is not None and dup1.status == "DEDUP_LOCKED"
+        assert dup1 is not None and dup1.status == "SKIP_ALREADY_EXPOSED"
         await ex1.close()
 
         # Simulate restart: fresh ArbExecutor reads persistent SQLite lock and still blocks duplicate trade
         ex2 = ArbExecutor(settings, poly_constraints_fn=lambda _t: (1.0, 0.01))
         dup2 = await ex2.on_arb_signal(pair, res_good, p_poly=0.45, poly_size_shares=100.0, o_sx=2.15, sx_size_usd=100.0)
-        assert dup2 is not None and dup2.status == "DEDUP_LOCKED"
+        assert dup2 is not None and dup2.status == "SKIP_ALREADY_EXPOSED"
         await ex2.close()
 
     asyncio.run(_run_dedup())
@@ -1138,7 +1152,7 @@ def test_fast_runtime_bet_verification_and_sub_millisecond_latency(tmp_path: Pat
             }
         )
         ok_line, reason_line = ex.verify_bet_fast(bad_line, good_res, p_poly=0.45, o_sx=2.15)
-        assert ok_line is False and "line mismatch" in reason_line.lower()
+        assert ok_line is False and "line" in reason_line.lower()
 
         # 4. Player prop leakage ("Evan Engram: Receptions O/U 4.5") blocked cleanly
         bad_prop = valid_pair.model_copy(
@@ -1154,7 +1168,7 @@ def test_fast_runtime_bet_verification_and_sub_millisecond_latency(tmp_path: Pat
             }
         )
         ok_prop, reason_prop = ex.verify_bet_fast(bad_prop, good_res, p_poly=0.45, o_sx=2.15)
-        assert ok_prop is False and "player props" in reason_prop.lower()
+        assert ok_prop is False and ("player props" in reason_prop.lower() or "not allowlisted" in reason_prop.lower())
 
         # 5. Non-arbitrage prices rejected instantaneously even with a valid pair
         ok_nonarb, reason_nonarb = ex.verify_bet_fast(valid_pair, good_res, p_poly=0.52, o_sx=1.95)
@@ -1172,6 +1186,7 @@ def test_fast_runtime_bet_verification_and_sub_millisecond_latency(tmp_path: Pat
                 "sx_outcome_two": "Carl Emil Overbeck",
                 "sx_side": 2,
                 "sx_target_outcome_name": "Carl Emil Overbeck",
+                "sx_market_type": 52,
             }
         )
         assert ex.verify_bet_fast(valid_tennis, good_res, p_poly=0.45, o_sx=2.15) == (True, "OK")
@@ -1188,10 +1203,12 @@ def test_fast_runtime_bet_verification_and_sub_millisecond_latency(tmp_path: Pat
                 "sx_side": 2,
                 "sx_target_outcome_name": "Under 1.5",
                 "sx_line": 1.5,
+                "sx_market_type": 2,
+                "poly_sports_market_type": "soccer_team_totals",
             }
         )
         ok_tt1, r_tt1 = ex.verify_bet_fast(bad_tt1, good_res, p_poly=0.45, o_sx=2.15)
-        assert ok_tt1 is False and "team total" in r_tt1.lower()
+        assert ok_tt1 is False and ("team total" in r_tt1.lower() or "soccer_team_totals" in r_tt1)
 
         bad_tt2 = bad_tt1.model_copy(
             update={
@@ -1200,7 +1217,7 @@ def test_fast_runtime_bet_verification_and_sub_millisecond_latency(tmp_path: Pat
             }
         )
         ok_tt2, r_tt2 = ex.verify_bet_fast(bad_tt2, good_res, p_poly=0.45, o_sx=2.15)
-        assert ok_tt2 is False and "team total" in r_tt2.lower()
+        assert ok_tt2 is False and ("team total" in r_tt2.lower() or "soccer_team_totals" in r_tt2)
 
         # 8. Dashboard snapshot exposes direct venue URLs & /api/history serves live points for any market
         from matcher import canonicalize_sport

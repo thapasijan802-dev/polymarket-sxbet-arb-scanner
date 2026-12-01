@@ -178,6 +178,8 @@ async def reconcile_active_bets(settings: Settings, http: httpx.AsyncClient) -> 
     poly_positions: list[dict[str, Any]] = []
     sx_open_trades: list[dict[str, Any]] = []
     sx_settled_trades: list[dict[str, Any]] = []
+    poly_fetch_ok = not poly_user
+    sx_fetch_ok = not sx_user
 
     if poly_user:
         try:
@@ -189,6 +191,7 @@ async def reconcile_active_bets(settings: Settings, http: httpx.AsyncClient) -> 
             if resp.status_code == 200:
                 raw = resp.json()
                 items = raw if isinstance(raw, list) else (raw.get("data") or [])
+                poly_fetch_ok = True
                 for it in items:
                     sz = float(it.get("size") or it.get("currentSize") or 0.0)
                     if sz <= 0.0:
@@ -200,6 +203,7 @@ async def reconcile_active_bets(settings: Settings, http: httpx.AsyncClient) -> 
                     poly_positions.append(
                         {
                             "token_id": str(it.get("asset") or it.get("tokenId") or ""),
+                            "condition_id": str(it.get("conditionId") or it.get("condition_id") or ""),
                             "title": str(it.get("title") or it.get("question") or "Polymarket Position"),
                             "outcome": str(it.get("outcome") or ""),
                             "current_size": round(sz, 4),
@@ -230,6 +234,7 @@ async def reconcile_active_bets(settings: Settings, http: httpx.AsyncClient) -> 
                 raw = resp.json()
                 data = raw.get("data") if isinstance(raw, dict) else raw
                 trades = data.get("trades", []) if isinstance(data, dict) else (data or [])
+                sx_fetch_ok = True
                 for t in trades:
                     settled = bool(t.get("settled", False))
                     stake = float(t.get("stake") or 0.0)
@@ -301,4 +306,8 @@ async def reconcile_active_bets(settings: Settings, http: httpx.AsyncClient) -> 
         "open_count": len(cards),
         "active_bets": cards,
         "recently_settled": sx_settled_trades[:50],
+        "poly_positions": poly_positions,
+        "sx_open_trades": sx_open_trades,
+        "poly_fetch_ok": poly_fetch_ok,
+        "sx_fetch_ok": sx_fetch_ok,
     }

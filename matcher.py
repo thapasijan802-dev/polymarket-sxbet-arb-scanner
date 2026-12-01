@@ -257,7 +257,7 @@ _MAP_PERIOD_RE = re.compile(r"\b(?:(?:map|game)\s*([1-5])|([1-5])(?:st|nd|rd|th)
 _INNING_1_RE = re.compile(r"\b(?:1st\s+inning|first\s+inning|inning\s*1)\b", re.IGNORECASE)
 _F5_RE = re.compile(r"\b(?:f5|first\s+5\s+innings|first\s+five)\b", re.IGNORECASE)
 
-_FULL_MATCH_SCOPES = frozenset({"FULL_MATCH", "FULL_INCL_OT", "FULL_REGULATION"})
+_FULL_MATCH_SCOPES = frozenset({"FULL_MATCH", "FULL_INCL_OT", "REGULATION", "FULL_REGULATION"})
 
 _SX_ESPORTS_FULL_TYPES = frozenset({52, 1536, 3})
 _SX_ESPORTS_MAP_TYPES: dict[int, str] = {
@@ -294,13 +294,13 @@ def classify_period_scope(
                 return "FULL_INCL_OT"
         elif sport in {"basketball", "american_football"}:
             if market_type in {63, 77, 53}:
-                return "FIRST_HALF"
+                return "HALF_1"
 
     low = f"{text} {group1} {sports_market_type}".lower()
     if _FIRST_HALF_RE.search(low):
-        return "FIRST_HALF"
+        return "HALF_1"
     if _SECOND_HALF_RE.search(low):
-        return "SECOND_HALF"
+        return "HALF_2"
     qm = _Q_PERIOD_RE.search(low)
     if qm:
         idx = next(g for g in qm.groups() if g)
@@ -337,11 +337,11 @@ def classify_period_scope(
         or (sport == "soccer" and market_type in {1, 2})
         or any(k in low for k in ("90 min", "regulation", "regular time", "60 min", "end in a draw", "3-way", "3 way", "btts", "both teams to score"))
     ):
-        return "FULL_REGULATION"
+        return "REGULATION"
     if sport in _NATURALLY_TWO_WAY_SPORTS:
         return "FULL_INCL_OT"
     if sport == "soccer":
-        return "FULL_REGULATION"
+        return "REGULATION"
     return "FULL_INCL_OT"
 
 
@@ -1065,6 +1065,352 @@ def infer_period_scope(pair: MatchedPair) -> str:
     )
 
 
+# ---------------------------------------------------------------------------
+# Explicit settlement allowlists (zero fallback guessing)
+# ---------------------------------------------------------------------------
+# Every SX Bet ``type`` and Polymarket ``sportsMarketType`` must map to an exact canonical
+# ``(market_family, period_scope, settlement_rule)``. Anything not listed is ``UNKNOWN`` and is
+# hard-rejected by the matcher AND again by the executor right before Leg 1.
+#
+# SX Bet type IDs were audited against live ``GET /markets/active`` on 2026-12-01.
+# ``live`` = observed live on that date; ``doc`` = SX's global type definition, applied to a sport
+# that had no live markets that day (offseason/no fixtures). Report both separately.
+
+UNKNOWN_SETTLEMENT: tuple[str, str, str] = ("UNKNOWN", "UNKNOWN", "UNKNOWN")
+CANONICAL_MARKET_FAMILIES = frozenset(
+    {"MONEYLINE_2WAY", "SPREAD_HALF", "TOTAL_HALF", "BTTS", "TO_ADVANCE", "BINARY_1X2_LEG"}
+)
+_LINE_FAMILIES = frozenset({"SPREAD_HALF", "TOTAL_HALF"})
+
+_SCORE_UNIT: dict[str, str] = {
+    "basketball": "POINTS",
+    "american_football": "POINTS",
+    "hockey": "GOALS",
+    "baseball": "RUNS",
+    "soccer": "GOALS",
+}
+
+
+def _sx_entries_us_team_sport(unit: str, *, with_subperiods: bool, provenance: str) -> dict[int, tuple[str, str, str, str]]:
+    rows: dict[int, tuple[str, str, str, str]] = {
+        226: ("MONEYLINE_2WAY", "FULL_INCL_OT", "WINNER", provenance),
+        28: ("TOTAL_HALF", "FULL_INCL_OT", f"TOTAL_{unit}", provenance),
+        342: ("SPREAD_HALF", "FULL_INCL_OT", f"HANDICAP_{unit}", provenance),
+    }
+    if with_subperiods:
+        # Sub-period moneylines (63 / 202-204) are deliberately EXCLUDED: a tied quarter/half voids on
+        # SX (NO_CONTEST) but has no void path on Polymarket. Only .5 spreads/totals are safe.
+        rows.update(
+            {
+                53: ("SPREAD_HALF", "HALF_1", f"HANDICAP_{unit}", provenance),
+                77: ("TOTAL_HALF", "HALF_1", f"TOTAL_{unit}", provenance),
+                64: ("SPREAD_HALF", "Q1", f"HANDICAP_{unit}", provenance),
+                65: ("SPREAD_HALF", "Q2", f"HANDICAP_{unit}", provenance),
+                66: ("SPREAD_HALF", "Q3", f"HANDICAP_{unit}", provenance),
+                21: ("TOTAL_HALF", "Q1", f"TOTAL_{unit}", provenance),
+                45: ("TOTAL_HALF", "Q2", f"TOTAL_{unit}", provenance),
+                46: ("TOTAL_HALF", "Q3", f"TOTAL_{unit}", provenance),
+            }
+        )
+    return rows
+
+
+def _sx_winner_only(provenance: str) -> dict[int, tuple[str, str, str, str]]:
+    return {52: ("MONEYLINE_2WAY", "FULL_INCL_OT", "WINNER", provenance)}
+
+
+# sport -> {sx_type: (market_family, period_scope, settlement_rule, provenance)}
+SX_TYPE_ALLOWLIST: dict[str, dict[int, tuple[str, str, str, str]]] = {
+    "basketball": _sx_entries_us_team_sport("POINTS", with_subperiods=True, provenance="live"),
+    "american_football": _sx_entries_us_team_sport("POINTS", with_subperiods=True, provenance="live"),
+    "hockey": _sx_entries_us_team_sport("GOALS", with_subperiods=False, provenance="live"),
+    "baseball": _sx_entries_us_team_sport("RUNS", with_subperiods=False, provenance="doc"),
+    "tennis": {
+        52: ("MONEYLINE_2WAY", "FULL_INCL_OT", "WINNER", "live"),
+        165: ("TOTAL_HALF", "FULL_INCL_OT", "TOTAL_SETS", "live"),
+        166: ("TOTAL_HALF", "FULL_INCL_OT", "TOTAL_GAMES", "live"),
+        201: ("SPREAD_HALF", "FULL_INCL_OT", "HANDICAP_GAMES", "live"),
+        866: ("SPREAD_HALF", "FULL_INCL_OT", "HANDICAP_SETS", "live"),
+        202: ("MONEYLINE_2WAY", "SET_1", "WINNER", "live"),
+        203: ("MONEYLINE_2WAY", "SET_2", "WINNER", "live"),
+        204: ("MONEYLINE_2WAY", "SET_3", "WINNER", "live"),
+    },
+    "esports": {
+        52: ("MONEYLINE_2WAY", "FULL_INCL_OT", "WINNER", "live"),
+        3: ("SPREAD_HALF", "FULL_INCL_OT", "HANDICAP_MAPS", "live"),
+        1536: ("TOTAL_HALF", "FULL_INCL_OT", "TOTAL_MAPS", "live"),
+        13371: ("MONEYLINE_2WAY", "MAP_1", "WINNER", "live"),
+        13372: ("MONEYLINE_2WAY", "MAP_2", "WINNER", "live"),
+        13373: ("MONEYLINE_2WAY", "MAP_3", "WINNER", "live"),
+        13374: ("MONEYLINE_2WAY", "MAP_4", "WINNER", "live"),
+        13375: ("MONEYLINE_2WAY", "MAP_5", "WINNER", "live"),
+        13378: ("SPREAD_HALF", "MAP_1", "HANDICAP_ROUNDS", "live"),
+        13379: ("SPREAD_HALF", "MAP_2", "HANDICAP_ROUNDS", "live"),
+        13380: ("SPREAD_HALF", "MAP_3", "HANDICAP_ROUNDS", "live"),
+        13385: ("TOTAL_HALF", "MAP_1", "TOTAL_ROUNDS", "live"),
+        13386: ("TOTAL_HALF", "MAP_2", "TOTAL_ROUNDS", "live"),
+        13387: ("TOTAL_HALF", "MAP_3", "TOTAL_ROUNDS", "live"),
+    },
+    "soccer": {
+        # type 52 on soccer is SX "12" = Draw No Bet (draw -> NO_CONTEST refund): NEVER allowlisted.
+        1: ("BINARY_1X2_LEG", "REGULATION", "WIN_3WAY_LEG", "live"),
+        2: ("TOTAL_HALF", "REGULATION", "TOTAL_GOALS", "live"),
+        3: ("SPREAD_HALF", "REGULATION", "HANDICAP_GOALS", "live"),
+        88: ("TO_ADVANCE", "FULL_INCL_OT", "ADVANCE", "doc"),
+    },
+    "mma": {
+        52: ("MONEYLINE_2WAY", "FULL_INCL_OT", "WINNER", "live"),
+        29: ("TOTAL_HALF", "FULL_INCL_OT", "TOTAL_ROUNDS", "live"),
+    },
+    "boxing": _sx_winner_only("doc"),
+    "volleyball": _sx_winner_only("doc"),
+    "table_tennis": _sx_winner_only("doc"),
+    "cricket": _sx_winner_only("doc"),
+    "darts": _sx_winner_only("doc"),
+    "snooker": _sx_winner_only("doc"),
+}
+
+_SMT_SUBPERIOD_RE = re.compile(r"^(q[1-4]|first_half|second_half)_(spreads|totals)$")
+_SMT_ROUND_GAME_RE = re.compile(r"^round_(handicap|over_under)_game_([1-5])$")
+_SMT_SCOPE_FROM_PREFIX = {"q1": "Q1", "q2": "Q2", "q3": "Q3", "q4": "Q4", "first_half": "HALF_1", "second_half": "HALF_2"}
+_EXPLICIT_MAP_RE = re.compile(r"\b(?:map|game)\s*([1-5])\s*winner\b", re.IGNORECASE)
+_EXPLICIT_SET_RE = re.compile(r"\bset\s*([1-5])\s*winner\b", re.IGNORECASE)
+_REG_ONLY_TEXT_RE = re.compile(
+    r"\b(?:regulation|regular\s+time|60\s*min(?:ute)?s?|48\s*min(?:ute)?s?|90\s*min(?:ute)?s?|3-way|three[-\s]way)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_sx_settlement(sport: str, sx_type: int, outcome_one: str = "", outcome_two: str = "") -> tuple[str, str, str]:
+    """Return ``(market_family, period_scope, settlement_rule)`` for an allowlisted SX type, else UNKNOWN."""
+    row = SX_TYPE_ALLOWLIST.get(sport, {}).get(int(sx_type or 0))
+    if row is None:
+        return UNKNOWN_SETTLEMENT
+    fam, scope, rule = row[0], row[1], row[2]
+    if fam == "BINARY_1X2_LEG" and (outcome_one or outcome_two):
+        o1 = outcome_one.strip().lower()
+        o2 = outcome_two.strip().lower()
+        base = re.sub(r"\(.*?\)", "", o1).strip()
+        if base in {"tie", "draw"} or o2.startswith(("not tie", "not draw")):
+            rule = "DRAW_3WAY_LEG"
+        elif not (o2.startswith("not ") or o1.startswith("not ")):
+            return UNKNOWN_SETTLEMENT
+    return fam, scope, rule
+
+
+def _poly_unit_total(sport: str, text_low: str) -> str:
+    if sport == "tennis":
+        return "TOTAL_SETS" if "set" in text_low and "games" not in text_low else "TOTAL_GAMES"
+    if sport == "volleyball":
+        return "TOTAL_SETS" if "set" in text_low else "TOTAL_POINTS"
+    if sport == "esports":
+        return "TOTAL_ROUNDS" if "round" in text_low else ("UNKNOWN" if "kill" in text_low else "TOTAL_MAPS")
+    if sport in _SCORE_UNIT:
+        if any(k in text_low for k in ("corner", "card", "booking", "shots")):
+            return "UNKNOWN"
+        return f"TOTAL_{_SCORE_UNIT[sport]}"
+    return "UNKNOWN"
+
+
+def _poly_unit_handicap(sport: str, text_low: str) -> str:
+    if sport in {"tennis", "volleyball"}:
+        if "set" in text_low:
+            return "HANDICAP_SETS"
+        return "HANDICAP_GAMES" if sport == "tennis" else "UNKNOWN"
+    if sport == "esports":
+        return "HANDICAP_ROUNDS" if "round" in text_low else "HANDICAP_MAPS"
+    if sport in _SCORE_UNIT:
+        return f"HANDICAP_{_SCORE_UNIT[sport]}"
+    return "UNKNOWN"
+
+
+def classify_poly_settlement(
+    sport: str,
+    sports_market_type: str,
+    question: str,
+    group_item_title: str = "",
+    outcomes: list[str] | None = None,
+) -> tuple[str, str, str]:
+    """Map a Polymarket ``sportsMarketType`` (+ question text) to canonical settlement, else UNKNOWN."""
+    smt = (sports_market_type or "").strip().lower()
+    if not smt:
+        return UNKNOWN_SETTLEMENT
+    text = f"{question} {group_item_title}"
+    low = text.lower()
+    outs = [o.strip().lower() for o in (outcomes or [])]
+    is_yes_no = bool(outs) and set(outs) <= {"yes", "no"}
+    full_scope = "REGULATION" if sport == "soccer" else "FULL_INCL_OT"
+
+    if smt == "moneyline":
+        if sport == "soccer":
+            if not is_yes_no:
+                return UNKNOWN_SETTLEMENT
+            if "advance" in low or "qualify" in low:
+                return ("TO_ADVANCE", "FULL_INCL_OT", "ADVANCE")
+            if "draw" in low or "tie" in low:
+                return ("BINARY_1X2_LEG", "REGULATION", "DRAW_3WAY_LEG")
+            if re.search(r"\bwin\b", low):
+                return ("BINARY_1X2_LEG", "REGULATION", "WIN_3WAY_LEG")
+            return UNKNOWN_SETTLEMENT
+        if is_yes_no:
+            return UNKNOWN_SETTLEMENT
+        if _REG_ONLY_TEXT_RE.search(low):
+            return ("MONEYLINE_2WAY", "REGULATION", "WINNER")
+        return ("MONEYLINE_2WAY", "FULL_INCL_OT", "WINNER")
+
+    if smt == "child_moneyline":
+        if sport == "esports":
+            m = _EXPLICIT_MAP_RE.search(text)
+            return ("MONEYLINE_2WAY", f"MAP_{m.group(1)}", "WINNER") if m else UNKNOWN_SETTLEMENT
+        return UNKNOWN_SETTLEMENT
+
+    if smt in {"tennis_first_set_winner", "tennis_set_winner", "volleyball_set_winner"}:
+        m = _EXPLICIT_SET_RE.search(text)
+        if smt == "tennis_first_set_winner" and m is None:
+            return ("MONEYLINE_2WAY", "SET_1", "WINNER")
+        return ("MONEYLINE_2WAY", f"SET_{m.group(1)}", "WINNER") if m else UNKNOWN_SETTLEMENT
+
+    if smt == "spreads":
+        rule = _poly_unit_handicap(sport, low)
+        return UNKNOWN_SETTLEMENT if rule == "UNKNOWN" else ("SPREAD_HALF", full_scope, rule)
+    if smt == "totals":
+        rule = _poly_unit_total(sport, low)
+        return UNKNOWN_SETTLEMENT if rule == "UNKNOWN" else ("TOTAL_HALF", full_scope, rule)
+
+    sub = _SMT_SUBPERIOD_RE.match(smt)
+    if sub:
+        scope = _SMT_SCOPE_FROM_PREFIX[sub.group(1)]
+        if sport not in _SCORE_UNIT:
+            return UNKNOWN_SETTLEMENT
+        if sub.group(2) == "spreads":
+            return ("SPREAD_HALF", scope, f"HANDICAP_{_SCORE_UNIT[sport]}")
+        return ("TOTAL_HALF", scope, f"TOTAL_{_SCORE_UNIT[sport]}")
+
+    if smt == "both_teams_to_score":
+        return ("BTTS", "REGULATION", "BTTS") if sport == "soccer" else UNKNOWN_SETTLEMENT
+    if smt == "both_teams_to_score_first_half":
+        return ("BTTS", "HALF_1", "BTTS") if sport == "soccer" else UNKNOWN_SETTLEMENT
+    if smt == "both_teams_to_score_second_half":
+        return ("BTTS", "HALF_2", "BTTS") if sport == "soccer" else UNKNOWN_SETTLEMENT
+
+    if smt == "map_handicap" and sport == "esports":
+        return ("SPREAD_HALF", "FULL_INCL_OT", "HANDICAP_MAPS")
+    rg = _SMT_ROUND_GAME_RE.match(smt)
+    if rg and sport == "esports":
+        scope = f"MAP_{rg.group(2)}"
+        return ("SPREAD_HALF", scope, "HANDICAP_ROUNDS") if rg.group(1) == "handicap" else ("TOTAL_HALF", scope, "TOTAL_ROUNDS")
+
+    if sport == "tennis":
+        if smt == "tennis_match_totals":
+            return ("TOTAL_HALF", "FULL_INCL_OT", "TOTAL_GAMES")
+        if smt == "tennis_set_totals":
+            return ("TOTAL_HALF", "FULL_INCL_OT", "TOTAL_SETS")
+        if smt == "tennis_set_handicap":
+            return ("SPREAD_HALF", "FULL_INCL_OT", "HANDICAP_SETS")
+        if smt == "tennis_game_handicap":
+            return ("SPREAD_HALF", "FULL_INCL_OT", "HANDICAP_GAMES")
+    if sport == "table_tennis":
+        if smt == "table_tennis_match_totals":
+            return ("TOTAL_HALF", "FULL_INCL_OT", "TOTAL_GAMES")
+        if smt == "table_tennis_game_handicap":
+            return ("SPREAD_HALF", "FULL_INCL_OT", "HANDICAP_GAMES")
+    if smt in {"to_advance", "soccer_to_advance", "to_qualify"}:
+        return ("TO_ADVANCE", "FULL_INCL_OT", "ADVANCE")
+    return UNKNOWN_SETTLEMENT
+
+
+_POLY_QUESTION_LINE_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)")
+
+
+def _poly_question_lines(question: str) -> set[float]:
+    return {abs(float(x)) for x in _POLY_QUESTION_LINE_RE.findall(question.replace(",", "")) if "." in x}
+
+
+def verify_settlement_parity(pair: MatchedPair) -> tuple[bool, str, tuple[str, str, str, str]]:
+    """Exact 4-field equality ``(market_family, period_scope, settlement_rule, line_value)`` across venues.
+
+    Re-derived from venue-native identifiers (SX ``type`` + Polymarket ``sportsMarketType``) so a
+    stored/cached ``MatchedPair`` can never smuggle a stale or guessed classification into execution.
+    """
+    empty = ("UNKNOWN", "UNKNOWN", "UNKNOWN", "UNKNOWN")
+    sx_key = classify_sx_settlement(pair.sport, pair.sx_market_type, pair.sx_outcome_one, pair.sx_outcome_two)
+    if sx_key == UNKNOWN_SETTLEMENT:
+        return False, f"UNKNOWN SX Bet type={pair.sx_market_type} for sport={pair.sport} (not allowlisted)", empty
+    poly_key = classify_poly_settlement(
+        pair.sport,
+        pair.poly_sports_market_type,
+        pair.poly_question,
+        pair.poly_group_item_title,
+        [pair.poly_outcome],
+    )
+    if poly_key == UNKNOWN_SETTLEMENT:
+        return (
+            False,
+            f"UNKNOWN Polymarket sportsMarketType={pair.poly_sports_market_type or '<missing>'!r} for sport={pair.sport}",
+            empty,
+        )
+    if "UNKNOWN" in sx_key or "UNKNOWN" in poly_key:
+        return False, f"UNKNOWN canonical field (sx={sx_key}, poly={poly_key})", empty
+    names = ("market_family", "period_scope", "settlement_rule")
+    for idx, nm in enumerate(names):
+        if sx_key[idx] != poly_key[idx]:
+            return False, f"{nm} mismatch (Poly {poly_key[idx]} vs SX {sx_key[idx]})", empty
+    fam, scope, rule = sx_key
+    if fam not in CANONICAL_MARKET_FAMILIES:
+        return False, f"Non-canonical market_family {fam}", empty
+
+    if fam in _LINE_FAMILIES:
+        if pair.sx_line is None or not is_strict_half_line(pair.sx_line):
+            return False, f"Integer/quarter/missing line rejected (sx_line={pair.sx_line})", empty
+        q_lines = _poly_question_lines(f"{pair.poly_question} {pair.poly_group_item_title}")
+        if q_lines and not any(abs(abs(pair.sx_line) - ql) <= 1e-6 for ql in q_lines):
+            return False, f"line_value mismatch (Poly {sorted(q_lines)} vs SX {abs(pair.sx_line)})", empty
+        line_val = f"{abs(pair.sx_line):.1f}"
+    else:
+        if pair.sx_line is not None:
+            return False, f"Unexpected numeric line {pair.sx_line} on {fam}", empty
+        line_val = "NONE"
+
+    if pair.market_family and pair.market_family not in {fam}:
+        return False, f"pair.market_family ({pair.market_family}) != canonical {fam}", empty
+    if pair.period_scope and pair.period_scope != scope:
+        return False, f"pair.period_scope ({pair.period_scope}) != canonical {scope}", empty
+    return True, "OK", (fam, scope, rule, line_val)
+
+
+def stamp_settlement_fields(pair: MatchedPair, poly: PolymarketMarket) -> MatchedPair:
+    """Attach Polymarket venue-native descriptors + canonical fields derived from the allowlists."""
+    stamped = pair.model_copy(
+        update={
+            "poly_sports_market_type": str(getattr(poly, "sports_market_type", "") or ""),
+            "poly_group_item_title": str(getattr(poly, "group_item_title", "") or ""),
+            "market_family": "",
+            "period_scope": "",
+        }
+    )
+    ok, _reason, key = verify_settlement_parity(stamped)
+    if not ok:
+        return stamped.model_copy(update={"market_family": "UNKNOWN", "period_scope": "UNKNOWN", "settlement_rule_code": "UNKNOWN"})
+    return stamped.model_copy(update={"market_family": key[0], "period_scope": key[1], "settlement_rule_code": key[2]})
+
+
+def is_sx_type_allowlisted(sport: str, sx_type: int, outcome_one: str = "", outcome_two: str = "") -> bool:
+    return classify_sx_settlement(sport, sx_type, outcome_one, outcome_two) != UNKNOWN_SETTLEMENT
+
+
+def is_poly_market_allowlisted(poly: PolymarketMarket, sport: str) -> bool:
+    return (
+        classify_poly_settlement(
+            sport,
+            str(getattr(poly, "sports_market_type", "") or ""),
+            poly.question,
+            poly.group_item_title,
+            poly.outcomes,
+        )
+        != UNKNOWN_SETTLEMENT
+    )
+
+
 def verify_outcome_polarity(pair: MatchedPair, *, allow_spreads: bool = False) -> tuple[bool, str]:
     """Layer 3 mathematical proof that Polymarket and SX Bet taker outcomes are strict complements."""
     if pair.sx_side not in (1, 2):
@@ -1165,6 +1511,9 @@ def validate_matched_pair_fast(
         return False, "Missing venue token/market identifier or invalid sx_side"
     if not pair.sport or pair.sport == "other":
         return False, f"Invalid canonical sport ({pair.sport!r})"
+    ok_set, set_reason, _set_key = verify_settlement_parity(pair)
+    if not ok_set:
+        return False, f"Settlement parity reject: {set_reason}"
 
     expected_sx = pair.sx_outcome_one if pair.sx_side == 1 else pair.sx_outcome_two
     if normalize_name(pair.sx_target_outcome_name) != normalize_name(expected_sx):
@@ -1233,8 +1582,6 @@ def validate_matched_pair_fast(
         return False, f"Hard reject: full-match vs sub-period scope mismatch ({p_scope} vs {s_scope})"
     if p_scope != s_scope:
         return False, f"period_scope mismatch ({p_scope} vs {s_scope})"
-    if pair.period_scope and pair.period_scope != p_scope:
-        return False, f"pair.period_scope ({pair.period_scope}) != verified scope ({p_scope})"
 
     if is_btts:
         p_yn = "YES" if p_out_low == "yes" else ("NO" if p_out_low == "no" else "")
@@ -1431,6 +1778,26 @@ def deterministic_verify_pair(
     allow_player_props: bool = False,
     allow_spreads: bool = True,
 ) -> tuple[str, MatchedPair | None, float, str]:
+    """Deterministic verification + mandatory allowlist settlement-parity stamp on every MATCHED pair."""
+    verdict, pair, conf, reason = _deterministic_verify_pair_core(
+        poly, sx, sport, allow_player_props=allow_player_props, allow_spreads=allow_spreads
+    )
+    if verdict == "MATCHED" and pair is not None:
+        pair = stamp_settlement_fields(pair, poly)
+        ok, parity_reason, _key = verify_settlement_parity(pair)
+        if not ok:
+            return "REJECTED", None, 0.99, f"Settlement parity reject: {parity_reason}"
+    return verdict, pair, conf, reason
+
+
+def _deterministic_verify_pair_core(
+    poly: PolymarketMarket,
+    sx: SXBetMarket,
+    sport: str,
+    *,
+    allow_player_props: bool = False,
+    allow_spreads: bool = True,
+) -> tuple[str, MatchedPair | None, float, str]:
     """Deterministically verify unambiguous 2-way pairs or reject draw/period traps before Gemini."""
     if not sport or sport == "other":
         return "REJECTED", None, 0.99, "Missing or unknown canonical sport"
@@ -1579,7 +1946,7 @@ def deterministic_verify_pair(
                     confidence=0.98,
                     matched_at_ts=time.time(),
                     market_family="BINARY_1X2_LEG",
-                    period_scope="FULL_REGULATION",
+                    period_scope="REGULATION",
                     verified_by="deterministic",
                 )
                 canon_ok, canon_reason = validate_canonical_pair(
@@ -1620,7 +1987,7 @@ def deterministic_verify_pair(
                     confidence=0.98,
                     matched_at_ts=time.time(),
                     market_family="BINARY_1X2_LEG",
-                    period_scope="FULL_REGULATION",
+                    period_scope="REGULATION",
                     verified_by="deterministic",
                 )
                 canon_ok, canon_reason = validate_canonical_pair(poly, sx, poly_idx=0, sx_side=2, allow_player_props=allow_player_props, allow_spreads=allow_spreads)
@@ -2049,6 +2416,8 @@ def _is_poly_market_eligible(
 ) -> bool:
     if (now_ts - m.kickoff_ts) > post_kickoff_track_sec:
         return False
+    if not is_poly_market_allowlisted(m, canonicalize_sport(m.sport_tags + [m.event_slug, m.event_title])):
+        return False
     # Exclude futures/long-dated season markets (>14 days out)
     if (m.kickoff_ts - now_ts) > 14 * 86400:
         return False
@@ -2079,6 +2448,10 @@ def _is_sx_market_eligible(
     if (now_ts - m.kickoff_ts) > post_kickoff_track_sec:
         return False
     if (m.kickoff_ts - now_ts) > 14 * 86400:
+        return False
+    if not is_sx_type_allowlisted(
+        canonicalize_sport([m.sport_label, m.league_label]), m.market_type, m.outcome_one_name, m.outcome_two_name
+    ):
         return False
     if not _is_half_or_binary_line(m.line):
         return False
@@ -2774,7 +3147,10 @@ class HybridMatcher:
             )
             if verdict_kind == "MATCHED" and auto_pair is not None:
                 auto_pair = _attach_polarity_labels(auto_pair, fee_rate_bps=p.fee_rate_bps)
-                pol_ok, pol_reason = verify_outcome_polarity(auto_pair, allow_spreads=self.settings.enable_spreads)
+                auto_pair = stamp_settlement_fields(auto_pair, p)
+                pol_ok, pol_reason = verify_settlement_parity(auto_pair)[:2]
+                if pol_ok:
+                    pol_ok, pol_reason = verify_outcome_polarity(auto_pair, allow_spreads=self.settings.enable_spreads)
                 if not pol_ok:
                     stats["auto_rejected"] += 1
                     stats["rejected"] += 1
@@ -2948,7 +3324,10 @@ class HybridMatcher:
                         sx_is_outcome_one_taker=(verdict.sx_side == 1),
                         poly_fee_rate_bps=poly.fee_rate_bps,
                     )
-                    pol_ok, pol_reason = verify_outcome_polarity(matched_pair, allow_spreads=self.settings.enable_spreads)
+                    matched_pair = stamp_settlement_fields(matched_pair, poly)
+                    pol_ok, pol_reason = verify_settlement_parity(matched_pair)[:2]
+                    if pol_ok:
+                        pol_ok, pol_reason = verify_outcome_polarity(matched_pair, allow_spreads=self.settings.enable_spreads)
                     if not pol_ok:
                         matched_pair = None
                         stats["promoted"] -= 1
