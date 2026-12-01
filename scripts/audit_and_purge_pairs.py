@@ -120,13 +120,16 @@ def audit_and_purge_sqlite(
 
     if not dry_run:
         for qmk, qst, qrsn, qpj in purged_keys:
-            con.execute(
-                """
-                INSERT OR REPLACE INTO quarantined_pairs (match_key, status, reason, payload_json, quarantined_at_ts)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (qmk, qst, qrsn, qpj, now_ts),
-            )
+            # Parity-only purges (legacy rows lacking allowlist stamps) are re-evaluable: the matcher
+            # re-derives them under the stricter gate, so they must NOT be permanently quarantined.
+            if _classify_purge_reason(qrsn) != "settlement_parity_or_unknown_type":
+                con.execute(
+                    """
+                    INSERT OR REPLACE INTO quarantined_pairs (match_key, status, reason, payload_json, quarantined_at_ts)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (qmk, qst, qrsn, qpj, now_ts),
+                )
             con.execute("DELETE FROM matched_pairs WHERE match_key = ?", (qmk,))
             try:
                 qp = MatchedPair.model_validate_json(qpj)
