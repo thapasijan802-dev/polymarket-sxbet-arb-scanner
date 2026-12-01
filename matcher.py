@@ -2756,8 +2756,15 @@ class HybridMatcher:
                 if isinstance(raw, list):
                     for item in raw:
                         pair = MatchedPair.model_validate(item)
-                        if pair.kickoff_ts > min_keep_kickoff:
-                            pairs.append(pair)
+                        if pair.kickoff_ts <= min_keep_kickoff:
+                            continue
+                        ok_fb, _ = validate_matched_pair_fast(
+                            pair,
+                            allow_player_props=self.settings.enable_player_props,
+                            allow_spreads=self.settings.enable_spreads,
+                        )
+                        if ok_fb:
+                            pairs.append(_attach_polarity_labels(pair))
             except Exception as exc:
                 logger.warning("Failed to load fallback matched_pairs.json: %s", exc)
 

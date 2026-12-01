@@ -348,15 +348,16 @@ def test_zero_gemini_deterministic_bypass(tmp_path: Path) -> None:
             outcomes=["Over", "Under"],
             token_ids=["t2a", "t2b"],
             kickoff_ts=now,
+            sports_market_type="totals",
         ),
     ]
     sx_mkts = [
-        _sx_mkt(market_hash="0xm1", market_type=52, kickoff_ts=now),
+        _sx_mkt(market_hash="0xm1", market_type=226, kickoff_ts=now),
         _sx_mkt(
             market_hash="0xm2",
             outcome_one="Over 221.5",
             outcome_two="Under 221.5",
-            market_type=2,
+            market_type=28,
             line=221.5,
             kickoff_ts=now,
         ),
@@ -370,7 +371,7 @@ def test_zero_gemini_deterministic_bypass(tmp_path: Path) -> None:
 
     settings = Settings(
         sqlite_db_path=tmp_path / "db.sqlite",
-        verified_pairs_path=tmp_path / "pairs.json",
+        matched_pairs_json_path=tmp_path / "pairs.json",
         gemini_api_key="dummy-key-never-called",
         dry_run=True,
     )
@@ -453,7 +454,7 @@ def test_ws_sharding_gc_and_dashboard_family_metrics(tmp_path: Path) -> None:
 
     settings = Settings(
         sqlite_db_path=tmp_path / "s.sqlite",
-        verified_pairs_path=tmp_path / "pairs.json",
+        matched_pairs_json_path=tmp_path / "pairs.json",
         post_kickoff_track_sec=14400.0,
     )
     poly_client = PolymarketClient(gamma_url="https://gamma-api.polymarket.com", clob_url="https://clob.polymarket.com", ws_url="wss://ws")
