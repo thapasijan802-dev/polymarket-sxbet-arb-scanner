@@ -64,6 +64,8 @@ class Settings(BaseModel):
     dedup_lock_sec: int = Field(default=3600, ge=0)
     enable_player_props: bool = Field(default=False)
     enable_spreads: bool = Field(default=False)
+    # Soccer 3-way legs (SX type=1 {X, Not X} vs Poly "Will X win?"/draw) stay out of execution until verified
+    allow_soccer_1x2_binary: bool = Field(default=False)
 
     matcher_interval_sec: int = Field(default=5, ge=1)
     prematch_cutoff_sec: float = Field(default=120.0, ge=0.0)
@@ -191,6 +193,7 @@ def get_settings() -> Settings:
         dedup_lock_sec=_parse_int(os.getenv("DEDUP_LOCK_SEC"), 3600),
         enable_player_props=_parse_bool(os.getenv("ENABLE_PLAYER_PROPS"), False),
         enable_spreads=_parse_bool(os.getenv("ENABLE_SPREADS"), False),
+        allow_soccer_1x2_binary=_parse_bool(os.getenv("ALLOW_SOCCER_1X2_BINARY"), False),
         matcher_interval_sec=_parse_int(os.getenv("MATCHER_INTERVAL_SEC"), 5),
         prematch_cutoff_sec=_parse_float(os.getenv("PREMATCH_CUTOFF_SEC"), 120.0),
         post_kickoff_track_sec=_parse_float(os.getenv("POST_KICKOFF_TRACK_SEC"), 14400.0),

@@ -666,3 +666,104 @@ def test_allowlist_table_is_explicit_and_report_ready() -> None:
             assert fam in matcher.CANONICAL_MARKET_FAMILIES, (sport, sx_type)
             assert scope != "UNKNOWN" and rule != "UNKNOWN"
             assert prov in {"live", "doc"}
+
+
+# ---------------------------------------------------------------------------
+# 5. Soccer 3-way (SX type=1) MECE proof + ALLOW_SOCCER_1X2_BINARY guard
+# ---------------------------------------------------------------------------
+
+
+def _soccer_leg(**kw: object) -> MatchedPair:
+    base: dict[str, object] = dict(
+        sport="soccer",
+        smt="moneyline",
+        sx_type=1,
+        poly_question="Will Team Alpha win on 2033-05-18?",
+        poly_outcome="Yes",
+        o1="Team Alpha",
+        o2="Not Team Alpha",
+        sx_side=2,
+        key="soc",
+    )
+    base.update(kw)
+    return _pair(**base)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        # Poly "Team A wins" YES vs SX "Not Team B": Draw/B-win -> Poly loses; B-win -> SX loses too
+        dict(o1="Team Beta", o2="Not Team Beta"),
+        # Poly YES A vs SX side backing Team A as well (same-side)
+        dict(sx_side=1),
+        # Poly NO A vs SX "Not A" (both lose when A wins? no: both win on draw, both lose on A) -> same-side
+        dict(poly_outcome="No"),
+        # Negation note names the wrong opponent
+        dict(o2="Not Team Alpha (Draw or Team Gamma)"),
+        # Negation note omits the draw
+        dict(o2="Not Team Alpha (Team Beta)"),
+        # Draw question vs a team leg
+        dict(poly_question="Will Team Alpha vs. Team Beta end in a draw?"),
+        # Win question vs Tie leg
+        dict(o1="Tie", o2="Not tie"),
+        # "To advance" / half-time propositions are never full-time 3-way legs
+        dict(poly_question="Will Team Alpha win at halftime?"),
+    ],
+)
+def test_soccer_3way_non_mece_pairs_rejected(kw: dict) -> None:
+    p = _soccer_leg(**kw)
+    ok, why, _ = verify_settlement_parity(p)
+    assert not ok, why
+    assert any(k in why for k in ("REJECT_SOCCER_3WAY_MISMATCH", "not allowlisted", "settlement_rule mismatch"))
+
+
+def test_soccer_team_a_yes_vs_sx_team_b_two_way_outcomes_rejected() -> None:
+    """SX 'Team A'/'Team B' (no draw coverage) is never a valid hedge for a 3-way YES leg."""
+    p = _soccer_leg(o1="Team Alpha", o2="Team Beta")
+    ok, why, _ = verify_settlement_parity(p)
+    assert not ok
+    ok_fast, _ = validate_matched_pair_fast(p)
+    assert not ok_fast
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(),  # YES A  + Not A
+        dict(o2="Not Team Alpha (Draw or Team Beta)"),  # YES A + Not A (Draw or B)
+        dict(poly_question="Will Team Alpha vs. Team Beta end in a draw?", o1="Tie", o2="Not tie"),  # YES draw + Not tie
+        dict(poly_outcome="No", sx_side=1),  # NO A + A
+    ],
+)
+def test_soccer_3way_mece_pairs_pass_parity(kw: dict) -> None:
+    p = _soccer_leg(**kw)
+    ok, why, key = verify_settlement_parity(p)
+    assert ok, why
+    assert key[0] == "BINARY_1X2_LEG" and key[1] == "REGULATION"
+
+
+def test_allow_soccer_1x2_binary_guard_blocks_execution_until_enabled(tmp_path: Path) -> None:
+    assert Settings().allow_soccer_1x2_binary is False
+    pair = _soccer_leg()
+    assert validate_matched_pair_fast(pair)[0] is True
+    res = evaluate_arb_fast(p_poly=0.45, poly_size_shares=100.0, o_sx=2.15, sx_size_usd=100.0, min_net_margin=0.005)
+
+    async def _run() -> None:
+        ex_off = ArbExecutor(_settings(tmp_path, sqlite_db_path=tmp_path / "off.db"))
+        assert ex_off.is_soccer_1x2_blocked(pair) is True
+        rec_off = await ex_off.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.15, sx_size_usd=100.0)
+        assert rec_off is None
+        await ex_off.close()
+
+        ex_on = ArbExecutor(_settings(tmp_path, sqlite_db_path=tmp_path / "on.db", allow_soccer_1x2_binary=True))
+        assert ex_on.is_soccer_1x2_blocked(pair) is False
+        rec_on = await ex_on.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.15, sx_size_usd=100.0)
+        assert rec_on is not None and rec_on.status == "BOTH_FILLED", rec_on and rec_on.notes
+        await ex_on.close()
+
+        # Safer soccer binary markets (.5 totals) are NOT affected by the guard
+        tot = _pair(sport="soccer", smt="totals", sx_type=2, key="soctot", poly_question="Team Alpha vs. Team Beta: O/U 2.5",
+                    poly_outcome="Over", o1="Over 2.5", o2="Under 2.5", sx_line=2.5)
+        assert ArbExecutor(_settings(tmp_path, sqlite_db_path=tmp_path / "t.db")).is_soccer_1x2_blocked(tot) is False
+
+    asyncio.run(_run())

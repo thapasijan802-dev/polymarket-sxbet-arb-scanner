@@ -259,6 +259,7 @@ class ArbExecutor:
         self._exposure_snapshot: dict[str, Any] | None = None
         self._exposure_snapshot_ts: float = 0.0
         self._recovery_bypass_trade_id: str = ""
+        self._soccer_1x2_logged: set[str] = set()
         self._hydrate_kill_switch_sync()
 
     @staticmethod
@@ -277,6 +278,12 @@ class ArbExecutor:
             mkt_type = "MONEYLINE"
         line_key = f"{abs(pair.sx_line):.3f}" if pair.sx_line is not None else "ML"
         return f"{canon_ev}:{mkt_type}:{line_key}"
+
+    def is_soccer_1x2_blocked(self, pair: MatchedPair) -> bool:
+        """True when a soccer 3-way leg pair must be excluded from execution by ALLOW_SOCCER_1X2_BINARY=False."""
+        if self.settings.allow_soccer_1x2_binary:
+            return False
+        return pair.sport == "soccer" and (pair.market_family == "BINARY_1X2_LEG" or int(pair.sx_market_type or 0) == 1)
 
     def _get_sx_min_order_usd(self) -> float:
         """Return SX Bet minimum order size in USD from ``orderSizeMinimumBaseUnits`` metadata."""
@@ -1488,6 +1495,11 @@ class ArbExecutor:
         """Handle an arbitrage trigger in either DRY_RUN simulation or gated LIVE mode."""
         if pair.match_key in self._quarantined_keys:
             return None
+        if self.is_soccer_1x2_blocked(pair):
+            if pair.match_key not in self._soccer_1x2_logged:
+                self._soccer_1x2_logged.add(pair.match_key)
+                logger.info("SOCCER_1X2_DISABLED | %s | excluded from execution (ALLOW_SOCCER_1X2_BINARY=False)", pair.event_title)
+            return None
         if self._in_flight >= self.settings.max_concurrent_live_trades:
             return None
 
@@ -1794,6 +1806,8 @@ class ArbExecutor:
     async def execute_fok_pair(self, pair: MatchedPair, res: ArbMathResult) -> dict[str, Any]:
         """Public live FOK execution entrypoint (strictly raises if DRY_RUN=True)."""
         self._assert_live_allowed()
+        if self.is_soccer_1x2_blocked(pair):
+            return {"status": "PREFLIGHT_ABORT_SAFE", "reason": "SOCCER_1X2_DISABLED"}
         p_poly = res.c_poly - res.poly_fee
         o_sx = 1.0 + ((1.0 / res.c_sx) - 1.0) / max(1e-9, (1.0 - self.settings.sx_win_fee))
         fast_ok, fast_reason = self.verify_bet_fast(pair, res, p_poly=p_poly, o_sx=o_sx)

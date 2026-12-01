@@ -1326,6 +1326,95 @@ def _poly_question_lines(question: str) -> set[float]:
     return {abs(float(x)) for x in _POLY_QUESTION_LINE_RE.findall(question.replace(",", "")) if "." in x}
 
 
+SOCCER_3WAY_REJECT = "REJECT_SOCCER_3WAY_MISMATCH"
+_PAREN_RE = re.compile(r"\(([^)]*)\)")
+_POLY_WIN_Q_RE = re.compile(r"^\s*will\s+(.+?)\s+win\b", re.IGNORECASE)
+
+
+def prove_soccer_1x2_mece(pair: MatchedPair) -> tuple[bool, str]:
+    """Prove a soccer 3-way leg pair has mutually-exclusive, collectively-exhaustive payoff coverage.
+
+    Accepted shapes (SX type=1 is always ``{P, Not P}`` where P is a team or Tie):
+      * Poly YES on "Will A win?"        + SX taker "Not A"  -> A | (Draw or B)
+      * Poly NO  on "Will A win?"        + SX taker "A"      -> (Draw or B) | A
+      * Poly YES on "... end in a draw?" + SX taker "Not tie" -> Draw | (A or B)
+      * Poly NO  on "... end in a draw?" + SX taker "Tie"     -> (A or B) | Draw
+    Anything else (Poly team != SX base team, SX two-team outcomes, same-side legs,
+    parenthetical naming the wrong opponent, advance/half/other props) is rejected.
+    """
+    o1 = pair.sx_outcome_one.strip()
+    o2 = pair.sx_outcome_two.strip()
+    if o2.lower().startswith("not ") and not o1.lower().startswith("not "):
+        base, neg = o1, o2
+    elif o1.lower().startswith("not ") and not o2.lower().startswith("not "):
+        base, neg = o2, o1
+    else:
+        return False, f"{SOCCER_3WAY_REJECT}: SX outcomes are not a {{X, Not X}} complement ({o1!r}/{o2!r})"
+
+    base_core = _PAREN_RE.sub("", base).strip()
+    neg_core = _PAREN_RE.sub("", neg[4:]).strip()
+    base_is_draw = base_core.lower() in {"tie", "draw"}
+    if base_is_draw:
+        if neg_core.lower() not in {"tie", "draw"}:
+            return False, f"{SOCCER_3WAY_REJECT}: negation {neg!r} does not negate {base!r}"
+    elif normalize_name(neg_core) != normalize_name(base_core):
+        return False, f"{SOCCER_3WAY_REJECT}: negation {neg!r} does not negate {base!r}"
+
+    ev_a, ev_b = _split_event_teams(pair.event_title)
+    if not ev_a or not ev_b:
+        return False, f"{SOCCER_3WAY_REJECT}: cannot resolve both teams from event {pair.event_title!r}"
+    if not base_is_draw:
+        s_a = _team_match_score(base_core, ev_a)
+        s_b = _team_match_score(base_core, ev_b)
+        if max(s_a, s_b) < 0.85 or min(s_a, s_b) >= 0.5:
+            return False, f"{SOCCER_3WAY_REJECT}: SX base {base_core!r} is not uniquely one fixture team"
+        other = ev_b if s_a >= s_b else ev_a
+        paren = _PAREN_RE.search(neg)
+        if paren:
+            content = paren.group(1).lower()
+            other_part = re.sub(r"\b(?:draw|tie|or|and)\b", " ", content).strip(" ,/")
+            if not re.search(r"\b(?:draw|tie)\b", content) or (
+                other_part and _team_match_score(other_part, other) < 0.7
+            ):
+                return False, f"{SOCCER_3WAY_REJECT}: negation note {paren.group(0)!r} must be Draw or {other!r}"
+
+    q = pair.poly_question.strip()
+    q_low = q.lower()
+    if any(k in q_low for k in ("advance", "qualify", "half", "leading", "score first", "exact score", "margin")):
+        return False, f"{SOCCER_3WAY_REJECT}: Polymarket proposition is not a full-time 3-way leg ({q!r})"
+    p_out = pair.poly_outcome.strip().lower()
+    if p_out not in {"yes", "no"}:
+        return False, f"{SOCCER_3WAY_REJECT}: Polymarket outcome {pair.poly_outcome!r} is not Yes/No"
+
+    if base_is_draw:
+        if not ("end in a draw" in q_low or "end in a tie" in q_low):
+            return False, f"{SOCCER_3WAY_REJECT}: SX Tie leg paired with non-draw question {q!r}"
+        ta, tb = _team_match_score(q, ev_a), _team_match_score(q, ev_b)
+        if max(ta, tb) < 0.85 or min(ta, tb) < 0.5:
+            return False, f"{SOCCER_3WAY_REJECT}: draw question {q!r} does not name fixture {pair.event_title!r}"
+    else:
+        if "draw" in q_low or "tie" in q_low.split():
+            return False, f"{SOCCER_3WAY_REJECT}: SX team leg paired with draw question {q!r}"
+        m = _POLY_WIN_Q_RE.match(q)
+        if not m:
+            return False, f"{SOCCER_3WAY_REJECT}: Polymarket question is not 'Will <team> win' ({q!r})"
+        poly_team = m.group(1)
+        if _team_match_score(poly_team, base_core) < 0.85 or _team_match_score(poly_team, other) >= _team_match_score(poly_team, base_core):
+            return False, (
+                f"{SOCCER_3WAY_REJECT}: Polymarket team {poly_team!r} != SX base team {base_core!r} "
+                "(Draw would lose both legs)"
+            )
+
+    taker = pair.sx_target_outcome_name.strip()
+    sx_backs_neg = taker.lower().startswith("not ")
+    sx_backs_base = (not sx_backs_neg) and normalize_name(_PAREN_RE.sub("", taker)) == normalize_name(base_core)
+    if p_out == "yes" and sx_backs_neg:
+        return True, "OK"
+    if p_out == "no" and sx_backs_base:
+        return True, "OK"
+    return False, f"{SOCCER_3WAY_REJECT}: same-side or non-complementary legs (Poly {pair.poly_outcome!r} vs SX {taker!r})"
+
+
 def verify_settlement_parity(pair: MatchedPair) -> tuple[bool, str, tuple[str, str, str, str]]:
     """Exact 4-field equality ``(market_family, period_scope, settlement_rule, line_value)`` across venues.
 
@@ -1358,6 +1447,10 @@ def verify_settlement_parity(pair: MatchedPair) -> tuple[bool, str, tuple[str, s
     fam, scope, rule = sx_key
     if fam not in CANONICAL_MARKET_FAMILIES:
         return False, f"Non-canonical market_family {fam}", empty
+    if fam == "BINARY_1X2_LEG":
+        mece_ok, mece_reason = prove_soccer_1x2_mece(pair)
+        if not mece_ok:
+            return False, mece_reason, empty
 
     if fam in _LINE_FAMILIES:
         if pair.sx_line is None or not is_strict_half_line(pair.sx_line):
