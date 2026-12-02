@@ -444,3 +444,40 @@ def test_unconfirmed_sx_fill_is_unknown_exposure_not_clean_miss(tmp_path: Path) 
         await ex.close()
 
     asyncio.run(_run())
+
+
+def test_backfill_flags_mismatched_player_props_and_bailout_round_trips(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    active_bets._SX_META_CACHE.clear()
+    meta = {"0xmkray": {"marketHash": "0xmkray", "type": 1200, "outcomeOneName": "Ray Davis Over 4.5",
+                        "outcomeTwoName": "Ray Davis Under 4.5", "teamOneName": "Buffalo Bills", "teamTwoName": "Kansas City Chiefs",
+                        "sportLabel": "Football", "leagueLabel": "NFL", "line": 4.5}}
+    sx = {**SX_SETTLED_WIN, "tradeId": "0xtraderay000000000", "marketHash": "0xmkray", "isBettingOutcomeOne": False,
+          "ownOrderIds": ["0xordray"], "betTime": "2026-11-26T11:58:54.000Z"}
+    poly = [
+        {"token_id": "tokjc", "side": "BUY", "size": 2.72973, "price": 0.37, "timestamp": 1795694330,
+         "title": "Jonah Coleman: Receptions O/U 4.5", "outcome": "Over", "transaction_hash": "0xtxjc"},
+        {"token_id": "tokbb", "side": "BUY", "size": 5.115941, "price": 0.69, "timestamp": 1796189657,
+         "title": "Counter-Strike: BetBoom Team vs Nemiga (BO3)", "outcome": "BetBoom Team", "transaction_hash": "0xtxbbbuy"},
+        {"token_id": "tokbb", "side": "SELL", "size": 5.12, "price": 0.68, "timestamp": 1796189660,
+         "title": "Counter-Strike: BetBoom Team vs Nemiga (BO3)", "outcome": "BetBoom Team", "transaction_hash": "0xtxbbsell"},
+    ]
+    db = settings.sqlite_db_path
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db) as con:  # the old bot paired these two legs in its executions table
+        con.execute("CREATE TABLE executions (trade_id TEXT, mode TEXT, sx_order_hash TEXT, match_key TEXT)")
+        con.execute("INSERT INTO executions VALUES ('t-ray','LIVE','0xordray','tokjc:0xmkray:2')")
+    seen: list[str] = []
+    transport = _venue_transport(poly_open=[], poly_closed=[], poly_trades=poly, sx_trades=[sx], meta=meta, seen=seen)
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=transport) as http:
+            await backfill_trade_history(settings, http)
+
+    asyncio.run(_run())
+    rows = {r["trade_id"]: r for r in fetch_trade_history(db, "live", 10)}
+    ray = rows["t-ray"]
+    assert ray["settlement_status"] == "UNHEDGED_FAILED" and "MISMATCHED LEGS" in ray["error_reason"]
+    bb = next(r for r in rows.values() if "BetBoom" in r["event_title"])
+    assert "Bailout" in bb["error_reason"]
+    assert bb["realized_pnl_usd"] == pytest.approx(5.12 * 0.68 - 5.115941 * 0.69, abs=0.01)

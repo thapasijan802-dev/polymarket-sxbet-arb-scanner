@@ -304,6 +304,22 @@ def _team_score(a: str, b: str) -> float:
         return 1.0 if a.strip().lower() in b.strip().lower() else 0.0
 
 
+def _sx_subject(selection: str) -> str:
+    """Player/team subject of an SX selection ('Ray Davis Under 4.5' -> 'Ray Davis')."""
+    import re as _re
+
+    return _re.split(r"\s+(?:over|under|[+-]\d)", selection, maxsplit=1, flags=_re.IGNORECASE)[0].strip()
+
+
+def legs_same_proposition(sx_leg: dict[str, Any], poly_title: str) -> bool:
+    """True when the Polymarket title is about the same fixture AND (for props) the same player."""
+    title = poly_title or ""
+    if sx_leg.get("sx_type") in {995, 1196, 1200, 2400}:
+        subj = _sx_subject(str(sx_leg.get("outcome") or ""))
+        return bool(subj) and _team_score(subj, title.split(":", 1)[0]) >= 0.85
+    return _event_matches((sx_leg.get("team_one", ""), sx_leg.get("team_two", "")), title)
+
+
 def _event_matches(teams: tuple[str, str], text: str) -> bool:
     t1, t2 = teams
     if not t1 or not t2 or not text:
@@ -923,7 +939,20 @@ async def backfill_trade_history(settings: Settings, http: httpx.AsyncClient) ->
 
     used_buys: set[int] = set()
 
+    used_sells: set[int] = set()
+
+    def _unwind_sell(b: dict[str, Any]) -> dict[str, Any] | None:
+        for j, sl in enumerate(sells):
+            if j in used_sells or sl["token_id"] != b["token_id"]:
+                continue
+            if 0 <= sl["ts"] - b["ts"] <= 600 and abs(sl["size"] - b["size"]) <= 0.05 * b["size"]:
+                used_sells.add(j)
+                return sl
+        return None
+
     def _poly_leg_pnl(b: dict[str, Any]) -> tuple[float | None, bool]:
+        if b.get("_unwound") is not None:
+            return round(b["_unwound"]["usd"] - b["usd"], 4), True
         pos = pos_by_token.get(b["token_id"])
         if pos is None:
             return None, False
@@ -935,6 +964,12 @@ async def backfill_trade_history(settings: Settings, http: httpx.AsyncClient) ->
         if sold > 0 and pos["current_size"] <= 0:
             return round(sold * share - b["usd"], 4), True
         return None, False
+
+    for b in buys:
+        sl = _unwind_sell(b)
+        b["_unwound"] = sl
+        if sl is not None:
+            buy_total_by_tok[b["token_id"]] = max(1e-9, buy_total_by_tok.get(b["token_id"], 0.0) - b["size"])
 
     rows = 0
     for s in sx_legs:
@@ -957,6 +992,9 @@ async def backfill_trade_history(settings: Settings, http: httpx.AsyncClient) ->
         if b is None:
             settlement = "UNHEDGED_FAILED"
             error = "Single-leg SX Bet position (no Polymarket hedge found)"
+        elif not legs_same_proposition(s, b["title"]):
+            settlement = "UNHEDGED_FAILED"
+            error = f"MISMATCHED LEGS: SX '{s['outcome']}' vs Polymarket '{b['title']}' (not a hedge)"
         elif p_scope != s_scope:
             settlement = "UNHEDGED_FAILED"
             error = f"SCOPE MISMATCH: Polymarket {p_scope} vs SX Bet {s_scope} (not a true hedge)"
@@ -983,7 +1021,7 @@ async def backfill_trade_history(settings: Settings, http: httpx.AsyncClient) ->
             "total_risked_usd": round(total, 4), "guaranteed_profit_usd": guaranteed, "realized_pnl_usd": realized,
             "settlement_status": settlement, "exec_status": "VENUE_BACKFILL", "error_reason": error,
         }
-        if b and p_scope != s_scope:
+        if b and (p_scope != s_scope or error.startswith("MISMATCHED")):
             row["event_title"] = f"{s['match_title']} (Poly: {b['title']})"
         upsert_trade_history(db, row)
         rows += 1
@@ -1003,7 +1041,11 @@ async def backfill_trade_history(settings: Settings, http: httpx.AsyncClient) ->
             "leg2_venue": "", "leg2_fill_status": "NOT_FOUND",
             "total_risked_usd": round(b["usd"], 4), "guaranteed_profit_usd": None, "realized_pnl_usd": pnl,
             "settlement_status": "UNHEDGED_FAILED", "exec_status": "VENUE_BACKFILL",
-            "error_reason": "Single-leg Polymarket position (no SX Bet hedge found)",
+            "error_reason": (
+                f"Bailout: bought {b['size']:.2f} sh @ {b['price']:.3f}, sold @ {b['_unwound']['price']:.3f} (no SX Bet leg)"
+                if b.get("_unwound") is not None
+                else "Single-leg Polymarket position (no SX Bet hedge found)"
+            ),
         })
         rows += 1
     return {"rows": rows, "errors": snap["errors"], "sx_legs": len(sx_legs), "poly_buys": len(buys)}
