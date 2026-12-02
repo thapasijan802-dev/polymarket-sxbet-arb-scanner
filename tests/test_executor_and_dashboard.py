@@ -838,6 +838,8 @@ def test_sxbet_v3_orders_array_payload_and_outcome_parsing(tmp_path: Path) -> No
                 sx_safe_address=acct.address,
                 dry_run=False,
                 live_trading_enabled=True,
+                sqlite_db_path=tmp_path / "sx_v3_rec.db",
+                trades_csv_path=tmp_path / "trades_rec.csv",
             ),
             http_client=httpx.AsyncClient(transport=httpx.MockTransport(_sx_trades_reconcile)),
         )
