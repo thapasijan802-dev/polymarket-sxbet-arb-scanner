@@ -133,6 +133,9 @@ class SXBetClient:
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
         )
         self._versions: dict[str, str] = {}
+        # Global REST backoff after SX Bet returns 429 (shared by all snapshot callers)
+        self.rate_limited_until: float = 0.0
+        self.rate_limit_hits: int = 0
         self.active_leagues: list[dict[str, Any]] = []
         self.active_sports_count: int = 0
         self.active_leagues_count: int = 0
@@ -295,12 +298,27 @@ class SXBetClient:
         self, market_hash: str
     ) -> tuple[tuple[float, float] | None, tuple[float, float] | None, str]:
         """Fetch raw maker-frame orderbook snapshot for one marketHash via ``/orderbook-v3/snapshot/market``."""
+        if time.time() < self.rate_limited_until:
+            raise RuntimeError("SX Bet REST backoff active (429)")
         resp = await self.http.get(
             f"{self.api_url}/orderbook-v3/snapshot/market",
             params={"marketHash": market_hash},
             headers=self._headers(),
         )
+        if resp.status_code == 429:
+            self.rate_limit_hits += 1
+            retry_after = resp.headers.get("retry-after")
+            try:
+                wait = float(retry_after) if retry_after else 0.0
+            except ValueError:
+                wait = 0.0
+            wait = max(wait, min(120.0, 15.0 * (2 ** min(self.rate_limit_hits - 1, 3))))
+            if time.time() + wait > self.rate_limited_until:
+                self.rate_limited_until = time.time() + wait
+                logger.warning("SX Bet 429 Too Many Requests: pausing REST snapshots for %.0fs", wait)
+            raise RuntimeError("SX Bet 429 Too Many Requests")
         resp.raise_for_status()
+        self.rate_limit_hits = 0
         body = orjson.loads(resp.content)
         data = body.get("data") if isinstance(body, dict) and "data" in body else body
         if not isinstance(data, dict):
@@ -312,20 +330,25 @@ class SXBetClient:
         return side1, side2, version
 
     async def fetch_orderbooks_snapshots(
-        self, market_hashes: list[str], *, concurrency: int = 64
+        self, market_hashes: list[str], *, concurrency: int = 16
     ) -> dict[str, tuple[tuple[float, float] | None, tuple[float, float] | None]]:
-        """Concurrently fetch REST snapshots for all matched marketHashes."""
+        """Concurrently fetch REST snapshots for all matched marketHashes (skipped while 429 backoff is active)."""
+        if time.time() < self.rate_limited_until:
+            return {}
         unique_hashes = list(dict.fromkeys(h for h in market_hashes if h))
         sem = asyncio.Semaphore(concurrency)
         results: dict[str, tuple[tuple[float, float] | None, tuple[float, float] | None]] = {}
 
         async def _one(mh: str) -> None:
             async with sem:
+                if time.time() < self.rate_limited_until:
+                    return
                 try:
                     s1, s2, _ = await self.fetch_orderbook_snapshot(mh)
                     results[mh] = (s1, s2)
                 except Exception as exc:
-                    logger.warning("SX Bet snapshot failed for %s: %s", mh, exc)
+                    if "429" not in str(exc):
+                        logger.warning("SX Bet snapshot failed for %s: %s", mh, exc)
 
         await asyncio.gather(*(_one(mh) for mh in unique_hashes))
         return results

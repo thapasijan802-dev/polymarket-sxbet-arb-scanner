@@ -450,17 +450,17 @@ def test_leg1_clean_miss_marks_aborted_no_fill_and_allows_retry(tmp_path: Path) 
         ex = ArbExecutor(settings, poly_constraints_fn=lambda _t: (1.0, 0.01))
         sx_calls: list[float] = []
 
-        async def _sx(_p: MatchedPair, _o: float, stake: float) -> dict[str, object]:
-            sx_calls.append(stake)
-            return {"filled": True, "fill_odds": 2.15, "stake_usd": stake}
+        async def _poly(_p: MatchedPair, _px: float, spend: float) -> dict[str, object]:
+            sx_calls.append(spend)
+            return {"filled": True, "fill_price": 0.45, "shares_filled": spend / 0.45, "usd_spent": spend}
 
         with (
-            patch.object(ex, "_submit_poly_fok", return_value={"filled": False, "error": "FOK_KILLED", "shares_filled": 0.0}),
-            patch.object(ex, "_submit_sx_fok", side_effect=_sx),
+            patch.object(ex, "_submit_sx_fok", return_value={"filled": False, "error": "NO_LIQUIDITY", "definitive_miss": True}),
+            patch.object(ex, "_submit_poly_fok", side_effect=_poly),
         ):
             rec = await ex.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.15, sx_size_usd=100.0)
         assert rec is not None and rec.status == "LEG1_MISSED_SAFE"
-        assert sx_calls == []
+        assert sx_calls == []  # SX rejected -> Polymarket never touched
         assert ex.kill_switch_engaged is False
         exposed, _ = await ex.is_event_exposed(pair, "LIVE")
         assert exposed is False  # ABORTED_NO_FILL never blocks
@@ -484,15 +484,15 @@ def test_leg2_failure_persists_kill_switch_and_keeps_lock(tmp_path: Path, leg2_b
     pair = _pair(sport="basketball", smt="moneyline", sx_type=226, key=f"l2{leg2_behavior}")
     res = evaluate_arb_fast(p_poly=0.45, poly_size_shares=100.0, o_sx=2.15, sx_size_usd=100.0, min_net_margin=0.005)
 
-    async def _poly(_p: MatchedPair, _px: float, spend: float) -> dict[str, object]:
-        return {"filled": True, "fill_price": 0.45, "shares_filled": spend / 0.45, "usd_spent": spend, "order_id": "p1"}
-
     async def _sx(_p: MatchedPair, _o: float, stake: float) -> dict[str, object]:
+        return {"filled": True, "fill_odds": 2.15, "stake_usd": stake, "order_hash": "0xs1"}
+
+    async def _poly(_p: MatchedPair, _px: float, spend: float) -> dict[str, object]:
         if leg2_behavior == "raise":
-            raise RuntimeError("sx timeout")
+            raise RuntimeError("poly timeout")
         if leg2_behavior == "partial":
-            return {"filled": True, "fill_odds": 2.15, "stake_usd": round(stake * 0.5, 2), "order_hash": "0xpart"}
-        return {"filled": False, "error": "REJECTED"}
+            return {"filled": True, "fill_price": 0.45, "shares_filled": spend / 0.45 * 0.5, "usd_spent": spend * 0.5, "order_id": "p-part"}
+        return {"filled": False, "error": "REJECTED", "definitive_miss": True}
 
     async def _run() -> None:
         ex = ArbExecutor(settings, poly_constraints_fn=lambda _t: (1.0, 0.01))
@@ -634,7 +634,7 @@ def test_executor_sizing_wrapper_enforces_hard_cap_even_if_caller_passes_more() 
     res = evaluate_arb_fast(p_poly=0.42, poly_size_shares=1000.0, o_sx=1.85, sx_size_usd=1000.0, min_net_margin=0.005)
     plan = size_micro_bankroll_trade(p_poly=0.42, poly_size_shares=1000.0, o_sx=1.85, sx_size_usd=1000.0, res=res, max_total_stake_usd=25.0)
     assert plan.eligible, plan.reason
-    assert plan.first_venue == "polymarket"
+    assert plan.first_venue == "sxbet"
     assert plan.poly_usd_spend + plan.sx_stake_usd <= 5.00 + 1e-9
     assert plan.poly_usd_spend >= 1.00 and plan.sx_stake_usd >= 1.00
 

@@ -143,10 +143,10 @@ def size_micro_bankroll_trade(
     Delegates to :func:`math_engine.compute_optimal_arb_stakes`: ``P* = P_max`` bounded by the
     total cap, wallets (fee buffer), top-of-book depth (optionally divided by ``depth_cushion_mult``)
     and any legacy per-leg cap. Skips with ``SKIP_SIZE_INFEASIBLE_UNDER_5USD_CAP`` rather than ever
-    exceeding $5.00 total or forcing an unbalanced hedge. Polymarket (stricter FOK) is always Leg 1.
+    exceeding $5.00 total or forcing an unbalanced hedge. SX Bet (thinner P2P book) is always Leg 1.
     """
-    first_venue = "polymarket"
-    second_venue = "sxbet"
+    first_venue = "sxbet"
+    second_venue = "polymarket"
 
     def _skip(reason: str) -> MicroSizePlan:
         return MicroSizePlan(
@@ -260,6 +260,7 @@ class ArbExecutor:
         self._exposure_snapshot_ts: float = 0.0
         self._recovery_bypass_trade_id: str = ""
         self._soccer_1x2_logged: set[str] = set()
+        self._pair_cache: dict[str, MatchedPair] = {}
         self._hydrate_kill_switch_sync()
 
     @staticmethod
@@ -278,6 +279,13 @@ class ArbExecutor:
             mkt_type = "MONEYLINE"
         line_key = f"{abs(pair.sx_line):.3f}" if pair.sx_line is not None else "ML"
         return f"{canon_ev}:{mkt_type}:{line_key}"
+
+    def is_sport_blocked(self, pair: MatchedPair) -> bool:
+        """True when ``pair.sport`` is listed in BLOCKED_SPORTS (e.g. thin esports books)."""
+        return (pair.sport or "").strip().lower() in self.settings.blocked_sports
+
+    def leg2_depth_required_usd(self, leg2_stake_usd: float) -> float:
+        return max(float(self.settings.leg2_depth_mult) * float(leg2_stake_usd), float(self.settings.leg2_min_depth_usd))
 
     def is_soccer_1x2_blocked(self, pair: MatchedPair) -> bool:
         """True when a soccer 3-way leg pair must be excluded from execution by ALLOW_SOCCER_1X2_BINARY=False."""
@@ -1140,10 +1148,25 @@ class ArbExecutor:
                 price=limit_price,
                 order_type=OrderType.FOK,
             )
+            submit_ts = time.time()
             try:
                 signed = client.create_market_order(args)
+            except Exception as exc:
+                logger.warning("Polymarket order build error for %s: %s", pair.match_key, exc)
+                return {"filled": False, "order_id": "", "fill_price": limit_price, "shares_filled": 0.0,
+                        "usd_spent": 0.0, "error": str(exc), "definitive_miss": True}
+            try:
                 res = client.post_order(signed, OrderType.FOK)
             except Exception as exc:
+                msg = str(exc)
+                # HTTP 4xx from the CLOB (e.g. "couldn't be fully filled") is a definitive reject;
+                # timeouts/connection resets after sending are NOT - the order may have matched.
+                definitive = "status_code=4" in msg or "fully filled or killed" in msg
+                if not definitive:
+                    rec = self._reconcile_poly_fill_sync(pair.poly_token_id, submit_ts)
+                    if rec is not None:
+                        return {"filled": True, "order_id": "", "fill_price": rec[1], "shares_filled": rec[0],
+                                "usd_spent": rec[0] * rec[1], "reconciled": True}
                 logger.warning("Polymarket FOK order error for %s: %s", pair.match_key, exc)
                 return {
                     "filled": False,
@@ -1151,7 +1174,8 @@ class ArbExecutor:
                     "fill_price": limit_price,
                     "shares_filled": 0.0,
                     "usd_spent": 0.0,
-                    "error": str(exc),
+                    "error": msg,
+                    "definitive_miss": definitive,
                 }
             order_id = str((res or {}).get("orderID") or (res or {}).get("id") or "")
             status_str = str((res or {}).get("status") or "").upper()
@@ -1180,17 +1204,59 @@ class ArbExecutor:
                     except Exception:
                         break
 
+            if not (success and taking > 0.0):
+                rec = self._reconcile_poly_fill_sync(pair.poly_token_id, submit_ts)
+                if rec is not None:
+                    taking, making, success = rec[0], rec[0] * rec[1], True
             fill_price = (making / taking) if taking > 0.0 and making > 0.0 else limit_price
+            filled = success and taking > 0.0
+            definitive = filled or status_str in {"CANCELED", "CANCELLED", "REJECTED", "UNMATCHED"} or (
+                not order_id and not bool((res or {}).get("success"))
+            )
             return {
-                "filled": success and taking > 0.0,
+                "filled": filled,
                 "order_id": order_id,
                 "fill_price": fill_price,
                 "shares_filled": taking,
-                "usd_spent": making if making > 0.0 else usd_spend,
+                "usd_spent": making if making > 0.0 else (usd_spend if filled else 0.0),
                 "raw": res,
+                "definitive_miss": definitive,
+                "error": "" if filled else f"unconfirmed status={status_str or 'none'}",
             }
 
         return await asyncio.to_thread(_post)
+
+    def _reconcile_poly_fill_sync(self, token_id: str, since_ts: float) -> tuple[float, float] | None:
+        """Ground truth via Data API v2 /trades: (shares, avg_price) BUY fills on ``token_id`` since ``since_ts``."""
+        user = (self.settings.poly_funder_address or "").strip()
+        if not user:
+            return None
+        for attempt in range(3):
+            time.sleep(0.8 if attempt else 0.5)
+            try:
+                with httpx.Client(timeout=5.0) as c:
+                    r = c.get("https://data-api.polymarket.com/v2/trades", params={"user": user, "limit": 25})
+                if r.status_code != 200:
+                    continue
+                body = r.json()
+                items = body.get("data") if isinstance(body, dict) else body
+                shares = cost = 0.0
+                for t in items or []:
+                    if str(t.get("token_id") or t.get("asset") or "") != token_id:
+                        continue
+                    if str(t.get("side") or "").upper() != "BUY":
+                        continue
+                    if float(t.get("timestamp") or 0.0) < since_ts - 5.0:
+                        continue
+                    sz = float(t.get("size") or 0.0)
+                    shares += sz
+                    cost += sz * float(t.get("price") or 0.0)
+                if shares > 0.0:
+                    logger.warning("Polymarket /v2/trades reconciled fill %.4f sh @ %.4f on %s", shares, cost / shares, token_id)
+                    return shares, cost / shares
+            except Exception:
+                continue
+        return None
 
     async def _submit_poly_sell_bailout(self, pair: MatchedPair, shares_to_sell: float, min_bid_price: float) -> dict[str, Any]:
         """Unwind an unhedged Polymarket long outcome via FAK SELL into the live best bid."""
@@ -1255,13 +1321,19 @@ class ArbExecutor:
             headers = {"Content-Type": "application/json"}
             if self.settings.sx_api_key:
                 headers["x-sx-api-key"] = self.settings.sx_api_key
+        except Exception as exc:
+            logger.warning("SX Bet order build error for %s: %s", pair.match_key, exc)
+            return {"filled": False, "order_hash": "", "fill_odds": 0.0, "stake_usd": 0.0, "error": str(exc), "definitive_miss": True}
+        try:
             resp = await self.http.post(f"{self.settings.sx_api_url}/orders-v3", json=payload, headers=headers)
         except Exception as exc:
+            # Connect failures never reached SX; anything after the request was sent is ambiguous
+            definitive = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
             logger.warning("SX Bet FOK order error for %s: %s", pair.match_key, exc)
-            return {"filled": False, "order_hash": "", "fill_odds": 0.0, "stake_usd": 0.0, "error": str(exc)}
+            return {"filled": False, "order_hash": "", "fill_odds": 0.0, "stake_usd": 0.0, "error": str(exc), "definitive_miss": definitive}
         if resp.status_code >= 400:
             logger.error("SX Bet /orders-v3 HTTP %s: %s", resp.status_code, resp.text)
-            return {"filled": False, "order_hash": "", "fill_odds": 0.0, "stake_usd": 0.0, "error": resp.text}
+            return {"filled": False, "order_hash": "", "fill_odds": 0.0, "stake_usd": 0.0, "error": resp.text, "definitive_miss": True}
         body = resp.json()
         data = body.get("data") or body
         order_info = ((data.get("orders") or [None])[0] if isinstance(data, dict) else None) or data
@@ -1360,13 +1432,17 @@ class ArbExecutor:
         cancel_reason = str(outcome.get("cancelReason") or outcome.get("error") or order_info.get("error") or "")
         if not filled and cancel_reason:
             logger.info("SX Bet /orders-v3 not filled (%s): %s", outcome_state, cancel_reason)
+        definitive = filled or bool(cancel_reason) or outcome_state in {
+            "REJECTED", "FAILED", "EXPIRED", "UNMATCHED", "CANCELLED", "CANCELED", "NO_LIQUIDITY"
+        }
         return {
             "filled": filled,
             "order_hash": order_hash,
             "fill_odds": fill_odds,
             "stake_usd": fill_amt if filled else 0.0,
-            "error": cancel_reason,
+            "error": cancel_reason or ("" if filled else f"unconfirmed state={outcome_state or 'none'}"),
             "raw": body,
+            "definitive_miss": definitive,
         }
 
     async def run_live_preflight(self, sample_poly_token_id: str = "") -> dict[str, Any]:
@@ -1493,7 +1569,13 @@ class ArbExecutor:
         sx_size_usd: float,
     ) -> ExecutionRecord | None:
         """Handle an arbitrage trigger in either DRY_RUN simulation or gated LIVE mode."""
+        self.remember_pair(pair)
         if pair.match_key in self._quarantined_keys:
+            return None
+        if self.is_sport_blocked(pair):
+            if pair.match_key not in self._soccer_1x2_logged:
+                self._soccer_1x2_logged.add(pair.match_key)
+                logger.info("BLOCKED_SPORT | %s (%s) excluded from execution by BLOCKED_SPORTS", pair.event_title, pair.sport)
             return None
         if self.is_soccer_1x2_blocked(pair):
             if pair.match_key not in self._soccer_1x2_logged:
@@ -1744,6 +1826,27 @@ class ArbExecutor:
             await self.persist_record(rec)
             return rec
 
+        leg2_need = self.leg2_depth_required_usd(plan.poly_usd_spend)
+        leg2_have = max(0.0, poly_size_shares) * max(0.0, p_poly)
+        if plan.second_venue == "polymarket" and leg2_have + 1e-9 < leg2_need:
+            rec = ExecutionRecord(
+                trade_id=trade_id,
+                mode=mode,  # type: ignore[arg-type]
+                match_key=pair.match_key,
+                event_name=pair.event_title,
+                status="SKIP_THIN_LEG2_LIQUIDITY",
+                trigger_ts_ms=trigger_ms,
+                poly_side=pair.poly_outcome,
+                intended_poly_price=p_poly,
+                sx_side=pair.sx_side,
+                intended_sx_odds=o_sx,
+                intended_eff_cost=res.p_total,
+                intended_net_margin_pct=res.net_margin * 100.0,
+                notes=f"SKIP_THIN_LEG2_LIQUIDITY: Polymarket depth ${leg2_have:.2f} < required ${leg2_need:.2f}",
+            )
+            await self.persist_record(rec)
+            return rec
+
         if mode == "DRY_RUN":
             lock_ok, lock_reason = await self.check_and_acquire_event_lock(
                 pair, plan.poly_usd_spend + plan.sx_stake_usd, trade_id, mode="DRY_RUN"
@@ -1806,8 +1909,11 @@ class ArbExecutor:
     async def execute_fok_pair(self, pair: MatchedPair, res: ArbMathResult) -> dict[str, Any]:
         """Public live FOK execution entrypoint (strictly raises if DRY_RUN=True)."""
         self._assert_live_allowed()
+        self.remember_pair(pair)
         if self.is_soccer_1x2_blocked(pair):
             return {"status": "PREFLIGHT_ABORT_SAFE", "reason": "SOCCER_1X2_DISABLED"}
+        if self.is_sport_blocked(pair):
+            return {"status": "PREFLIGHT_ABORT_SAFE", "reason": f"BLOCKED_SPORT({pair.sport})"}
         p_poly = res.c_poly - res.poly_fee
         o_sx = 1.0 + ((1.0 / res.c_sx) - 1.0) / max(1e-9, (1.0 - self.settings.sx_win_fee))
         fast_ok, fast_reason = self.verify_bet_fast(pair, res, p_poly=p_poly, o_sx=o_sx)
@@ -2320,6 +2426,71 @@ class ArbExecutor:
             notes=notes,
         )
 
+    async def prewarm_polymarket(self, token_id: str, *, timeout_sec: float = 4.0) -> tuple[bool, str]:
+        """Warm CLOB auth + cached tick_size / neg_risk for ``token_id`` (no order is sent)."""
+        try:
+            client = self._ensure_clob_client()
+        except Exception as exc:
+            return False, f"clob_client:{exc}"
+
+        def _warm() -> None:
+            for meth in ("get_tick_size", "get_neg_risk", "get_fee_rate_bps"):
+                fn = getattr(client, meth, None)
+                if callable(fn):
+                    try:
+                        fn(token_id)
+                    except TypeError:
+                        pass
+
+        try:
+            await asyncio.wait_for(asyncio.to_thread(_warm), timeout=timeout_sec)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}:{exc}"
+        return True, "OK"
+
+    def poly_leg2_limit_price(self, ask: float, plan: MicroSizePlan, tick: float = 0.01) -> float:
+        """Largest cap in {ask+2c, ask+1c, ask} whose worst-case fill keeps Poly-wins profit >= 0."""
+        cap = max(0.0, float(self.settings.poly_leg2_slippage_cap))
+        steps = [round(cap, 4)]
+        if cap > 0.01 + 1e-9:
+            steps.append(0.01)
+        steps.append(0.0)
+        total = plan.poly_usd_spend + plan.sx_stake_usd
+        for c in steps:
+            px = min(0.99, round(ask + c, 4))
+            px = round_price_to_tick(px, tick) if tick > 0 else px
+            if px < ask:
+                px = ask
+            worst_shares = plan.poly_usd_spend / max(1e-9, px)
+            if worst_shares - total >= 0.0:
+                return px
+        return ask
+
+    async def final_leg2_check(self, pair: MatchedPair, plan: MicroSizePlan) -> tuple[bool, str, MicroSizePlan, float]:
+        """Fetch the live Leg-2 (Polymarket) book, enforce depth buffer and set the 1-2c FOK price cap."""
+        import dataclasses
+
+        try:
+            book = await self._fetch_poly_book_summary(pair.poly_token_id)
+        except Exception as exc:
+            return False, f"leg2_book_err:{exc}", plan, 0.0
+        book_ts = time.time()
+        ask = float(book.get("best_ask_price") or 0.0)
+        if ask <= 0.0 or ask >= 1.0:
+            return False, "SKIP_THIN_LEG2_LIQUIDITY: empty Polymarket book", plan, book_ts
+        _min_sz, tick = self._poly_constraints_fn(pair.poly_token_id)
+        limit_px = self.poly_leg2_limit_price(ask, plan, tick or 0.01)
+        depth_usd = sum(px * sz for px, sz in (book.get("asks") or []) if px <= limit_px + 1e-9)
+        need = self.leg2_depth_required_usd(plan.poly_usd_spend)
+        if depth_usd + 1e-9 < need:
+            return (
+                False,
+                f"SKIP_THIN_LEG2_LIQUIDITY: Polymarket depth ${depth_usd:.2f} <= {limit_px:.2f} < required ${need:.2f}",
+                plan,
+                book_ts,
+            )
+        return True, "OK", dataclasses.replace(plan, poly_limit_price=limit_px), book_ts
+
     @staticmethod
     def _filled_amount(venue: str, leg_res: dict[str, Any]) -> float:
         """USD actually committed on a leg (Polymarket usd_spent or SX stake_usd)."""
@@ -2389,6 +2560,46 @@ class ArbExecutor:
             p_poly = live_p_poly
             o_sx = live_o_sx
 
+        def _abort(status: str, note: str) -> ExecutionRecord:
+            return ExecutionRecord(
+                trade_id=trade_id,
+                mode="LIVE",
+                match_key=pair.match_key,
+                event_name=pair.event_title,
+                status=status,  # type: ignore[arg-type]
+                trigger_ts_ms=trigger_ms,
+                total_exec_ms=(time.perf_counter() - t0) * 1000.0,
+                poly_side=pair.poly_outcome,
+                intended_poly_price=p_poly,
+                sx_side=pair.sx_side,
+                intended_sx_odds=o_sx,
+                intended_eff_cost=res.p_total,
+                intended_net_margin_pct=res.net_margin * 100.0,
+                notes=note,
+            )
+
+        if self.is_sport_blocked(pair):
+            rec = _abort("PREFLIGHT_ABORT_SAFE", f"BLOCKED_SPORT({pair.sport}); $0 spent")
+            await self.persist_record(rec)
+            return rec
+
+        leg2_book_ts = time.time()
+        leg2_ok, leg2_reason = True, "OK"
+        if self._should_run_preflight_checks():
+            # Pre-warm Polymarket CLOB auth + tick_size + neg_risk BEFORE Leg 1 so Leg 2 fires instantly
+            warm_ok, warm_reason = await self.prewarm_polymarket(pair.poly_token_id)
+            if not warm_ok:
+                rec = _abort("PREFLIGHT_ABORT_SAFE", f"Polymarket pre-warm failed ($0 spent): {warm_reason}")
+                await self.persist_record(rec)
+                return rec
+            # Fresh Leg-2 (Polymarket) book: depth buffer + 1-2c FOK price cap that keeps worst case profitable
+            leg2_ok, leg2_reason, plan, leg2_book_ts = await self.final_leg2_check(pair, plan)
+        if not leg2_ok:
+            st = "SKIP_THIN_LEG2_LIQUIDITY" if leg2_reason.startswith("SKIP_THIN_LEG2_LIQUIDITY") else "PREFLIGHT_ABORT_SAFE"
+            rec = _abort(st, f"{leg2_reason} ($0 spent)")
+            await self.persist_record(rec)
+            return rec
+
         async def _run_leg(venue: str) -> dict[str, Any]:
             if venue == "polymarket":
                 return await self._submit_poly_fok(pair, plan.poly_limit_price, plan.poly_usd_spend)
@@ -2426,7 +2637,14 @@ class ArbExecutor:
             await self.persist_record(rec)
             return rec
 
-        # Fragile/thinner-leg-first execution
+        # Leg-2 book must still be fresh at the instant Leg 1 fires
+        if time.time() - leg2_book_ts > float(self.settings.leg2_max_book_age_sec):
+            await self.update_event_lock_status(pair, "ABORTED_NO_FILL", trade_id=trade_id, reason="stale_leg2_book")
+            rec = _abort("SKIP_THIN_LEG2_LIQUIDITY", f"SKIP_THIN_LEG2_LIQUIDITY: Leg-2 book older than {self.settings.leg2_max_book_age_sec:.1f}s at Leg-1 dispatch ($0 spent)")
+            await self.persist_record(rec)
+            return rec
+
+        # Thinner-leg-first execution: SX Bet Leg 1, Polymarket Leg 2
         first_venue = plan.first_venue
         second_venue = plan.second_venue
 
@@ -2446,6 +2664,11 @@ class ArbExecutor:
         leg1_ack_ms = int(time.time() * 1000)
 
         leg1_filled_amt = self._filled_amount(first_venue, leg1_res)
+        if not leg1_res.get("filled") and leg1_res.get("definitive_miss") is False and not leg1_res.get("unknown"):
+            reason = f"LEG1_UNCONFIRMED_FILL trade_id={trade_id} ({first_venue} accepted order but fill not confirmed)"
+            await self.update_event_lock_status(pair, "LOCKED_OPEN", trade_id=trade_id, reason=reason)
+            self.set_kill_switch(True, reason=reason)
+            leg1_res = {**leg1_res, "unknown": True}
         if leg1_res.get("unknown"):
             total_ms = (time.perf_counter() - t0) * 1000.0
             rec = ExecutionRecord(
@@ -2529,8 +2752,12 @@ class ArbExecutor:
         poly_res = leg1_res if first_venue == "polymarket" else leg2_res
         sx_res = leg2_res if first_venue == "polymarket" else leg1_res
 
+        leg2_unknown = bool(leg2_failure) and leg2_res.get("definitive_miss") is False
+        if leg2_unknown:
+            leg2_failure = f"{leg2_failure}; LEG2_FILL_UNCONFIRMED (verify venue manually)"
+            self.set_kill_switch(True, reason=f"UNHEDGED trade_id={trade_id} {leg2_failure}")
         if leg2_failure:
-            if leg1_partial or leg2_partial:
+            if leg1_partial or leg2_partial or leg2_unknown:
                 outcome_status, rec_poly, rec_sx, rec_note = "UNHEDGED_CRITICAL", poly_res, sx_res, f"CRITICAL: {leg2_failure}"
             else:
                 self._recovery_bypass_trade_id = trade_id
@@ -2699,6 +2926,22 @@ class ArbExecutor:
             ])
 
     async def persist_record(self, rec: ExecutionRecord) -> None:
+        """Persist to executions/CSV, then mirror into the human-readable ``trade_history`` ledger."""
+        await self._persist_record_core(rec)
+        try:
+            from active_bets import execution_record_to_history_row, upsert_trade_history
+
+            row = execution_record_to_history_row(rec, self._pair_cache.get(rec.match_key))
+            await asyncio.to_thread(upsert_trade_history, self.settings.sqlite_db_path, row)
+        except Exception as exc:
+            logger.warning("trade_history write failed for %s: %s", rec.trade_id, exc)
+
+    def remember_pair(self, pair: MatchedPair) -> None:
+        if len(self._pair_cache) > 20_000:
+            self._pair_cache.clear()
+        self._pair_cache[pair.match_key] = pair
+
+    async def _persist_record_core(self, rec: ExecutionRecord) -> None:
         """Persist execution record to RAM deque, ``logs/trades.csv``, and SQLite ``executions``."""
         self._recent_records.appendleft(rec)
         await asyncio.to_thread(self._append_trade_csv_sync, rec)

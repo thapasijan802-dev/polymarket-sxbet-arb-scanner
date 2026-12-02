@@ -151,14 +151,11 @@ def test_leg1_fill_leg2_failure_trips_and_persists_kill_switch(tmp_path: Path) -
         stake_sx_usd=1.35,
         expected_profit_usd=0.08,
     )
-    ex._submit_poly_fok = AsyncMock(return_value={
-        "filled": True,
-        "order_id": "poly-1",
-        "fill_price": 0.45,
-        "shares_filled": 2.5,
-        "usd_spent": 1.13,
-    })
-    ex._submit_sx_fok = AsyncMock(side_effect=RuntimeError("SX Bet timeout"))
+    async def _sx_fill(_p: object, _o: float, stake: float) -> dict[str, object]:
+        return {"filled": True, "order_hash": "0xsx-1", "fill_odds": 1.95, "stake_usd": stake}
+
+    ex._submit_sx_fok = AsyncMock(side_effect=_sx_fill)
+    ex._submit_poly_fok = AsyncMock(side_effect=RuntimeError("Polymarket timeout"))
     ex._recover_or_bailout_leg2 = AsyncMock(return_value=("UNHEDGED_CRITICAL", {}, {}, "Leg2 failed"))
 
     async def _run() -> None:

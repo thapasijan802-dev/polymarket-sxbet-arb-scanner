@@ -71,7 +71,7 @@ def test_micro_bankroll_sizing_and_min_order_rejection() -> None:
     assert plan_ok.eligible is True
     assert 1.00 <= plan_ok.poly_usd_spend <= 1.50 + 1e-6
     assert 1.00 <= plan_ok.sx_stake_usd <= 1.50 + 1e-6
-    assert plan_ok.first_venue == "polymarket"  # Stricter Polymarket FOK always fires first
+    assert plan_ok.first_venue == "sxbet"  # Thinner SX Bet P2P book always fires first
     assert plan_ok.expected_profit_usd > 0.0
 
     # Skewed arb where $1.50 budget on heavy favorite leaves < $1.00 on underdog
@@ -199,7 +199,7 @@ def test_thin_leg_first_live_outcomes_and_audit_persistence(tmp_path: Path) -> N
 
         await ex1.close()
         assert rec_both is not None
-        assert call_order == ["polymarket", "sxbet"]  # Stricter Polymarket FOK leg fires first
+        assert call_order == ["sxbet", "polymarket"]  # SX Bet Leg 1, Polymarket Leg 2
         assert rec_both.status == "BOTH_FILLED"
         assert rec_both.intended_poly_price == pytest.approx(0.45)
         assert rec_both.actual_poly_fill_price == pytest.approx(0.455)
@@ -230,16 +230,16 @@ def test_thin_leg_first_live_outcomes_and_audit_persistence(tmp_path: Path) -> N
             arbs_csv_path=tmp_path / "arbs2.csv",
         )
         ex2 = ArbExecutor(s2, poly_constraints_fn=lambda _tid: (1.0, 0.01))
-        sx_mock = AsyncMock()
+        poly_mock = AsyncMock()
         with (
-            patch.object(ex2, "_submit_poly_fok", return_value={"filled": False, "error": "FOK_MISS"}),
-            patch.object(ex2, "_submit_sx_fok", sx_mock),
+            patch.object(ex2, "_submit_sx_fok", return_value={"filled": False, "error": "NO_LIQUIDITY", "definitive_miss": True}),
+            patch.object(ex2, "_submit_poly_fok", poly_mock),
         ):
             rec_miss = await ex2.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
         await ex2.close()
         assert rec_miss is not None
         assert rec_miss.status == "LEG1_MISSED_SAFE"
-        assert sx_mock.await_count == 0
+        assert poly_mock.await_count == 0  # SX rejected -> Polymarket never touched
         assert ex2.kill_switch_engaged is False
 
         # 3. UNHEDGED_CRITICAL -> Leg 1 fills, Leg 2 misses -> Kill Switch auto-engages
@@ -252,12 +252,12 @@ def test_thin_leg_first_live_outcomes_and_audit_persistence(tmp_path: Path) -> N
             arbs_csv_path=tmp_path / "arbs3.csv",
         )
         ex3 = ArbExecutor(s3, poly_constraints_fn=lambda _tid: (1.0, 0.01))
-        async def _poly_fill_full(_p: MatchedPair, _px: float, spend: float) -> dict[str, object]:
-            return {"filled": True, "fill_price": 0.45, "shares_filled": spend / 0.45, "usd_spent": spend, "order_id": "poly_u"}
+        async def _sx_fill_full(_p: MatchedPair, _o: float, stake: float) -> dict[str, object]:
+            return {"filled": True, "fill_odds": 2.10, "stake_usd": stake, "order_hash": "0xsx_u"}
 
         with (
-            patch.object(ex3, "_submit_poly_fok", side_effect=_poly_fill_full),
-            patch.object(ex3, "_submit_sx_fok", return_value={"filled": False, "error": "FOK_KILL"}),
+            patch.object(ex3, "_submit_sx_fok", side_effect=_sx_fill_full),
+            patch.object(ex3, "_submit_poly_fok", return_value={"filled": False, "error": "FOK_KILL", "definitive_miss": True}),
         ):
             rec_crit = await ex3.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
         assert rec_crit is not None
@@ -959,71 +959,72 @@ def test_preflight_depth_balance_guard_and_leg2_recovery_and_bailout(tmp_path: P
         assert poly_mock.await_count == 0
         assert sx_mock.await_count == 0
 
-        # 3. Leg 2 misses initial FOK, then live SX book shifts slightly to 2.02 (within 2.5% tolerance) -> BOTH_FILLED_RECOVERED
-        state["sx_odds"] = 2.10
-        state["poly_ask_sz"] = "7.0"  # $3.15 Poly depth (> 2x cushion & thinner than ~$9.10 SX depth so Poly fires first)
-        sx_calls = {"count": 0}
-
-        async def _sx_miss_then_recover(_p: MatchedPair, _odds: float, stake: float) -> dict[str, object]:
-            sx_calls["count"] += 1
-            if sx_calls["count"] == 1:
-                state["sx_odds"] = 2.02
-                return {"filled": False, "error": "FOK_KILL"}
-            return {"filled": True, "fill_odds": 2.02, "stake_usd": stake, "order_hash": "0xsx_rec"}
-
-        with (
-            patch.object(
-                ex,
-                "_submit_poly_fok",
-                side_effect=lambda _p, _px, spend: {"filled": True, "fill_price": 0.45, "shares_filled": spend / 0.45, "usd_spent": spend, "order_id": "poly_1"},
-            ),
-            patch.object(ex, "_submit_sx_fok", side_effect=_sx_miss_then_recover),
-        ):
-            rec_recov = await ex.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=7.0, o_sx=2.10, sx_size_usd=25.0)
-        assert rec_recov is not None
-        assert rec_recov.status == "BOTH_FILLED_RECOVERED", rec_recov.notes
-        assert sx_calls["count"] == 2
-        # Atomic rule: ANY Leg-2 failure persists KILL_SWITCH before recovery, even if recovery then hedges
-        assert ex.kill_switch_engaged is True
-        assert "LEG2_REJECTED_OR_UNFILLED" in ex.kill_switch_reason
-
-        # 4. Leg 1 = Polymarket fills, SX misses completely & cannot hedge (empty SX book) -> BAILOUT_UNWOUND via Poly SELL
-        await ex.clear_dedup_locks()
-        ex.set_kill_switch(False, reason="test_manual_reset")
+        # 3. Thin Leg-2 (Polymarket) book: $3.15 depth < max(3x stake, $15) -> SKIP_THIN_LEG2_LIQUIDITY, 0 orders
         state["sx_odds"] = 2.10
         state["poly_ask_sz"] = "7.0"
-        sx_fail_calls = {"count": 0}
-
-        async def _sx_always_miss(_p: MatchedPair, _odds: float, _stake: float) -> dict[str, object]:
-            sx_fail_calls["count"] += 1
-            if sx_fail_calls["count"] == 1:
-                # Immediately drop SX book so recovery cannot hedge and triggers Poly SELL unwind
-                state["sx_maker_sz"] = "0"
-            return {"filled": False, "error": "NO_LIQUIDITY"}
-
-        sell_mock = AsyncMock(
-            return_value={"filled": True, "order_id": "poly_sell_1", "exit_price": 0.43, "shares_sold": 3.01, "usd_recovered": 1.29}
-        )
+        ex._cached_balances_ts = 0.0
         with (
-            patch.object(
-                ex,
-                "_submit_poly_fok",
-                side_effect=lambda _p, _px, spend: {"filled": True, "fill_price": 0.45, "shares_filled": spend / 0.45, "usd_spent": spend, "order_id": "poly_2"},
-            ),
-            patch.object(ex, "_submit_sx_fok", side_effect=_sx_always_miss),
-            patch.object(ex, "_submit_poly_sell_bailout", sell_mock),
+            patch.object(ex, "prewarm_polymarket", AsyncMock(return_value=(True, "OK"))),
+            patch.object(ex, "_submit_poly_fok", poly_mock),
+            patch.object(ex, "_submit_sx_fok", sx_mock),
         ):
-            rec_unwind = await ex.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=7.0, o_sx=2.10, sx_size_usd=25.0)
-        assert rec_unwind is not None
-        assert rec_unwind.status == "BAILOUT_UNWOUND"
-        assert sell_mock.await_count == 1
+            rec_thin2 = await ex.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
+        assert rec_thin2 is not None and rec_thin2.status == "SKIP_THIN_LEG2_LIQUIDITY", rec_thin2 and rec_thin2.notes
+        assert poly_mock.await_count == 0 and sx_mock.await_count == 0
+
+        # 4. SX Leg 1 fills, Polymarket Leg 2 FOK misses, re-buy within tolerance -> BOTH_FILLED_RECOVERED
+        state["poly_ask_sz"] = "60.0"  # $27 depth >= $15 buffer
+        poly_calls = {"count": 0}
+        sx_order: list[str] = []
+
+        async def _sx_fill(_p: MatchedPair, _odds: float, stake: float) -> dict[str, object]:
+            sx_order.append("sxbet")
+            return {"filled": True, "fill_odds": 2.10, "stake_usd": stake, "order_hash": "0xsx_1"}
+
+        async def _poly_miss_then_fill(_p: MatchedPair, px: float, spend: float) -> dict[str, object]:
+            poly_calls["count"] += 1
+            sx_order.append("polymarket")
+            if poly_calls["count"] == 1:
+                return {"filled": False, "error": "FOK_KILL", "definitive_miss": True}
+            return {"filled": True, "fill_price": 0.45, "shares_filled": spend / 0.45, "usd_spent": spend, "order_id": "poly_rec"}
+
+        with (
+            patch.object(ex, "prewarm_polymarket", AsyncMock(return_value=(True, "OK"))),
+            patch.object(ex, "_submit_sx_fok", side_effect=_sx_fill),
+            patch.object(ex, "_submit_poly_fok", side_effect=_poly_miss_then_fill),
+        ):
+            rec_recov = await ex.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
+        assert rec_recov is not None
+        assert rec_recov.status == "BOTH_FILLED_RECOVERED", rec_recov.notes
+        assert sx_order[0] == "sxbet" and poly_calls["count"] == 2
+        assert ex.kill_switch_engaged is True  # any Leg-2 failure persists the kill switch first
+        assert "LEG2_REJECTED_OR_UNFILLED" in ex.kill_switch_reason
+
+        # 5. SX fills, Polymarket misses and the book runs away -> UNHEDGED_CRITICAL (SX bets cannot be unwound)
+        await ex.clear_dedup_locks()
+        ex.set_kill_switch(False, reason="test_manual_reset")
+        ex._cached_balances_ts = 0.0
+        runaway = {"n": 0}
+
+        async def _poly_miss_runaway(_p: MatchedPair, _px: float, _spend: float) -> dict[str, object]:
+            runaway["n"] += 1
+            state["poly_ask_px"] = "0.60"
+            return {"filled": False, "error": "FOK_KILL", "definitive_miss": True}
+
+        with (
+            patch.object(ex, "prewarm_polymarket", AsyncMock(return_value=(True, "OK"))),
+            patch.object(ex, "_submit_sx_fok", side_effect=_sx_fill),
+            patch.object(ex, "_submit_poly_fok", side_effect=_poly_miss_runaway),
+        ):
+            rec_unh = await ex.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
+        assert rec_unh is not None and rec_unh.status == "UNHEDGED_CRITICAL", rec_unh and rec_unh.notes
+        assert runaway["n"] == 1
         assert ex.kill_switch_engaged is True
 
         await client.aclose()
         await ex.close()
 
     asyncio.run(_run())
-
 
 def test_equal_payout_3usd_hard_cap_min_2pct_margin_and_dedup_lock(tmp_path: Path) -> None:
     """Verify $3.00 caller cap, equal-payout sizing, default DRY_RUN=True ($5.00 / 0.5% defaults), and persistent single-shot lock."""

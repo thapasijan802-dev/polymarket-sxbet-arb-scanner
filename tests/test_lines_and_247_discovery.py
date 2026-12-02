@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 import main as main_mod
@@ -333,5 +334,27 @@ def test_new_247_config_defaults() -> None:
     assert s.gemini_verify_batch_size == 150
     assert s.gemini_verify_concurrency == 8
     assert s.prune_started_pairs is True
-    assert s.quote_hot_refresh_sec == pytest.approx(3.0)
-    assert s.quote_full_refresh_sec == pytest.approx(20.0)
+    assert s.quote_hot_refresh_sec == pytest.approx(5.0)
+    assert s.quote_full_refresh_sec == pytest.approx(30.0)
+
+
+def test_sx_429_triggers_global_rest_backoff() -> None:
+    from venues.sxbet import SXBetClient
+
+    calls = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(429, headers={"retry-after": "20"})
+
+    async def _run() -> None:
+        client = SXBetClient(api_key="k", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        out = await client.fetch_orderbooks_snapshots([f"0x{i}" for i in range(50)], concurrency=1)
+        assert out == {}
+        assert client.rate_limited_until > time.time() + 15
+        assert calls["n"] == 1  # first 429 pauses every remaining request
+        assert await client.fetch_orderbooks_snapshots(["0xa"]) == {}
+        assert calls["n"] == 1
+        await client.http.aclose()
+
+    asyncio.run(_run())

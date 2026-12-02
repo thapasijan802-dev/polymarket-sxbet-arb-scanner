@@ -178,6 +178,7 @@ class ExecutionRecord(BaseModel):
         "SKIP_INPLAY_OR_NEAR_START",
         "SKIP_ALREADY_EXPOSED",
         "SKIP_SIZE_INFEASIBLE_UNDER_5USD_CAP",
+        "SKIP_THIN_LEG2_LIQUIDITY",
     ]
     trigger_ts_ms: int
     leg1_ack_ts_ms: int = 0
