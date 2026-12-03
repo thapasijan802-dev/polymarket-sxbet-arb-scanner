@@ -11,6 +11,7 @@ from __future__ import annotations
 from difflib import SequenceMatcher
 import logging
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 import threading
 import time
@@ -161,8 +162,9 @@ class AliasCache:
         self.db_path = str(db_path)
         self._lock = threading.Lock()
         self._mem: dict[tuple[str, str, str, str], str] = {}
+        self._pending: dict[tuple[str, str, str, str], str] = {}
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.db_path) as c:
+        with closing(sqlite3.connect(self.db_path)) as c, c:
             c.execute(
                 "CREATE TABLE IF NOT EXISTS xv_alias_cache ("
                 "venue_a TEXT, key_a TEXT, venue_b TEXT, key_b TEXT, alignment TEXT, created_ts REAL, "
@@ -179,10 +181,22 @@ class AliasCache:
         if self._mem.get(key) == alignment:
             return
         self._mem[key] = alignment
-        with self._lock, sqlite3.connect(self.db_path) as c:
-            c.execute(
-                "INSERT OR REPLACE INTO xv_alias_cache VALUES (?,?,?,?,?,?)", (va, ka, vb, kb, alignment, time.time())
-            )
+        self._pending[key] = alignment
+        if len(self._pending) >= 500:
+            self.flush()
+
+    def flush(self) -> None:
+        """Persist pending entries in ONE explicitly closed connection (no per-row file descriptors)."""
+        if not self._pending:
+            return
+        now = time.time()
+        rows = [(*k, al, now) for k, al in self._pending.items()]
+        self._pending.clear()
+        try:
+            with self._lock, closing(sqlite3.connect(self.db_path, timeout=5.0)) as c, c:
+                c.executemany("INSERT OR REPLACE INTO xv_alias_cache VALUES (?,?,?,?,?,?)", rows)
+        except sqlite3.Error as exc:
+            logger.warning("alias cache flush failed (%d rows): %s", len(rows), exc)
 
     def __len__(self) -> int:
         return len(self._mem)

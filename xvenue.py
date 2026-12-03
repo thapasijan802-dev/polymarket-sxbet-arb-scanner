@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import logging
@@ -145,7 +146,9 @@ class MultiVenueEngine:
         incremental_interval_sec: float = 30.0,
         quote_interval_sec: float = 10.0,
         dry_run: bool = True,
+        startup_delay_sec: float = 0.0,
     ) -> None:
+        self.startup_delay_sec = startup_delay_sec
         self.adapters = {a.venue_id: a for a in adapters}
         self.db_path = str(db_path)
         self.min_net_margin = min_net_margin
@@ -179,7 +182,7 @@ class MultiVenueEngine:
     # ---------- persistence ----------
     def _init_db(self) -> None:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.db_path) as c:
+        with closing(sqlite3.connect(self.db_path)) as c, c:
             c.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS xv_pairs (
@@ -201,11 +204,17 @@ class MultiVenueEngine:
             )
 
     def _exec(self, sql: str, args: tuple[Any, ...]) -> None:
+        self._exec_many(sql, [args])
+
+    def _exec_many(self, sql: str, rows: list[tuple[Any, ...]]) -> None:
+        """One short-lived, explicitly closed connection per batch (never one fd per row)."""
+        if not rows:
+            return
         try:
-            with sqlite3.connect(self.db_path, timeout=5.0) as c:
-                c.execute(sql, args)
+            with closing(sqlite3.connect(self.db_path, timeout=5.0)) as c, c:
+                c.executemany(sql, rows)
         except sqlite3.Error as exc:
-            logger.warning("xvenue sqlite write failed: %s", exc)
+            logger.warning("xvenue sqlite write failed (%d rows): %s", len(rows), exc)
 
     # ---------- discovery & matching ----------
     async def discover(self, now: float | None = None, *, incremental: bool = False) -> None:
@@ -270,16 +279,18 @@ class MultiVenueEngine:
                     pid = hashlib.sha1(f"{va}|{ma.market_id}|{vb}|{mb.market_id}".encode()).hexdigest()[:16]
                     new_pairs[pid] = CrossVenuePair(pid, va, vb, ma, mb, same)
         added = set(new_pairs) - set(self.pairs)
-        for pid in added:
-            p = new_pairs[pid]
-            self._exec(
-                "INSERT OR REPLACE INTO xv_pairs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
+        self._exec_many(
+            "INSERT OR REPLACE INTO xv_pairs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)",
+            [
                 (
                     pid, p.venue_a, p.venue_b, p.mkt_a.sport, p.family, p.mkt_a.period_scope, p.mkt_a.line_value,
                     p.mkt_a.market_id, p.mkt_b.market_id, p.mkt_a.title, p.mkt_b.title, p.mkt_a.side_a,
                     p.mkt_a.side_b, p.b_same_as_a, p.mkt_a.kickoff_ts, now,
-                ),
-            )
+                )
+                for pid, p in ((pid, new_pairs[pid]) for pid in added)
+            ],
+        )
+        self.alias_cache.flush()
         self.pairs = new_pairs
         self.cycle_stats["rejects"] = rejects
         if added:
@@ -393,6 +404,13 @@ class MultiVenueEngine:
 
     # ---------- loop ----------
     async def run(self, stop_event: asyncio.Event) -> None:
+        # Let the live Poly<->SX scanner finish its startup resync burst first (fd / socket peak)
+        if self.startup_delay_sec > 0:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=self.startup_delay_sec)
+                return
+            except asyncio.TimeoutError:
+                pass
         last_full = last_inc = 0.0
         while not stop_event.is_set():
             now = time.time()

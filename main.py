@@ -60,6 +60,7 @@ def build_xvenue_engine(settings: Settings, matcher: HybridMatcher, poly_client,
         incremental_interval_sec=settings.xvenue_incremental_interval_sec,
         quote_interval_sec=settings.xvenue_quote_interval_sec,
         dry_run=True,
+        startup_delay_sec=120.0,
     )
     eng.external_counts_fn = lambda: poly_sx_pair_counts(getattr(scanner, "_pairs", {}) or {})
     return eng

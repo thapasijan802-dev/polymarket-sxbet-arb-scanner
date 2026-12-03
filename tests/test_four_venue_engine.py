@@ -378,3 +378,15 @@ def test_executor_sx_client_http11_and_order_retry_only_before_send() -> None:
     with pytest.raises(httpx.RemoteProtocolError):
         asyncio.run(ex3._sx_post_order("https://api.sx.bet/orders-v3", {}, {}))
     assert calls["n"] == 1  # ambiguous after-send failure is NEVER retried (no double fill)
+
+
+def test_alias_cache_batches_writes_and_persists(tmp_path) -> None:
+    from team_norm import AliasCache
+
+    db = tmp_path / "a.db"
+    ac = AliasCache(db)
+    for i in range(1200):  # > batch size: auto-flushes in batches, never one connection per row
+        ac.put("polymarket", f"p{i}", "limitless", f"l{i}", "same:a")
+    ac.flush()
+    again = AliasCache(db)
+    assert len(again) == 1200 and again.get("polymarket", "p7", "limitless", "l7") == "same:a"
