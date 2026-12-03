@@ -159,6 +159,7 @@ class MultiVenueEngine:
         self.sync_max_age_sec = sync_max_age_sec
         self.sync_max_skew_sec = sync_max_skew_sec
         self._rows_cache: tuple[float, list[dict[str, Any]], dict[str, dict[str, Any]]] | None = None
+        self._match_sig: tuple[Any, ...] = ()
         self.adapters = {a.venue_id: a for a in adapters}
         self.db_path = str(db_path)
         self.min_net_margin = min_net_margin
@@ -250,7 +251,14 @@ class MultiVenueEngine:
         # prune started (<2 min to kickoff) everywhere
         for vid in list(self.markets):
             self.markets[vid] = {k: v for k, v in self.markets[vid].items() if v.kickoff_ts - now > PRESTART_PRUNE_SEC}
-        self.match_all(now)
+        sig = tuple((vid, len(m), hash(frozenset(m))) for vid, m in sorted(self.markets.items()))
+        if sig != self._match_sig:
+            t_m = time.perf_counter()
+            self.match_all(now)
+            self.cycle_stats["last_match_sec"] = round(time.perf_counter() - t_m, 2)
+            self._match_sig = sig
+        else:
+            self.cycle_stats["match_skipped"] = int(self.cycle_stats.get("match_skipped") or 0) + 1
         key = "incremental_discoveries" if incremental else "full_discoveries"
         self.cycle_stats[key] += 1
         self.cycle_stats["last_discovery_ts"] = now
@@ -567,16 +575,28 @@ class MultiVenueEngine:
         while not stop_event.is_set():
             now = time.time()
             try:
+                t0 = time.perf_counter()
                 if now - last_full >= self.discovery_interval_sec:
                     await self.discover(now)
                     last_full = last_inc = now
                 elif now - last_inc >= self.incremental_interval_sec:
                     await self.discover(now, incremental=True)
                     last_inc = now
+                t1 = time.perf_counter()
                 if self.pairs:
                     await self.refresh_quotes()
                     self.evaluate_all()
                     self._rows_cache = None
+                t2 = time.perf_counter()
+                self.cycle_stats["last_discover_sec"] = round(t1 - t0, 2)
+                self.cycle_stats["last_quote_sec"] = round(t2 - t1, 2)
+                self.cycle_stats["last_cycle_end_ts"] = time.time()
+                if self.cycle_stats["quote_cycles"] % 6 == 0:
+                    logger.info(
+                        "xvenue cycle | discover %.2fs (match %.2fs, skipped=%s) | quotes %.2fs | pairs=%d",
+                        t1 - t0, self.cycle_stats.get("last_match_sec", 0.0), self.cycle_stats.get("match_skipped", 0),
+                        t2 - t1, len(self.pairs),
+                    )
                 self.cycle_stats["quote_cycles"] += 1
             except Exception as exc:  # never let the dry-run engine take down the service
                 logger.warning("xvenue cycle error: %s: %s", type(exc).__name__, exc)

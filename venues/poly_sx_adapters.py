@@ -7,6 +7,7 @@ the live Poly<->SX pipeline. Live orders still flow ONLY through ``ArbExecutor``
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 import re
 import time
@@ -37,6 +38,7 @@ class PolymarketAdapter(VenueAdapter):
         self.client = poly_client
         self.catalog_fn = catalog_fn
         self.default_fee_rate = default_fee_rate
+        self._conv_cache: tuple[float, list[CanonicalVenueMarket]] | None = None
         self.stats: dict[str, Any] = {"markets": 0, "quotes": 0, "errors": 0}
 
     def taker_fee_fn(self, raw_price: float, *, price_kind: str = "prob", fee_rate: float | None = None) -> float:
@@ -84,9 +86,18 @@ class PolymarketAdapter(VenueAdapter):
         cat = self.catalog_fn()
         if not cat:
             return []
-        out = [cm for cm in (self.to_canonical(pm) for pm in cat[1]) if cm is not None]
+        if self._conv_cache is not None and self._conv_cache[0] == cat[0]:
+            return list(self._conv_cache[1])  # same catalog sweep: zero CPU re-conversion
+        out: list[CanonicalVenueMarket] = []
+        for i, pm in enumerate(cat[1]):
+            cm = self.to_canonical(pm)
+            if cm is not None:
+                out.append(cm)
+            if i and i % 2000 == 0:
+                await asyncio.sleep(0)  # 50k-market conversion must never monopolise the event loop
+        self._conv_cache = (cat[0], out)
         self.stats["markets"] = len(out)
-        return out
+        return list(out)
 
     async def fetch_quotes(self, markets: list[CanonicalVenueMarket]) -> QuoteMap:
         tokens = [t for cm in markets for t in (cm.quote_keys["a"], cm.quote_keys["b"])]
@@ -122,6 +133,7 @@ class SXBetAdapter(VenueAdapter):
         self.catalog_fn = catalog_fn
         self.win_fee = win_fee
         self._snap_cache: dict[str, tuple[float, Any, Any]] = {}
+        self._conv_cache: tuple[float, list[CanonicalVenueMarket]] | None = None
         self.stats: dict[str, Any] = {"markets": 0, "quotes": 0, "errors": 0}
 
     def taker_fee_fn(self, raw_price: float, *, price_kind: str = "back_decimal") -> float:
@@ -156,9 +168,18 @@ class SXBetAdapter(VenueAdapter):
         cat = self.catalog_fn()
         if not cat:
             return []
-        out = [cm for cm in (self.to_canonical(sm) for sm in cat[2]) if cm is not None]
+        if self._conv_cache is not None and self._conv_cache[0] == cat[0]:
+            return list(self._conv_cache[1])
+        out: list[CanonicalVenueMarket] = []
+        for i, sm in enumerate(cat[2]):
+            cm = self.to_canonical(sm)
+            if cm is not None:
+                out.append(cm)
+            if i and i % 2000 == 0:
+                await asyncio.sleep(0)
+        self._conv_cache = (cat[0], out)
         self.stats["markets"] = len(out)
-        return out
+        return list(out)
 
     async def fetch_quotes(self, markets: list[CanonicalVenueMarket]) -> QuoteMap:
         hashes = [cm.market_id for cm in markets]
@@ -168,11 +189,14 @@ class SXBetAdapter(VenueAdapter):
         # TTL cache: never re-fetch a book fresher than SNAPSHOT_TTL_SEC (the live scanner already hammers the
         # same REST endpoint; this engine must not double the load). Fetches also share the client-wide cap.
         stale = [h for h in hashes if now - self._snap_cache.get(h, (0.0, None, None))[0] > SNAPSHOT_TTL_SEC]
-        if stale:
-            fresh = await self.client.fetch_orderbooks_snapshots(stale, concurrency=4)
-            now = time.time()
+        # Oldest-first, 60-hash chunks cached as they land: a quote-budget cut-off keeps every finished chunk
+        stale.sort(key=lambda h: self._snap_cache.get(h, (0.0, None, None))[0])
+        for i in range(0, len(stale), 60):
+            fresh = await self.client.fetch_orderbooks_snapshots(stale[i : i + 60], concurrency=4)
+            t = time.time()
             for h, (a, b) in fresh.items():
-                self._snap_cache[h] = (now, a, b)
+                self._snap_cache[h] = (t, a, b)
+        now = time.time()
         live = set(hashes)
         for h in [k for k in self._snap_cache if k not in live]:
             del self._snap_cache[h]

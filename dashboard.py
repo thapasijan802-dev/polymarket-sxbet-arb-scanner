@@ -479,16 +479,20 @@ class DashboardState:
         if self._paper_cache and now - self._paper_cache[0] < 15.0:
             return self._paper_cache[1]
         by_pair: dict[str, dict[str, float]] = {}
+        since = self._paper_start_ts()
         try:
             with sqlite3.connect(f"file:{self.settings.sqlite_db_path}?mode=ro", uri=True, timeout=3.0) as c:
                 n, pnl = c.execute(
                     "SELECT COUNT(*), COALESCE(SUM(expected_locked_profit_usd),0) FROM executions "
-                    "WHERE mode='DRY_RUN' AND status IN ('BOTH_FILLED','BOTH_FILLED_RECOVERED')"
+                    "WHERE mode='DRY_RUN' AND status IN ('BOTH_FILLED','BOTH_FILLED_RECOVERED') AND trigger_ts_ms >= ?",
+                    (int(since * 1000),),
                 ).fetchone()
                 by_pair["Poly↔SX"] = {"fills": int(n or 0), "pnl_usd": float(pnl or 0.0)}
                 try:
                     for va, vb, n2, p2 in c.execute(
-                        "SELECT venue_a, venue_b, COUNT(*), COALESCE(SUM(expected_profit_usd),0) FROM xv_sim_fills GROUP BY 1,2"
+                        "SELECT venue_a, venue_b, COUNT(*), COALESCE(SUM(expected_profit_usd),0) FROM xv_sim_fills "
+                        "WHERE ts >= ? GROUP BY 1,2",
+                        (since,),
                     ):
                         by_pair[venue_pair_label(va, vb)] = {"fills": int(n2 or 0), "pnl_usd": float(p2 or 0.0)}
                 except sqlite3.Error:
@@ -497,6 +501,7 @@ class DashboardState:
             pass
         total_pnl = sum(v["pnl_usd"] for v in by_pair.values())
         out = {
+            "since_ts": since,
             "start_usd": float(self.settings.paper_bankroll_usd),
             "sim_pnl_usd": round(total_pnl, 4),
             "bankroll_usd": round(float(self.settings.paper_bankroll_usd) + total_pnl, 4),
@@ -505,6 +510,34 @@ class DashboardState:
         }
         self._paper_cache = (now, out)
         return out
+
+    def _paper_start_ts(self) -> float:
+        """Paper bankroll epoch: PAPER_START_TS env, else persisted first-seen time (old dry-run history excluded)."""
+        cached = getattr(self, "_paper_since", None)
+        if cached:
+            return cached
+        import os as _os
+
+        env_ts = _os.getenv("PAPER_START_TS", "").strip()
+        if env_ts:
+            try:
+                self._paper_since = float(env_ts)
+                return self._paper_since
+            except ValueError:
+                pass
+        ts = time.time()
+        try:
+            with closing(sqlite3.connect(self.settings.sqlite_db_path, timeout=3.0)) as c, c:
+                c.execute("CREATE TABLE IF NOT EXISTS engine_state (key TEXT PRIMARY KEY, value TEXT, updated_at_ts REAL)")
+                row = c.execute("SELECT value FROM engine_state WHERE key='paper_start_ts'").fetchone()
+                if row:
+                    ts = float(row[0])
+                else:
+                    c.execute("INSERT INTO engine_state VALUES ('paper_start_ts', ?, ?)", (str(ts), ts))
+        except (sqlite3.Error, ValueError):
+            pass
+        self._paper_since = ts
+        return ts
 
     def discovery_live(self, now: float) -> dict[str, Any]:
         """Truthful discovery clock: running-for when a cycle is in flight, otherwise a real countdown."""
@@ -1652,7 +1685,7 @@ function renderBalances(st) {
     document.getElementById('w-paper').textContent = `$${Number(pp.bankroll_usd).toFixed(2)}`;
     const pnl = Number(pp.sim_pnl_usd || 0);
     const el = document.getElementById('w-paper-pnl');
-    el.textContent = `(${pnl>=0?'+':'-'}$${Math.abs(pnl).toFixed(2)} sim · ${pp.sim_fills||0} fills)`;
+    el.textContent = `(${pnl>=0?'+':'-'}$${Math.abs(pnl).toFixed(2)} sim · ${pp.sim_fills||0} fills since ${pp.since_ts ? new Date(pp.since_ts*1000).toISOString().slice(5,16).replace('T',' ')+'Z' : 'start'})`;
     el.style.color = pnl >= 0 ? 'var(--green)' : 'var(--red)';
   }
 }
