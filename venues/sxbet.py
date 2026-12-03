@@ -121,7 +121,7 @@ _RETRYABLE_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
 # Client-wide cap on in-flight snapshot GETs across ALL callers (periodic sweep, hot tier, WS resync, multi-venue
 # engine). Per-call semaphores multiplied (16 x callers) and exceeded the keep-alive pool, forcing a fresh TCP+TLS
 # handshake per burst request -> ConnectTimeout. Pool below is sized to this cap so connections are reused.
-SNAPSHOT_GLOBAL_CONCURRENCY = 14
+SNAPSHOT_GLOBAL_CONCURRENCY = 20
 try:  # h2 may surface ConnectionTerminated raw if a caller injects an HTTP/2 client
     from h2.exceptions import ProtocolError as _H2ProtocolError
 
@@ -151,13 +151,22 @@ class SXBetClient:
         headers = {"x-sx-api-key": api_key} if api_key else {}
         # HTTP/1.1 on purpose: SX Bet sends HTTP/2 GOAWAY (last_stream_id=19999) after ~10k streams per
         # connection, which killed every in-flight snapshot multiplexed on it (ConnectionTerminated bursts).
+        # General client: catalog sweeps (~30 paginated sport queries per discovery), leagues, realtime token.
         self.http = http_client or httpx.AsyncClient(
             http2=False,
             headers=headers,
             timeout=httpx.Timeout(10.0, connect=5.0),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0),
+        )
+        # Dedicated orderbook-snapshot client: its own warm keep-alive pool sized to the global cap, so a catalog
+        # burst can never starve quote refreshes (that contention stretched the full sweep from ~40s to 282s).
+        self._snap_http = http_client or httpx.AsyncClient(
+            http2=False,
+            headers=headers,
+            timeout=httpx.Timeout(10.0, connect=5.0),
             limits=httpx.Limits(
-                max_connections=SNAPSHOT_GLOBAL_CONCURRENCY + 6,
-                max_keepalive_connections=SNAPSHOT_GLOBAL_CONCURRENCY + 6,
+                max_connections=SNAPSHOT_GLOBAL_CONCURRENCY + 4,
+                max_keepalive_connections=SNAPSHOT_GLOBAL_CONCURRENCY + 4,
                 keepalive_expiry=60.0,
             ),
         )
@@ -174,6 +183,7 @@ class SXBetClient:
     async def close(self) -> None:
         if self._owns_client:
             await self.http.aclose()
+            await self._snap_http.aclose()
 
     def _headers(self) -> dict[str, str]:
         return {"x-sx-api-key": self.api_key} if self.api_key else {}
@@ -335,7 +345,7 @@ class SXBetClient:
         for attempt in range(_SNAPSHOT_RETRIES + 1):
             try:
                 async with self._snap_sem:
-                    resp = await self.http.get(
+                    resp = await self._snap_http.get(
                         f"{self.api_url}/orderbook-v3/snapshot/market",
                         params={"marketHash": market_hash},
                         headers=self._headers(),

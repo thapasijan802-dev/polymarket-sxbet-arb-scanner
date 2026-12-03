@@ -490,8 +490,9 @@ def test_sx_default_pool_sized_for_connection_reuse() -> None:
 
     async def _run() -> None:
         client = SXBetClient(api_key="k")
-        pool = client.http._transport._pool
+        pool = client._snap_http._transport._pool
         assert pool._http2 is False
+        assert client.http._transport._pool is not pool  # catalog sweeps can never starve quote snapshots
         assert pool._max_keepalive_connections >= SNAPSHOT_GLOBAL_CONCURRENCY  # every in-flight conn can be kept alive
         assert pool._keepalive_expiry == pytest.approx(60.0)
         await client.close()

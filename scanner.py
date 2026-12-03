@@ -133,6 +133,8 @@ class ArbScanner:
         self.last_hot_refresh_ts: float = 0.0
         self.last_full_refresh_ts: float = 0.0
         self.last_full_refresh_duration_sec: float = 0.0
+        self.last_full_refresh_venue_sec: dict[str, float | str] = {}
+        self.venue_refresh_timeouts: dict[str, int] = {}
 
     def update_pairs(self, pairs: list[MatchedPair]) -> None:
         """Hot-swap active matched pairs without dropping running WebSocket streams."""
@@ -1053,26 +1055,54 @@ class ArbScanner:
                 continue
             try:
                 t_sync = time.perf_counter()
-                sync_tasks: list[Any] = []
+                budget = max(120.0, 4.0 * float(interval_sec))
+                jobs: dict[str, Any] = {}
                 if market_hashes and self._venue_ready.get("sxbet"):
-                    sync_tasks.append(self.resync_sxbet(market_hashes))
+                    jobs["sxbet"] = self.resync_sxbet(market_hashes)
                 if token_ids and self._venue_ready.get("polymarket"):
-                    sync_tasks.append(self.resync_polymarket(token_ids))
-                if sync_tasks:
-                    await asyncio.gather(*sync_tasks)
+                    jobs["polymarket"] = self.resync_polymarket(token_ids)
+                durations = await self._run_venue_jobs(jobs, budget)
                 elapsed = time.perf_counter() - t_sync
                 self.last_full_refresh_ts = time.time()
                 self.last_full_refresh_duration_sec = round(elapsed, 2)
+                self.last_full_refresh_venue_sec = durations
                 logger.info(
-                    "Continuous price sync OK (%.1fs) | %d SX hashes & %d Poly tokens refreshed",
+                    "Continuous price sync OK (%.1fs) | %d SX hashes & %d Poly tokens refreshed | per-venue %s",
                     elapsed,
                     len(market_hashes),
                     len(token_ids),
+                    {k: v for k, v in durations.items()},
                 )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning("Periodic REST quote refresh error: %s", exc)
+
+    async def _run_venue_jobs(self, jobs: dict[str, Any], budget_sec: float) -> dict[str, float | str]:
+        """Run per-venue refresh coroutines concurrently, each under its own ``wait_for`` budget and try/except.
+
+        A slow or failing venue (SX ConnectTimeouts, a Poly CLOB stall) is cut off at ``budget_sec`` and logged; it
+        can never hang the sweep loop or hold back the other venue. Returns per-venue seconds (or an error tag).
+        """
+
+        async def _one(name: str, coro: Any) -> tuple[str, float | str]:
+            t0 = time.perf_counter()
+            try:
+                await asyncio.wait_for(coro, timeout=budget_sec)
+                return name, round(time.perf_counter() - t0, 1)
+            except asyncio.TimeoutError:
+                self.venue_refresh_timeouts[name] = self.venue_refresh_timeouts.get(name, 0) + 1
+                logger.warning("%s quote refresh exceeded %.0fs budget; cut off (other venues unaffected)", name, budget_sec)
+                return name, "timeout"
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("%s quote refresh failed: %s: %s", name, type(exc).__name__, exc)
+                return name, f"error:{type(exc).__name__}"
+
+        if not jobs:
+            return {}
+        return dict(await asyncio.gather(*(_one(n, c) for n, c in jobs.items())))
 
     def hot_tier_instruments(self, n: int) -> tuple[list[str], list[str]]:
         """Poly tokens & SX hashes of the ``n`` pairs closest to an arb (lowest raw implied sum)."""
@@ -1110,13 +1140,12 @@ class ArbScanner:
             if not toks and not hashes:
                 continue
             try:
-                tasks: list[Any] = []
+                jobs: dict[str, Any] = {}
                 if hashes and self._venue_ready.get("sxbet"):
-                    tasks.append(self.resync_sxbet(hashes))
+                    jobs["sxbet"] = self.resync_sxbet(hashes)
                 if toks and self._venue_ready.get("polymarket"):
-                    tasks.append(self.resync_polymarket(toks))
-                if tasks:
-                    await asyncio.gather(*tasks)
+                    jobs["polymarket"] = self.resync_polymarket(toks)
+                await self._run_venue_jobs(jobs, budget_sec=25.0)
                 self.last_hot_refresh_ts = time.time()
             except asyncio.CancelledError:
                 raise

@@ -82,6 +82,8 @@ class Settings(BaseModel):
     prune_started_pairs: bool = Field(default=True)
     # Multi-venue (BetDEX / Limitless) simulate-only engine; never places orders
     xvenue_enabled: bool = Field(default=True)
+    paper_bankroll_usd: float = Field(default=1000.0, ge=0.0)
+    limitless_wallet_address: str = Field(default="")
     xvenue_venues: frozenset[str] = Field(default_factory=lambda: frozenset({"polymarket", "sxbet", "betdex", "limitless"}))
     xvenue_quote_interval_sec: float = Field(default=10.0, ge=2.0)
     xvenue_incremental_interval_sec: float = Field(default=30.0, ge=10.0)
@@ -227,6 +229,8 @@ def get_settings() -> Settings:
         gemini_verify_concurrency=_parse_int(os.getenv("GEMINI_VERIFY_CONCURRENCY"), 8),
         prune_started_pairs=_parse_bool(os.getenv("PRUNE_STARTED_PAIRS"), True),
         xvenue_enabled=_parse_bool(os.getenv("XVENUE_ENABLED"), True),
+        paper_bankroll_usd=_parse_float(os.getenv("PAPER_BANKROLL_USD"), 1000.0),
+        limitless_wallet_address=os.getenv("LIMITLESS_WALLET_ADDRESS", "").strip(),
         xvenue_venues=frozenset(
             x.strip().lower()
             for x in (os.getenv("XVENUE_VENUES") or "polymarket,sxbet,betdex,limitless").split(",")

@@ -118,31 +118,74 @@ def _configure_logging(level_name: str) -> None:
     install_live_log_handler()
 
 
+DISCOVERY_MIN_GAP_SEC = 20.0
+
+
+def record_discovery_cycle(
+    stats: dict, *, started: float, finished: float, before: set, after: set, ok: bool, interval_sec: float
+) -> float:
+    """Update discovery telemetry and return the next cycle start timestamp.
+
+    Cycles are scheduled every ``interval_sec`` from their START; when a cycle overruns, the next one waits at least
+    ``DISCOVERY_MIN_GAP_SEC`` so the countdown is real (never pinned at 0) and SX/Poly REST gets breathing room.
+    """
+    stats["discovery_in_progress"] = False
+    stats["last_discovery_at"] = finished
+    stats["last_discovery_duration_sec"] = round(finished - started, 1)
+    stats["new_pairs_last_cycle"] = len(after - before) if ok else 0
+    stats["dropped_pairs_last_cycle"] = len(before - after) if ok else 0
+    stats["discovery_cycles_completed"] = int(stats.get("discovery_cycles_completed") or 0) + (1 if ok else 0)
+    stats["discovery_cycles_failed"] = int(stats.get("discovery_cycles_failed") or 0) + (0 if ok else 1)
+    return max(started + float(interval_sec), finished + min(DISCOVERY_MIN_GAP_SEC, float(interval_sec)))
+
+
 async def _matcher_loop(
     matcher: HybridMatcher,
     scanner: ArbScanner,
     interval_sec: float,
     stop_event: asyncio.Event,
 ) -> None:
-    """24/7 discovery worker: catalogs + deterministic pass every ``interval_sec`` (Gemini runs separately)."""
+    """24/7 discovery worker: catalogs + deterministic pass, hard-capped per cycle so it can never freeze."""
     import time as _t
 
     log = logging.getLogger("matcher")
+    budget = max(300.0, 3.0 * float(interval_sec))
     while not stop_event.is_set():
         t0 = _t.time()
+        before = set(getattr(scanner, "_pairs", {}) or {})
+        matcher.discovery_stats["discovery_in_progress"] = True
+        matcher.discovery_stats["discovery_started_at"] = t0
+        ok = False
         try:
-            log.info("24/7 discovery cycle starting (interval=%.0fs)", interval_sec)
-            pairs = await matcher.run_once(drain=False, run_gemini=False)
+            log.info("24/7 discovery cycle starting (interval=%.0fs, budget=%.0fs)", interval_sec, budget)
+            pairs = await asyncio.wait_for(matcher.run_once(drain=False, run_gemini=False), timeout=budget)
             scanner.update_pairs(pairs)
+            ok = True
         except asyncio.CancelledError:
             raise
+        except asyncio.TimeoutError:
+            matcher.discovery_stats["last_discovery_error"] = f"TimeoutError: cycle exceeded {budget:.0f}s budget"
+            log.warning("Discovery cycle exceeded %.0fs budget; cancelled (loop continues)", budget)
         except Exception as exc:
             matcher.discovery_stats["last_discovery_error"] = f"{type(exc).__name__}: {exc}"[:300]
             logging.getLogger(__name__).exception("Discovery cycle failed (loop continues): %s", exc)
-        pause = max(1.0, float(interval_sec) - (_t.time() - t0))
-        matcher.next_discovery_ts = _t.time() + pause
+        finished = _t.time()
+        after = set(getattr(scanner, "_pairs", {}) or {})
+        next_ts = record_discovery_cycle(
+            matcher.discovery_stats, started=t0, finished=finished, before=before, after=after, ok=ok, interval_sec=interval_sec
+        )
+        matcher.next_discovery_ts = next_ts
+        log.info(
+            "Discovery cycle %s in %.1fs | new_pairs=%d dropped=%d active=%d | next in %.0fs",
+            "OK" if ok else "FAILED",
+            finished - t0,
+            matcher.discovery_stats.get("new_pairs_last_cycle", 0),
+            matcher.discovery_stats.get("dropped_pairs_last_cycle", 0),
+            len(after),
+            next_ts - finished,
+        )
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=pause)
+            await asyncio.wait_for(stop_event.wait(), timeout=max(1.0, next_ts - _t.time()))
             break
         except asyncio.TimeoutError:
             pass
@@ -190,6 +233,20 @@ async def _dashboard_loop(
 
     state = DashboardState(settings, scanner, executor, matcher=matcher)
     state.xvenue = xvenue
+
+    async def _metrics_recorder() -> None:
+        """One chart sample per venue pair every 60s (dash_metrics); never allowed to break the dashboard."""
+        while not stop_event.is_set():
+            try:
+                state.record_metrics()
+            except Exception as exc:
+                logging.getLogger(__name__).warning("metrics recorder error: %s", exc)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=60.0)
+            except asyncio.TimeoutError:
+                pass
+
+    recorder = asyncio.create_task(_metrics_recorder())
     app = create_dashboard_app(state)
     config = uvicorn.Config(
         app,
@@ -210,6 +267,7 @@ async def _dashboard_loop(
         await server.serve()
     finally:
         watcher.cancel()
+        recorder.cancel()
         try:
             await watcher
         except asyncio.CancelledError:

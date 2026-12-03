@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import base64
 from collections import deque
 import csv
@@ -27,6 +28,14 @@ from scanner import ArbScanner
 from venues.polymarket import PUSD_CONTRACT_ADDRESS
 
 logger = logging.getLogger(__name__)
+
+import hashlib as _hashlib  # noqa: E402
+
+try:
+    with open(__file__, "rb") as _fh:
+        APP_VERSION = _hashlib.sha1(_fh.read()).hexdigest()[:10]
+except OSError:  # pragma: no cover
+    APP_VERSION = "dev"
 
 
 class LiveLogHandler(logging.Handler):
@@ -310,6 +319,15 @@ class DashboardState:
         self.matcher = matcher
         self.xvenue: Any | None = None  # MultiVenueEngine (dry-run), attached by main.py when enabled
         self.balances: dict[str, float | None] = {"poly_usdc": None, "sx_usdc": None}
+        from balances import VenueBalanceStore
+
+        self.bal_store = VenueBalanceStore(settings.sqlite_db_path)
+        # Seed legacy keys from the persisted last-good values so a restart never shows "$--"
+        self.balances["poly_usdc"] = self.bal_store.get("polymarket")
+        self.balances["sx_usdc"] = self.bal_store.get("sxbet")
+        self._last_extra_balance_refresh: float = 0.0
+        self._bdx_bal_adapter: Any | None = None
+        self._paper_cache: tuple[float, dict[str, Any]] | None = None
         self._last_balance_refresh: float = 0.0
         self._balance_refresh_task: asyncio.Task[Any] | None = None
         self.sx_wallet: str = ""
@@ -392,8 +410,11 @@ class DashboardState:
                         for b in bals
                         if isinstance(b, dict)
                     )
-            except Exception:
-                pass
+                    self.bal_store.update("sxbet", float(self.balances["sx_usdc"] or 0.0), "sx /user/balance-v3")
+                else:
+                    self.bal_store.mark_error("sxbet", f"HTTP {resp.status_code}")
+            except Exception as exc:
+                self.bal_store.mark_error("sxbet", type(exc).__name__)
 
         if self.settings.poly_private_key and (now - getattr(self, "_last_poly_balance_refresh", 0.0)) >= 120.0:
             self._last_poly_balance_refresh = now
@@ -411,8 +432,13 @@ class DashboardState:
                     return float(info.get("balance_usd") or 0.0)
 
                 self.balances["poly_usdc"] = await asyncio.to_thread(_get_poly_bal)
-            except Exception:
-                pass
+                self.bal_store.update("polymarket", float(self.balances["poly_usdc"] or 0.0), "poly CLOB collateral")
+            except Exception as exc:
+                self.bal_store.mark_error("polymarket", type(exc).__name__)
+
+        if now - self._last_extra_balance_refresh >= 120.0:
+            self._last_extra_balance_refresh = now
+            await self._refresh_new_venue_balances()
 
         try:
             await asyncio.wait_for(self.refresh_transfers(), timeout=3.5)
@@ -420,6 +446,178 @@ class DashboardState:
             pass
         self.executor.update_cached_balances(self.balances.get("poly_usdc"), self.balances.get("sx_usdc"))
         return self.balances
+
+    async def _refresh_new_venue_balances(self) -> None:
+        """BetDEX (authenticated wallet) + Limitless (public Base USDC balanceOf). Failures keep last good value."""
+        from balances import fetch_base_usdc_balance, fetch_betdex_balance
+
+        try:
+            if self._bdx_bal_adapter is None:
+                from venues.betdex import BetDexAdapter
+
+                self._bdx_bal_adapter = BetDexAdapter()
+            if self._bdx_bal_adapter.enabled:
+                bal = await asyncio.wait_for(fetch_betdex_balance(self._bdx_bal_adapter), timeout=15.0)
+                self.bal_store.update("betdex", bal, "betdex /wallets/{id}")
+            else:
+                self.bal_store.mark_error("betdex", "BETDEX_* credentials not set")
+        except Exception as exc:
+            self.bal_store.mark_error("betdex", f"{type(exc).__name__}: {exc}"[:120])
+        addr = self.settings.limitless_wallet_address
+        if addr:
+            try:
+                bal = await asyncio.wait_for(fetch_base_usdc_balance(addr), timeout=15.0)
+                self.bal_store.update("limitless", bal, "Base USDC balanceOf")
+            except Exception as exc:
+                self.bal_store.mark_error("limitless", f"{type(exc).__name__}: {exc}"[:120])
+        else:
+            self.bal_store.mark_error("limitless", "LIMITLESS_WALLET_ADDRESS not set")
+
+    def paper_summary(self) -> dict[str, Any]:
+        """Paper bankroll + simulated P&L across Poly<->SX dry-run fills and 4-venue simulated fills (cached 15s)."""
+        now = time.time()
+        if self._paper_cache and now - self._paper_cache[0] < 15.0:
+            return self._paper_cache[1]
+        by_pair: dict[str, dict[str, float]] = {}
+        try:
+            with sqlite3.connect(f"file:{self.settings.sqlite_db_path}?mode=ro", uri=True, timeout=3.0) as c:
+                n, pnl = c.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(expected_locked_profit_usd),0) FROM executions "
+                    "WHERE mode='DRY_RUN' AND status IN ('BOTH_FILLED','BOTH_FILLED_RECOVERED')"
+                ).fetchone()
+                by_pair["Poly↔SX"] = {"fills": int(n or 0), "pnl_usd": float(pnl or 0.0)}
+                try:
+                    for va, vb, n2, p2 in c.execute(
+                        "SELECT venue_a, venue_b, COUNT(*), COALESCE(SUM(expected_profit_usd),0) FROM xv_sim_fills GROUP BY 1,2"
+                    ):
+                        by_pair[venue_pair_label(va, vb)] = {"fills": int(n2 or 0), "pnl_usd": float(p2 or 0.0)}
+                except sqlite3.Error:
+                    pass
+        except sqlite3.Error:
+            pass
+        total_pnl = sum(v["pnl_usd"] for v in by_pair.values())
+        out = {
+            "start_usd": float(self.settings.paper_bankroll_usd),
+            "sim_pnl_usd": round(total_pnl, 4),
+            "bankroll_usd": round(float(self.settings.paper_bankroll_usd) + total_pnl, 4),
+            "sim_fills": int(sum(v["fills"] for v in by_pair.values())),
+            "by_venue_pair": by_pair,
+        }
+        self._paper_cache = (now, out)
+        return out
+
+    def discovery_live(self, now: float) -> dict[str, Any]:
+        """Truthful discovery clock: running-for when a cycle is in flight, otherwise a real countdown."""
+        ds = getattr(self.matcher, "discovery_stats", {}) or {}
+        in_prog = bool(ds.get("discovery_in_progress"))
+        started = float(ds.get("discovery_started_at") or 0.0)
+        nxt = float(getattr(self.matcher, "next_discovery_ts", 0.0) or 0.0)
+        last_at = float(ds.get("last_discovery_at") or 0.0)
+        return {
+            "in_progress": in_prog,
+            "running_for_s": round(now - started, 1) if in_prog and started else None,
+            "last_discovery_at": last_at or None,
+            "last_discovery_age_s": round(now - last_at, 1) if last_at else None,
+            "next_discovery_in_s": None if in_prog else (max(0, int(round(nxt - now))) if nxt else None),
+            "new_pairs_last_cycle": int(ds.get("new_pairs_last_cycle") or 0),
+            "dropped_pairs_last_cycle": int(ds.get("dropped_pairs_last_cycle") or 0),
+            "last_duration_s": ds.get("last_discovery_duration_sec"),
+            "cycles_completed": int(ds.get("discovery_cycles_completed") or 0),
+            "cycles_failed": int(ds.get("discovery_cycles_failed") or 0),
+            "last_error": ds.get("last_discovery_error") or "",
+        }
+
+    def venue_pair_overview(self, markets: list[dict[str, Any]], now: float) -> dict[str, Any]:
+        """Active / synced / best-net per venue pair (all 6) + per-venue health."""
+        ps = [m for m in markets if m.get("venue_pair", "Poly↔SX") == "Poly↔SX"]
+        ps_synced = [m for m in ps if m.get("is_non_stale") and (m.get("poly_ask") or 0) > 0 and (m.get("sx_odds") or 0) > 1]
+        best = max((float(m.get("net_margin_pct") or -999) for m in ps_synced), default=None)
+        pairs: dict[str, Any] = {
+            "Poly↔SX": {"active": len(self.scanner._pairs), "synced": len(ps_synced), "best_net_margin_pct": None if best is None else round(best, 3)}
+        }
+        health: dict[str, Any] = {
+            "Poly": {"ok": bool(self.scanner._venue_ready.get("polymarket")), "live_capable": True},
+            "SX": {"ok": bool(self.scanner._venue_ready.get("sxbet")), "live_capable": True,
+                   "refresh_timeouts": dict(getattr(self.scanner, "venue_refresh_timeouts", {}) or {})},
+        }
+        eng = self.xvenue
+        if eng is not None:
+            pairs.update(eng.venue_pair_stats(now))
+            for k, v in eng.venue_health().items():
+                health.setdefault(k, {}).update({"engine": v})
+                if k in {"BetDEX", "Limitless"}:
+                    health[k].update(ok=v["ok"], live_capable=False)
+        for lbl in ("Poly↔SX", "Poly↔BetDEX", "SX↔BetDEX", "Poly↔Limitless", "SX↔Limitless", "BetDEX↔Limitless"):
+            pairs.setdefault(lbl, {"active": 0, "synced": 0, "best_net_margin_pct": None})
+        return {
+            "pairs": pairs,
+            "total_active": int(sum(v["active"] for v in pairs.values())),
+            "total_synced": int(sum(v["synced"] for v in pairs.values())),
+            "health": health,
+        }
+
+    def record_metrics(self, now: float | None = None) -> int:
+        """Persist one time-series point per venue pair (charts). Returns rows written."""
+        now = now or time.time()
+        markets = self._poly_sx_rows()
+        ov = self.venue_pair_overview(markets, now)
+        rows = [(round(now, 1), lbl, int(v["active"]), int(v["synced"]), v["best_net_margin_pct"]) for lbl, v in ov["pairs"].items()]
+        rows.append((round(now, 1), "ALL", ov["total_active"], ov["total_synced"], None))
+        try:
+            with closing(sqlite3.connect(self.settings.sqlite_db_path, timeout=5.0)) as c, c:
+                c.execute(
+                    "CREATE TABLE IF NOT EXISTS dash_metrics (ts REAL, venue_pair TEXT, active INTEGER, synced INTEGER, "
+                    "best_net_margin_pct REAL, PRIMARY KEY (ts, venue_pair))"
+                )
+                c.executemany("INSERT OR REPLACE INTO dash_metrics VALUES (?,?,?,?,?)", rows)
+                c.execute("DELETE FROM dash_metrics WHERE ts < ?", (now - 3 * 86400,))
+        except sqlite3.Error as exc:
+            logger.warning("dash_metrics write failed: %s", exc)
+            return 0
+        return len(rows)
+
+    def _poly_sx_rows(self) -> list[dict[str, Any]]:
+        rows = self.scanner.get_dashboard_markets_snapshot()
+        for m in rows:
+            m.setdefault("venue_pair", "Poly↔SX")
+        return rows
+
+    def charts_payload(self, hours: float = 24.0) -> dict[str, Any]:
+        since = time.time() - max(1.0, float(hours)) * 3600.0
+        series: dict[str, list[list[Any]]] = {}
+        breakdown: dict[str, dict[str, Any]] = {}
+        thr = float(self.settings.min_net_margin) * 100.0
+        try:
+            with sqlite3.connect(f"file:{self.settings.sqlite_db_path}?mode=ro", uri=True, timeout=3.0) as c:
+                try:
+                    for ts, lbl, act, syn, best in c.execute(
+                        "SELECT ts, venue_pair, active, synced, best_net_margin_pct FROM dash_metrics WHERE ts >= ? ORDER BY ts",
+                        (since,),
+                    ):
+                        series.setdefault(lbl, []).append([ts, act, syn, best])
+                except sqlite3.Error:
+                    pass
+                n, q = c.execute(
+                    "SELECT COUNT(*), SUM(peak_net_margin >= ?) FROM arb_events WHERE arb_start_ts >= ?", (thr / 100.0, since)
+                ).fetchone()
+                breakdown["Poly↔SX"] = {"windows": int(n or 0), "qualifying_windows": int(q or 0)}
+                try:
+                    for va, vb, n2, q2 in c.execute(
+                        "SELECT venue_a, venue_b, COUNT(*), SUM(peak_net_margin >= ?) FROM xv_arb_events WHERE start_ts >= ? GROUP BY 1,2",
+                        (thr / 100.0, since),
+                    ):
+                        breakdown[venue_pair_label(va, vb)] = {"windows": int(n2 or 0), "qualifying_windows": int(q2 or 0)}
+                except sqlite3.Error:
+                    pass
+        except sqlite3.Error:
+            pass
+        paper = self.paper_summary()
+        for lbl in ("Poly↔SX", "Poly↔BetDEX", "SX↔BetDEX", "Poly↔Limitless", "SX↔Limitless", "BetDEX↔Limitless"):
+            b = breakdown.setdefault(lbl, {"windows": 0, "qualifying_windows": 0})
+            pp = paper["by_venue_pair"].get(lbl, {})
+            b["sim_fills"] = int(pp.get("fills") or 0)
+            b["sim_pnl_usd"] = round(float(pp.get("pnl_usd") or 0.0), 4)
+        return {"hours": hours, "threshold_pct": thr, "series": series, "breakdown": breakdown, "paper": paper}
 
     def trigger_background_refresh(self) -> None:
         """Kick off balance/transfer refresh in the background so HTTP/WS snapshots never stall."""
@@ -465,7 +663,17 @@ class DashboardState:
         else:
             geo_label = "UNKNOWN"
 
-        markets = self.scanner.get_dashboard_markets_snapshot()
+        markets = self._poly_sx_rows()
+        for m in markets:
+            m["leg_a"] = {"venue": "Poly", "selection": m.get("poly_outcome"), "price": m.get("poly_ask"), "kind": "prob", "url": m.get("poly_url")}
+            m["leg_b"] = {"venue": "SX", "selection": m.get("sx_target_outcome_name"), "price": m.get("sx_odds"), "kind": "back_decimal", "url": m.get("sx_url")}
+            m["has_quotes"] = bool((m.get("poly_ask") or 0) > 0 and (m.get("sx_odds") or 0) > 1)
+        poly_sx_markets = list(markets)
+        if self.xvenue is not None:
+            try:
+                markets = markets + self.xvenue.market_rows()
+            except Exception as exc:
+                logger.warning("xvenue rows unavailable: %s", exc)
         snap_counts = self.scanner.peek_counters()
 
         ram_execs = self.executor.get_recent_records(50)
@@ -575,7 +783,9 @@ class DashboardState:
         last_disc = float(getattr(self.matcher, "last_discovery_ts", 0.0) or LIVE_LOG_BUFFER.last_search_ts or 0.0)
         interval_sec = float(self.settings.discovery_interval_sec)
         next_disc = float(getattr(self.matcher, "next_discovery_ts", 0.0) or 0.0)
-        if next_disc > 0.0:
+        if bool((getattr(self.matcher, "discovery_stats", {}) or {}).get("discovery_in_progress")):
+            next_disc_in = None
+        elif next_disc > 0.0:
             next_disc_in = max(0, int(round(next_disc - now_ts)))
         elif last_disc > 0.0:
             next_disc_in = max(0, int(round(last_disc + interval_sec - now_ts)))
@@ -609,6 +819,10 @@ class DashboardState:
                 "next_discovery_in_sec": next_disc_in,
                 "family_counts": family_counts,
                 "discovery": self.discovery_status(now_ts),
+                "discovery_live": self.discovery_live(now_ts),
+                "venue_balances": self.bal_store.snapshot(now_ts),
+                "paper": self.paper_summary(),
+                "venue_pairs": self.venue_pair_overview(poly_sx_markets, now_ts),
             },
             "config": {
                 "min_stake_per_leg_usd": self.settings.min_stake_per_leg_usd,
@@ -661,7 +875,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TickHedge · Polymarket × SX Bet Console</title>
+  <meta name="app-version" content="__APP_VERSION__" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <title>TickHedge · 4-Venue Console (Poly · SX · BetDEX · Limitless)</title>
   <style>
     :root {
       --bg: #050505;
@@ -788,6 +1004,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .pf-card .pf-k { font-size: 11px; color: var(--muted); text-transform: uppercase; }
     .pf-card .pf-v { font-size: 14px; font-weight: 600; margin-top: 4px; }
     .table-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; font-size: 12px; color: var(--muted); }
+    .w-pill .stale { margin-left: 5px; font-size: 10px; color: var(--amber); }
+    .vp-strip { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 14px; }
+    .vp-chip { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 12px; }
+    .vp-chip b { color: var(--text); }
+    .vp-chip .sub { color: var(--muted); font-size: 11px; }
+    .vh { display: inline-flex; align-items: center; gap: 5px; margin-right: 10px; font-size: 12px; }
+    .vh .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+    .leg .vn { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; margin-right: 5px; border: 1px solid var(--border); }
+    .chart-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin-bottom: 14px; }
+    .chart-card h3 { font-size: 13px; margin: 0 0 8px; color: var(--text); }
+    .chart-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--muted); margin-top: 6px; }
+    .chart-legend i { display: inline-block; width: 10px; height: 3px; margin-right: 4px; vertical-align: middle; }
   </style>
 </head>
 <body>
@@ -799,9 +1027,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <span id="ks-reason-pill" class="ks-reason" style="display:none;"></span>
     </div>
     <div class="wallet-strip">
-      <div class="w-pill">Polymarket <strong id="w-poly">$--</strong></div>
-      <div class="w-pill">SX Bet <strong id="w-sx">$--</strong></div>
+      <div class="w-pill">Polymarket <strong id="w-poly">$--</strong><span class="stale" id="ws-poly"></span></div>
+      <div class="w-pill">SX Bet <strong id="w-sx">$--</strong><span class="stale" id="ws-sx"></span></div>
+      <div class="w-pill">BetDEX <strong id="w-bdx">$--</strong><span class="stale" id="ws-bdx"></span></div>
+      <div class="w-pill">Limitless <strong id="w-lmt">$--</strong><span class="stale" id="ws-lmt"></span></div>
       <div class="w-pill">Total <strong id="w-total">$--</strong></div>
+      <div class="w-pill" title="Dry-run paper bankroll = start + simulated locked P&L across all venue pairs">Paper <strong id="w-paper">$--</strong> <span id="w-paper-pnl" style="font-size:11px;"></span></div>
       <div class="w-pill">Live P&amp;L (Today / All) <strong id="w-pnl">$0.00 / $0.00</strong></div>
     </div>
     <div class="cmd-actions">
@@ -817,6 +1048,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <button class="tab-btn active" data-tab="scanner" onclick="switchTab('scanner', this)">Live Scanner</button>
     <button class="tab-btn" data-tab="active-bets" onclick="switchTab('active-bets', this); loadActiveBets();">Active Bets (<span id="active-bets-badge">0</span>)</button>
     <button class="tab-btn" data-tab="trades" onclick="switchTab('trades', this); loadLedger(false);">Trades &amp; P&amp;L</button>
+    <button class="tab-btn" data-tab="charts" onclick="switchTab('charts', this); loadCharts();">Charts</button>
     <button class="tab-btn" data-tab="activity" onclick="switchTab('activity', this)">Activity Feed</button>
     <button class="tab-btn" data-tab="health" onclick="switchTab('health', this)">Health, Quarantine &amp; Cashflow</button>
     <button class="tab-btn" data-tab="glossary" onclick="switchTab('glossary', this)">Glossary</button>
@@ -824,16 +1056,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   <div id="tab-scanner" class="tab-pane active">
     <div class="kpi-grid">
-      <div class="kpi"><div class="label">Active Pairs</div><div class="val" id="kpi-pairs">0</div><div class="sub" id="kpi-sports">0 sports · 0 leagues</div></div>
-      <div class="kpi"><div class="label">Live Synced</div><div class="val" id="kpi-synced">0</div><div class="sub" id="kpi-ws">Poly: -- · SX: --</div></div>
+      <div class="kpi"><div class="label">Total Active Pairs (6 venue pairs)</div><div class="val" id="kpi-pairs">0</div><div class="sub" id="kpi-sports">0 sports · 0 leagues</div></div>
+      <div class="kpi"><div class="label">Live Synced Pairs</div><div class="val" id="kpi-synced">0</div><div class="sub" id="kpi-ws">Poly: -- · SX: --</div></div>
       <div class="kpi"><div class="label">Qualifying Arbs Now</div><div class="val" id="kpi-arbs">0</div><div class="sub" id="kpi-margin-range">Net 0.50%–8.00%</div></div>
       <div class="kpi"><div class="label">Live Fills (Today)</div><div class="val" id="kpi-fills">0</div><div class="sub" id="kpi-disc">Next sync: --</div></div>
     </div>
+    <div id="venue-health" style="margin:0 0 8px;"></div>
+    <div id="vp-strip" class="vp-strip"></div>
 
     <div class="panel">
       <div class="panel-head">
         <h2>Matched Markets</h2>
         <div class="controls">
+          <select id="f-vpair" class="ctrl" onchange="renderLast()">
+            <option value="ALL">All Venue Pairs</option>
+            <option>Poly↔SX</option><option>Poly↔BetDEX</option><option>SX↔BetDEX</option>
+            <option>Poly↔Limitless</option><option>SX↔Limitless</option><option>BetDEX↔Limitless</option>
+          </select>
           <select id="f-sport" class="ctrl" onchange="renderLast()"><option value="ALL">All Sports</option></select>
           <select id="f-family" class="ctrl" onchange="renderLast()">
             <option value="ALL">All Market Types</option>
@@ -841,6 +1080,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <option value="TOTAL_HALF">Game Totals (O/U)</option>
             <option value="BINARY_1X2_LEG">1X2 / Draw Leg</option>
             <option value="TEAM_TOTAL_HALF">Team Totals</option>
+            <option value="SPREAD_HALF">Spreads (.5)</option>
           </select>
           <input id="f-search" class="ctrl" type="text" placeholder="Search team, event, league..." oninput="renderLast()" />
           <label class="chk"><input id="f-eligible" type="checkbox" onchange="renderLast()" /> Show Eligible Only</label>
@@ -855,9 +1095,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <table>
         <thead>
           <tr>
+            <th>Venue Pair</th>
             <th>Event &amp; League</th>
-            <th>Polymarket Leg</th>
-            <th>SX Bet Leg</th>
+            <th>Leg A (Venue · Selection · Price)</th>
+            <th>Leg B (Venue · Selection · Price)</th>
             <th>Net Margin</th>
             <th>Max Hedge $</th>
             <th>Freshness</th>
@@ -946,6 +1187,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </thead>
         <tbody id="trades-body"></tbody>
       </table>
+    </div>
+  </div>
+
+  <div id="tab-charts" class="tab-pane">
+    <div class="panel">
+      <div class="panel-head"><h2>Charts (dry-run telemetry, sampled every 60s)</h2>
+        <div class="controls"><select id="ch-hours" class="ctrl" onchange="loadCharts()"><option value="6">6h</option><option value="24" selected>24h</option><option value="72">72h</option></select>
+        <span id="ch-meta" style="font-size:11px;color:var(--muted);"></span></div></div>
+      <div class="chart-card"><h3>Best Net Margin Over Time (per venue pair, synced quotes) — dashed line = min net margin</h3><div id="ch-margin"></div><div id="ch-margin-legend" class="chart-legend"></div></div>
+      <div class="chart-card"><h3>Discovery &amp; Sync Health Over Time (all venue pairs)</h3><div id="ch-health"></div><div class="chart-legend"><span><i style="background:#60a5fa"></i>Active pairs</span><span><i style="background:#34d399"></i>Live-synced pairs</span></div></div>
+      <div class="chart-card"><h3>Dry-Run Opportunities &amp; Simulated P&amp;L by Venue Pair</h3><div id="ch-breakdown"></div></div>
     </div>
   </div>
 
@@ -1299,6 +1551,14 @@ function setLogCat(cat, btn) {
 }
 
 function plainWhyNot(m, st, cfg) {
+  if (m.venue_pair && m.venue_pair !== 'Poly↔SX') {
+    const b2 = String(m.eligible_badge || '');
+    if (!m.has_quotes) return ['Waiting Quotes', 'b-muted'];
+    if (b2 === 'SKEW') return ['Stale Quote', 'b-warn'];
+    if (b2 === 'SUSPECT') return ['Suspect >8%', 'b-bad'];
+    if (b2 === 'DRY_RUN_ONLY') return ['Simulated (dry-run venue)', 'b-ok'];
+    return [`Margin < ${(Number(cfg.min_net_margin||0.005)*100).toFixed(2)}%`, 'b-muted'];
+  }
   if (m.micro_eligible) {
     if (st.kill_switch_engaged) return ['Kill Switch ON', 'b-bad'];
     if (st.dry_run || !st.live_trading_enabled) return ['Dry Run Mode', 'b-warn'];
@@ -1355,6 +1615,44 @@ function renderChart() {
   `;
 }
 
+const lastGoodBal = {};
+function renderBalances(st) {
+  const vb = st.venue_balances || {};
+  const legacy = {polymarket: st.poly_usdc, sxbet: st.sx_usdc};
+  const ids = {polymarket: ['w-poly','ws-poly'], sxbet: ['w-sx','ws-sx'], betdex: ['w-bdx','ws-bdx'], limitless: ['w-lmt','ws-lmt']};
+  let total = 0, have = 0;
+  Object.entries(ids).forEach(([v, [valId, stId]]) => {
+    const b = vb[v] || {};
+    let usd = (b.usd !== null && b.usd !== undefined) ? Number(b.usd) : (legacy[v] != null ? Number(legacy[v]) : null);
+    if (usd !== null && !isNaN(usd)) lastGoodBal[v] = {usd, age: b.age_sec, stale: !!b.stale, err: b.error || ''};
+    const g = lastGoodBal[v];
+    document.getElementById(valId).textContent = g ? `$${g.usd.toFixed(2)}` : '$--';
+    const stEl = document.getElementById(stId);
+    if (g && (g.stale || (g.age != null && g.age > 300))) { stEl.textContent = `stale ${Math.round((g.age||0)/60)}m`; stEl.title = g.err || 'awaiting refresh'; }
+    else { stEl.textContent = ''; stEl.title = g && g.err ? g.err : ''; }
+    if (g) { total += g.usd; have += 1; }
+  });
+  document.getElementById('w-total').textContent = have ? `$${total.toFixed(2)}` : '$--';
+  const pp = st.paper || {};
+  if (pp.bankroll_usd !== undefined) {
+    document.getElementById('w-paper').textContent = `$${Number(pp.bankroll_usd).toFixed(2)}`;
+    const pnl = Number(pp.sim_pnl_usd || 0);
+    const el = document.getElementById('w-paper-pnl');
+    el.textContent = `(${pnl>=0?'+':'-'}$${Math.abs(pnl).toFixed(2)} sim · ${pp.sim_fills||0} fills)`;
+    el.style.color = pnl >= 0 ? 'var(--green)' : 'var(--red)';
+  }
+}
+
+function venueLegCell(leg, fallbackUrl) {
+  if (!leg) return '--';
+  const p = leg.price;
+  const priceTxt = (p === null || p === undefined || !(Number(p) > 0)) ? '--'
+    : (leg.kind === 'prob' ? Number(p).toFixed(4) : `${Number(p).toFixed(3)}${leg.kind === 'lay_decimal' ? ' (lay)' : ' (dec)'}`);
+  const url = leg.url || fallbackUrl || '';
+  const link = url ? `<a class="v-link" href="${esc(url)}" target="_blank" onclick="event.stopPropagation()">↗</a>` : '';
+  return `<span class="leg"><span class="vn">${esc(leg.venue||'')}</span>${link}<span class="mono">${esc(leg.selection||'')} @ ${priceTxt}</span></span>`;
+}
+
 function render(s) {
   lastSnap = s;
   const st = s.status || {};
@@ -1380,11 +1678,7 @@ function render(s) {
     ksPill.style.display = 'none';
   }
 
-  const pBal = st.poly_usdc != null ? Number(st.poly_usdc) : null;
-  const sBal = st.sx_usdc != null ? Number(st.sx_usdc) : null;
-  document.getElementById('w-poly').textContent = pBal != null ? `$${pBal.toFixed(2)}` : '$--';
-  document.getElementById('w-sx').textContent = sBal != null ? `$${sBal.toFixed(2)}` : '$--';
-  document.getElementById('w-total').textContent = (pBal != null && sBal != null) ? `$${(pBal + sBal).toFixed(2)}` : '$--';
+  renderBalances(st);
   document.getElementById('w-pnl').textContent = `$${Number(an.today_live_pnl_usd||0).toFixed(2)} / $${Number(an.cumulative_live_pnl_usd||0).toFixed(2)}`;
 
   const btnUnlock = document.getElementById('btn-unlock');
@@ -1404,16 +1698,33 @@ function render(s) {
   btnKs.textContent = st.kill_switch_engaged ? 'Reset Kill Switch' : 'Trip Kill Switch';
   btnKs.className = st.kill_switch_engaged ? 'btn warn' : 'btn danger';
 
-  const syncedCount = markets.filter(m => m.is_non_stale && m.poly_ask > 0 && m.sx_odds > 1).length;
+  const vp = st.venue_pairs || {};
+  const syncedCount = vp.total_synced != null ? vp.total_synced : markets.filter(m => m.is_non_stale && m.has_quotes).length;
   const qualCount = markets.filter(m => m.micro_eligible).length;
-  document.getElementById('kpi-pairs').textContent = String(st.tracked_pairs_count ?? markets.length);
+  document.getElementById('kpi-pairs').textContent = String(vp.total_active ?? st.tracked_pairs_count ?? markets.length);
   document.getElementById('kpi-sports').textContent = `${st.active_sports_count||0} sports · ${st.active_leagues_count||0} leagues`;
   document.getElementById('kpi-synced').textContent = String(syncedCount);
   document.getElementById('kpi-ws').textContent = `Poly: ${st.poly_ready?'OK':'WAIT'} · SX: ${st.sx_ready?'OK':'WAIT'}`;
   document.getElementById('kpi-arbs').textContent = String(qualCount);
   document.getElementById('kpi-margin-range').textContent = `Net ${(Number(cfg.min_net_margin||0.005)*100).toFixed(2)}%–${(Number(cfg.max_net_margin||0.08)*100).toFixed(1)}% · $${Number(cfg.min_stake_per_leg_usd||1).toFixed(0)}–$${Number(cfg.max_stake_per_leg_usd||5).toFixed(0)}/leg`;
   document.getElementById('kpi-fills').textContent = String(an.live_fills_today ?? 0);
-  document.getElementById('kpi-disc').textContent = st.next_discovery_in_sec != null ? `Next discovery: ${st.next_discovery_in_sec}s` : 'Discovery active';
+  const dl = st.discovery_live || {};
+  const ago = dl.last_discovery_age_s != null ? `last ${Math.round(dl.last_discovery_age_s)}s ago · +${dl.new_pairs_last_cycle||0} new` : 'first cycle pending';
+  document.getElementById('kpi-disc').textContent = dl.in_progress
+    ? `Discovering… ${Math.round(dl.running_for_s||0)}s · ${ago}`
+    : (dl.next_discovery_in_s != null ? `Next discovery: ${dl.next_discovery_in_s}s · ${ago}` : 'Discovery starting');
+  const vh = (vp.health) || {};
+  document.getElementById('venue-health').innerHTML = ['Poly','SX','BetDEX','Limitless'].map(v => {
+    const h = vh[v] || {}; const ok = !!h.ok;
+    const err = (h.engine && h.engine.error) || '';
+    return `<span class="vh" title="${esc(err)}"><span class="dot" style="background:${ok?'var(--green)':'var(--amber)'}"></span>${v}${h.live_capable===false?' <span style="font-size:10px;color:var(--muted)">(dry-run)</span>':''}</span>`;
+  }).join('');
+  const pairsObj = vp.pairs || {};
+  document.getElementById('vp-strip').innerHTML = ['Poly↔SX','Poly↔BetDEX','SX↔BetDEX','Poly↔Limitless','SX↔Limitless','BetDEX↔Limitless'].map(k => {
+    const x = pairsObj[k] || {active:0, synced:0};
+    const best = x.best_net_margin_pct != null ? `${x.best_net_margin_pct>=0?'+':''}${Number(x.best_net_margin_pct).toFixed(2)}%` : '--';
+    return `<div class="vp-chip"><b>${esc(k)}</b> <span class="mono">${x.active}</span> <span class="sub">active · ${x.synced} synced · best ${best}</span></div>`;
+  }).join('');
 
   const sportSel = document.getElementById('f-sport');
   const curSport = sportSel.value || 'ALL';
@@ -1423,34 +1734,41 @@ function render(s) {
     sportSel.value = sports.includes(curSport) ? curSport : 'ALL';
   }
 
+  const vpF = document.getElementById('f-vpair').value || 'ALL';
   const q = (document.getElementById('f-search').value || '').trim().toLowerCase();
   const famF = document.getElementById('f-family').value || 'ALL';
   const eligOnly = document.getElementById('f-eligible').checked;
   const lim = Number(document.getElementById('f-limit').value || 25);
   const filtered = markets.filter(m => {
+    if (vpF !== 'ALL' && (m.venue_pair || 'Poly↔SX') !== vpF) return false;
     if (curSport !== 'ALL' && m.sport !== curSport) return false;
     if (famF !== 'ALL' && m.market_family !== famF) return false;
     if (eligOnly && !m.micro_eligible) return false;
-    if (q && !`${m.event_title} ${m.league} ${m.poly_question} ${m.sport}`.toLowerCase().includes(q)) return false;
+    if (q && !`${m.event_title} ${m.league} ${m.poly_question||''} ${m.sport} ${(m.leg_a||{}).selection||''} ${(m.leg_b||{}).selection||''}`.toLowerCase().includes(q)) return false;
     return true;
   });
   const shown = filtered.slice(0, lim);
   document.getElementById('scanner-count').textContent = `Showing ${shown.length} of ${filtered.length} matched markets`;
   document.getElementById('scanner-body').innerHTML = shown.map(m => {
     const [whyTxt, whyCls] = plainWhyNot(m, st, cfg);
-    const hasQ = m.poly_ask > 0 && m.sx_odds > 1;
+    const hasQ = m.has_quotes !== undefined ? !!m.has_quotes : (m.poly_ask > 0 && m.sx_odds > 1);
     const freshTxt = !hasQ ? '--' : (m.is_non_stale ? '<span class="badge b-ok">SYNC</span>' : `<span class="badge b-warn">${Number(m.skew_sec||0).toFixed(1)}s</span>`);
-    const mTxt = hasQ ? `${m.net_margin_pct>=0?'+':''}${Number(m.net_margin_pct).toFixed(2)}%` : '--';
-    return `<tr class="mkt-row" onclick="openChart('${esc(m.match_key)}')">
-      <td><div class="ev-title">${esc(m.event_title)}</div><div class="ev-sub">${esc(m.sport)} · ${esc(m.league||'N/A')} · ${esc(m.market_family)}</div></td>
-      <td><a class="v-link" href="${esc(m.poly_url)}" target="_blank" onclick="event.stopPropagation()">Poly ↗</a><span class="mono">${esc(m.poly_outcome)}${(m.poly_line!=null && /^(over|under)$/i.test((m.poly_outcome||'').trim())) ? ' '+Number(m.poly_line).toFixed(1) : ''} @ ${m.poly_ask>0?m.poly_ask.toFixed(4):'--'}</span></td>
-      <td><a class="v-link" href="${esc(m.sx_url)}" target="_blank" onclick="event.stopPropagation()">SX ↗</a><span class="mono">${esc(m.sx_target_outcome_name)} @ ${m.sx_odds>1?m.sx_odds.toFixed(4):'--'}</span></td>
-      <td class="mono" style="color:${m.net_margin_pct>0?'var(--green)':'var(--muted)'};font-weight:600;">${mTxt}</td>
-      <td class="mono">${m.max_exec_usd>0?'$'+Number(m.max_exec_usd).toFixed(2):'--'}</td>
+    const nm = Number(m.net_margin_pct);
+    const mTxt = (hasQ && m.net_margin_pct !== null && !isNaN(nm)) ? `${nm>=0?'+':''}${nm.toFixed(2)}%` : '--';
+    const isPS = (m.venue_pair || 'Poly↔SX') === 'Poly↔SX';
+    const click = isPS ? `onclick="openChart('${esc(m.match_key)}')"` : '';
+    const maxUsd = Number(m.max_exec_usd || 0);
+    return `<tr class="mkt-row" ${click}>
+      <td><span class="badge ${isPS?'b-ok':'b-muted'}">${esc(m.venue_pair||'Poly↔SX')}</span></td>
+      <td><div class="ev-title">${esc(m.event_title)}</div><div class="ev-sub">${esc(m.sport)} · ${esc(m.league||'N/A')} · ${esc(m.market_family)}${m.period_scope && !/^FULL|^REGULATION/.test(m.period_scope) ? ' · '+esc(m.period_scope) : ''}</div></td>
+      <td>${venueLegCell(m.leg_a, m.poly_url)}</td>
+      <td>${venueLegCell(m.leg_b, m.sx_url)}</td>
+      <td class="mono" style="color:${nm>0?'var(--green)':'var(--muted)'};font-weight:600;">${mTxt}</td>
+      <td class="mono">${maxUsd>0?'$'+maxUsd.toFixed(2):'--'}</td>
       <td>${freshTxt}</td>
       <td><span class="badge ${whyCls}">${esc(whyTxt)}</span></td>
     </tr>`;
-  }).join('') || '<tr><td colspan="7" style="color:var(--muted);text-align:center;padding:24px;">No matching markets</td></tr>';
+  }).join('') || '<tr><td colspan="8" style="color:var(--muted);text-align:center;padding:24px;">No matching markets</td></tr>';
 
   const execs = (s.executions || []).filter(e => e.mode === tradeModeFilter);
   document.getElementById('trades-body').innerHTML = execs.map(e => {
@@ -1520,6 +1838,47 @@ function render(s) {
 }
 
 function renderLast() { if (lastSnap) render(lastSnap); }
+
+const VP_COLORS = {'Poly↔SX':'#60a5fa','Poly↔BetDEX':'#f472b6','SX↔BetDEX':'#fbbf24','Poly↔Limitless':'#34d399','SX↔Limitless':'#a78bfa','BetDEX↔Limitless':'#fb923c'};
+function svgLineChart(lines, opts) {
+  const W = 900, H = 220, L = 46, R = 10, T = 10, B = 24;
+  const pts = lines.flatMap(l => l.points);
+  if (!pts.length) return '<div style="color:var(--muted);font-size:12px;padding:20px;">No samples yet — the recorder writes one point per minute.</div>';
+  const xs = pts.map(p => p[0]); let ys = pts.map(p => p[1]);
+  if (opts.threshold != null) ys = ys.concat([opts.threshold]);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs, x0 + 60);
+  let y0 = Math.min(...ys), y1 = Math.max(...ys); if (y0 === y1) { y0 -= 1; y1 += 1; }
+  const pad = (y1 - y0) * 0.08; y0 -= pad; y1 += pad;
+  const X = t => L + (t - x0) / (x1 - x0) * (W - L - R), Y = v => T + (1 - (v - y0) / (y1 - y0)) * (H - T - B);
+  let g = '';
+  for (let i = 0; i <= 4; i++) { const v = y0 + (y1 - y0) * i / 4; g += `<line x1="${L}" x2="${W-R}" y1="${Y(v)}" y2="${Y(v)}" stroke="#2a2a33"/><text x="${L-4}" y="${Y(v)+3}" fill="#8A8A93" font-size="10" text-anchor="end">${v.toFixed(opts.decimals??0)}${opts.unit||''}</text>`; }
+  for (let i = 0; i <= 4; i++) { const t = x0 + (x1 - x0) * i / 4; const d = new Date(t * 1000); g += `<text x="${X(t)}" y="${H-6}" fill="#8A8A93" font-size="10" text-anchor="middle">${String(d.getUTCHours()).padStart(2,'0')}:${String(d.getUTCMinutes()).padStart(2,'0')}Z</text>`; }
+  if (opts.threshold != null) g += `<line x1="${L}" x2="${W-R}" y1="${Y(opts.threshold)}" y2="${Y(opts.threshold)}" stroke="#ef4444" stroke-dasharray="5,4"/><text x="${W-R}" y="${Y(opts.threshold)-4}" fill="#ef4444" font-size="10" text-anchor="end">+${Number(opts.threshold).toFixed(2)}% threshold</text>`;
+  lines.forEach(l => { if (!l.points.length) return; const d = l.points.map((p, i) => `${i?'L':'M'}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join(''); g += `<path d="${d}" fill="none" stroke="${l.color}" stroke-width="1.8"/>`; });
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" preserveAspectRatio="none" style="display:block;">${g}</svg>`;
+}
+function loadCharts() {
+  const hrs = document.getElementById('ch-hours').value || 24;
+  fetch(`/api/charts?hours=${hrs}`, {credentials: 'same-origin'}).then(r => r.json()).then(d => {
+    const ser = d.series || {};
+    const mLines = Object.keys(VP_COLORS).map(k => ({label: k, color: VP_COLORS[k], points: (ser[k]||[]).filter(p => p[3] !== null).map(p => [p[0], Number(p[3])])}));
+    document.getElementById('ch-margin').innerHTML = svgLineChart(mLines, {threshold: d.threshold_pct, unit: '%', decimals: 1});
+    document.getElementById('ch-margin-legend').innerHTML = mLines.map(l => `<span><i style="background:${l.color}"></i>${esc(l.label)} (${l.points.length})</span>`).join('');
+    const all = ser['ALL'] || [];
+    document.getElementById('ch-health').innerHTML = svgLineChart([
+      {color: '#60a5fa', points: all.map(p => [p[0], Number(p[1])])},
+      {color: '#34d399', points: all.map(p => [p[0], Number(p[2])])},
+    ], {unit: '', decimals: 0});
+    const bd = d.breakdown || {};
+    const maxW = Math.max(1, ...Object.values(bd).map(x => x.windows || 0));
+    document.getElementById('ch-breakdown').innerHTML = `<table><thead><tr><th>Venue pair</th><th>Arb windows (${hrs}h)</th><th>≥ threshold</th><th>Sim fills (all-time)</th><th>Sim P&amp;L</th></tr></thead><tbody>` +
+      Object.keys(VP_COLORS).map(k => { const x = bd[k] || {}; const w = x.windows || 0; const pnl = Number(x.sim_pnl_usd || 0);
+        return `<tr><td><span style="color:${VP_COLORS[k]}">■</span> ${esc(k)}</td><td><div style="display:flex;align-items:center;gap:6px;"><div style="height:8px;width:${Math.round(160*w/maxW)}px;background:${VP_COLORS[k]};border-radius:3px;"></div><span class="mono">${w}</span></div></td><td class="mono">${x.qualifying_windows||0}</td><td class="mono">${x.sim_fills||0}</td><td class="mono" style="color:${pnl>=0?'var(--green)':'var(--red)'}">${pnl>=0?'+':'-'}$${Math.abs(pnl).toFixed(2)}</td></tr>`; }).join('') + '</tbody></table>';
+    const pts = (ser['ALL'] || []).length;
+    document.getElementById('ch-meta').textContent = `${pts} samples · paper bankroll $${Number((d.paper||{}).bankroll_usd||0).toFixed(2)}`;
+  }).catch(() => {});
+}
+setInterval(() => { const pane = document.getElementById('tab-charts'); if (pane && pane.classList.contains('active')) loadCharts(); }, 60000);
 function refreshSnapshot() {
   fetch('/api/snapshot', {credentials: 'same-origin'}).then(r => r.json()).then(render);
 }
@@ -1688,7 +2047,18 @@ def create_dashboard_app(state: DashboardState) -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse, dependencies=[Depends(_require_auth)])
     async def index() -> HTMLResponse:
-        return HTMLResponse(DASHBOARD_HTML)
+        return HTMLResponse(
+            DASHBOARD_HTML.replace("__APP_VERSION__", APP_VERSION),
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0", "X-App-Version": APP_VERSION},
+        )
+
+    @app.get("/api/charts", dependencies=[Depends(_require_auth)])
+    async def api_charts(hours: float = 24.0) -> JSONResponse:
+        return JSONResponse(await asyncio.to_thread(state.charts_payload, hours))
+
+    @app.get("/api/version")
+    async def api_version() -> JSONResponse:
+        return JSONResponse({"version": APP_VERSION})
 
     @app.get("/api/snapshot", dependencies=[Depends(_require_auth)])
     async def api_snapshot(request: Request) -> JSONResponse:

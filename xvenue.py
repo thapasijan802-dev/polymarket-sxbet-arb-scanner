@@ -45,6 +45,10 @@ ALL_VENUE_PAIRS: tuple[tuple[str, str], ...] = (
 )
 PRESTART_PRUNE_SEC = 120.0
 QUOTE_MAX_AGE_SEC = 20.0
+# Per-venue hard budgets: one slow/failing venue can never stall the engine loop or the other venues
+DISCOVERY_VENUE_TIMEOUT_SEC = 90.0
+QUOTE_VENUE_TIMEOUT_SEC = 45.0
+VENUE_LABEL = {"polymarket": "Poly", "sxbet": "SX", "betdex": "BetDEX", "limitless": "Limitless"}
 SIM_FILL_DEDUP_SEC = 2 * 3600.0
 _TIE_POSSIBLE = frozenset({"american_football", "soccer"})
 
@@ -220,7 +224,11 @@ class MultiVenueEngine:
     async def discover(self, now: float | None = None, *, incremental: bool = False) -> None:
         now = now or time.time()
         res = await asyncio.gather(
-            *(ad.fetch_markets(now, incremental=incremental) for ad in self.adapters.values()), return_exceptions=True
+            *(
+                asyncio.wait_for(ad.fetch_markets(now, incremental=incremental), timeout=DISCOVERY_VENUE_TIMEOUT_SEC)
+                for ad in self.adapters.values()
+            ),
+            return_exceptions=True,
         )
         for ad, r in zip(self.adapters.values(), res):
             if isinstance(r, BaseException):
@@ -304,7 +312,11 @@ class MultiVenueEngine:
             need[p.venue_b][p.mkt_b.market_id] = p.mkt_b
         vids = list(need)
         res = await asyncio.gather(
-            *(self.adapters[v].fetch_quotes(list(need[v].values())) for v in vids), return_exceptions=True
+            *(
+                asyncio.wait_for(self.adapters[v].fetch_quotes(list(need[v].values())), timeout=QUOTE_VENUE_TIMEOUT_SEC)
+                for v in vids
+            ),
+            return_exceptions=True,
         )
         for v, r in zip(vids, res):
             if isinstance(r, BaseException):
@@ -396,6 +408,119 @@ class MultiVenueEngine:
                 ev["max_usd_size"], win["start"], now, (now - win["start"]) * 1000.0, win.get("outcome", ""),
             ),
         )
+
+    # ---------- unified scanner rows & per-venue-pair stats ----------
+    def _best_combo(self, p: CrossVenuePair, now: float) -> tuple[VenueQuote, VenueQuote, str, str, dict[str, float]] | None:
+        best = None
+        for sa, sb in p.combos():
+            qa = self.quotes[p.venue_a].get((p.mkt_a.market_id, sa))  # type: ignore[arg-type]
+            qb = self.quotes[p.venue_b].get((p.mkt_b.market_id, sb))  # type: ignore[arg-type]
+            if not qa or not qb:
+                continue
+            ev = evaluate_combo(qa, qb)
+            if best is None or ev["net_margin"] > best[4]["net_margin"]:
+                best = (qa, qb, sa, sb, ev)
+        return best
+
+    @staticmethod
+    def _synced(qa: VenueQuote, qb: VenueQuote, now: float) -> bool:
+        return now - qa.ts <= QUOTE_MAX_AGE_SEC and now - qb.ts <= QUOTE_MAX_AGE_SEC
+
+    def market_rows(self, now: float | None = None) -> list[dict[str, Any]]:
+        """One row per cross-venue pair in the same unified shape as the Poly<->SX scanner rows."""
+        now = now or time.time()
+        rows: list[dict[str, Any]] = []
+        for p in self.pairs.values():
+            label = pair_label(p.venue_a, p.venue_b)
+            best = self._best_combo(p, now)
+            row: dict[str, Any] = {
+                "match_key": f"xv:{p.pair_id}",
+                "venue_pair": label,
+                "event_title": p.mkt_a.title if p.family == "MONEYLINE_2WAY" else f"{p.mkt_a.home_team} vs {p.mkt_a.away_team}",
+                "sport": p.mkt_a.sport,
+                "league": p.mkt_a.league or p.mkt_b.league,
+                "market_family": p.family,
+                "period_scope": p.mkt_a.period_scope,
+                "kickoff_ts": p.mkt_a.kickoff_ts,
+                "dry_run_only": not (
+                    getattr(self.adapters.get(p.venue_a), "supports_live_execution", False)
+                    and getattr(self.adapters.get(p.venue_b), "supports_live_execution", False)
+                ),
+                "micro_eligible": False,
+                "has_quotes": False,
+                "is_non_stale": False,
+                "net_margin_pct": None,
+                "gross_margin_pct": None,
+                "max_exec_usd": 0.0,
+                "leg_a": {"venue": VENUE_LABEL.get(p.venue_a, p.venue_a), "selection": p.mkt_a.side_a, "price": None, "kind": ""},
+                "leg_b": {"venue": VENUE_LABEL.get(p.venue_b, p.venue_b), "selection": p.mkt_b.side_a, "price": None, "kind": ""},
+                "eligible_badge": "WAITING",
+            }
+            if best is not None:
+                qa, qb, sa, sb, ev = best
+                synced = self._synced(qa, qb, now)
+                row.update(
+                    has_quotes=True,
+                    is_non_stale=synced,
+                    skew_sec=round(abs(qa.ts - qb.ts), 1),
+                    net_margin_pct=round(ev["net_margin"] * 100.0, 3),
+                    gross_margin_pct=round(ev["gross_margin"] * 100.0, 3),
+                    max_exec_usd=round(ev["max_usd_size"], 2),
+                    leg_a={
+                        "venue": VENUE_LABEL.get(p.venue_a, p.venue_a),
+                        "selection": p.mkt_a.side_a if sa == "a" else p.mkt_a.side_b,
+                        "price": qa.raw_price,
+                        "kind": qa.price_kind,
+                        "fee_model": qa.fee_model,
+                    },
+                    leg_b={
+                        "venue": VENUE_LABEL.get(p.venue_b, p.venue_b),
+                        "selection": p.mkt_b.side_a if sb == "a" else p.mkt_b.side_b,
+                        "price": qb.raw_price,
+                        "kind": qb.price_kind,
+                        "fee_model": qb.fee_model,
+                    },
+                    eligible_badge=(
+                        "SKEW" if not synced
+                        else ("SUSPECT" if ev["net_margin"] > self.max_net_margin
+                              else ("DRY_RUN_ONLY" if ev["net_margin"] >= self.min_net_margin else "MARGIN"))
+                    ),
+                )
+            rows.append(row)
+        return rows
+
+    def venue_pair_stats(self, now: float | None = None) -> dict[str, dict[str, Any]]:
+        """``{label: {active, synced, best_net_margin_pct}}`` for every engine-owned venue pair."""
+        now = now or time.time()
+        out: dict[str, dict[str, Any]] = {}
+        for va, vb in self._active_venue_pairs():
+            out[pair_label(va, vb)] = {"active": 0, "synced": 0, "best_net_margin_pct": None}
+        for p in self.pairs.values():
+            st = out.setdefault(pair_label(p.venue_a, p.venue_b), {"active": 0, "synced": 0, "best_net_margin_pct": None})
+            st["active"] += 1
+            best = self._best_combo(p, now)
+            if best is None:
+                continue
+            qa, qb, _sa, _sb, ev = best
+            if self._synced(qa, qb, now):
+                st["synced"] += 1
+                pct = ev["net_margin"] * 100.0
+                if st["best_net_margin_pct"] is None or pct > st["best_net_margin_pct"]:
+                    st["best_net_margin_pct"] = round(pct, 3)
+        return out
+
+    def venue_health(self) -> dict[str, dict[str, Any]]:
+        h: dict[str, dict[str, Any]] = {}
+        for vid, ad in self.adapters.items():
+            err = self.cycle_stats["venue_errors"].get(vid, "") or (getattr(ad, "stats", {}) or {}).get("last_error", "")
+            h[VENUE_LABEL.get(vid, vid)] = {
+                "ok": not err and (len(self.markets.get(vid, {})) > 0),
+                "markets": len(self.markets.get(vid, {})),
+                "quotes": len(self.quotes.get(vid, {})),
+                "error": err,
+                "live_capable": bool(getattr(ad, "supports_live_execution", False)),
+            }
+        return h
 
     # ---------- live hard block ----------
     async def submit_live(self, pair: CrossVenuePair, *_args: Any, **_kwargs: Any) -> None:
