@@ -120,6 +120,33 @@ def limitless_cost(price: float, fee_rate: float = LIMITLESS_FALLBACK_FEE_RATE, 
     return price + max(0.0, fee_rate) * price * (1.0 - price)
 
 
+LIMITLESS_LEGACY_FEE_BPS = 300.0  # official SDK signs feeRateBps=300 on non-collateral (legacy) venues: upper bound
+
+
+def limitless_cost_for_module(
+    price: float,
+    fee_module_type: str | None,
+    *,
+    curve_rate: float = LIMITLESS_FALLBACK_FEE_RATE,
+    fee_bps: float | None = None,
+) -> tuple[float, str]:
+    """Return ``(cost_per_$1_payout, fee_model)`` priced from the market's PUBLIC ``venue.feeModuleType``.
+
+    - exact venue ``effectiveFeeBps`` (authenticated ``/orders/estimate-fees``) when available;
+    - ``COLLATERAL`` (USDC fee module, price-curve fee): ``price + curve_rate * price * (1 - price)``;
+    - legacy / missing module: flat ``LIMITLESS_LEGACY_FEE_BPS`` of notional.
+    The curve coefficient and legacy rate are conservative assumptions until the authenticated fee is available;
+    the returned ``fee_model`` label says which one priced the quote. Never 0%.
+    """
+    if not (0.0 < price < 1.0):
+        raise ValueError(f"price must be strictly in (0, 1), got {price}")
+    if fee_bps is not None:
+        return price * (1.0 + max(0.0, fee_bps) / 1e4), "venue_effectiveFeeBps"
+    if str(fee_module_type or "").upper() == "COLLATERAL":
+        return limitless_cost(price, curve_rate), "collateral_curve_assumed"
+    return price * (1.0 + LIMITLESS_LEGACY_FEE_BPS / 1e4), "legacy_flat_300bps_assumed"
+
+
 def sx_maker_level_to_taker(percentage_odds_raw: str | int, maker_size_raw: str | int) -> tuple[float, float] | None:
     """Convert an SX Bet maker-frame orderbook level into taker ``(decimal_odds, max_taker_stake_usd)``.
 

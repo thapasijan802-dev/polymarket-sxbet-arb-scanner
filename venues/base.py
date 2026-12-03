@@ -64,6 +64,7 @@ class VenueQuote:
     price_kind: Literal["prob", "back_decimal", "lay_decimal"]
     max_payout: float
     ts: float
+    fee_model: str = ""
 
     @property
     def max_usd(self) -> float:

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
 import math
+import random
 import time
 from typing import Any
 
@@ -112,9 +113,15 @@ _RETRYABLE_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
     httpx.ReadError,
     httpx.WriteError,
     httpx.ConnectError,
+    httpx.ConnectTimeout,  # NOT a ConnectError subclass: previously never retried (~3 failures/min on EC2)
+    httpx.WriteTimeout,
     httpx.ReadTimeout,
     httpx.PoolTimeout,
 )
+# Client-wide cap on in-flight snapshot GETs across ALL callers (periodic sweep, hot tier, WS resync, multi-venue
+# engine). Per-call semaphores multiplied (16 x callers) and exceeded the keep-alive pool, forcing a fresh TCP+TLS
+# handshake per burst request -> ConnectTimeout. Pool below is sized to this cap so connections are reused.
+SNAPSHOT_GLOBAL_CONCURRENCY = 14
 try:  # h2 may surface ConnectionTerminated raw if a caller injects an HTTP/2 client
     from h2.exceptions import ProtocolError as _H2ProtocolError
 
@@ -148,8 +155,14 @@ class SXBetClient:
             http2=False,
             headers=headers,
             timeout=httpx.Timeout(10.0, connect=5.0),
-            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0),
+            limits=httpx.Limits(
+                max_connections=SNAPSHOT_GLOBAL_CONCURRENCY + 6,
+                max_keepalive_connections=SNAPSHOT_GLOBAL_CONCURRENCY + 6,
+                keepalive_expiry=60.0,
+            ),
         )
+        self._snap_sem = asyncio.Semaphore(SNAPSHOT_GLOBAL_CONCURRENCY)
+        self.snapshot_retries = 0
         self._versions: dict[str, str] = {}
         # Global REST backoff after SX Bet returns 429 (shared by all snapshot callers)
         self.rate_limited_until: float = 0.0
@@ -321,17 +334,19 @@ class SXBetClient:
         resp: httpx.Response | None = None
         for attempt in range(_SNAPSHOT_RETRIES + 1):
             try:
-                resp = await self.http.get(
-                    f"{self.api_url}/orderbook-v3/snapshot/market",
-                    params={"marketHash": market_hash},
-                    headers=self._headers(),
-                )
+                async with self._snap_sem:
+                    resp = await self.http.get(
+                        f"{self.api_url}/orderbook-v3/snapshot/market",
+                        params={"marketHash": market_hash},
+                        headers=self._headers(),
+                    )
                 break
             except _RETRYABLE_TRANSPORT_ERRORS:
-                # Idempotent GET: dropped/reset connection (incl. h2 ConnectionTerminated) -> fresh connection retry.
+                # Idempotent GET: dropped/reset connection or connect timeout -> jittered retry on a fresh connection.
                 if attempt >= _SNAPSHOT_RETRIES:
                     raise
-                await asyncio.sleep(0.05 * (attempt + 1))
+                self.snapshot_retries += 1
+                await asyncio.sleep(0.05 * (attempt + 1) + random.uniform(0.0, 0.1))
         assert resp is not None
         if resp.status_code == 429:
             self.rate_limit_hits += 1

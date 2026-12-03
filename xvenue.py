@@ -377,7 +377,8 @@ class MultiVenueEngine:
                 now, "DRY_RUN", p.pair_id, p.venue_a, p.venue_b, p.mkt_a.sport, p.family, p.mkt_a.title,
                 self._leg_desc(p.mkt_a, win["sa"], qa), self._leg_desc(p.mkt_b, win["sb"], qb), qa.raw_price, qb.raw_price,
                 qa.cost, qb.cost, ev["gross_margin"], ev["net_margin"], ev["max_usd_size"], stake,
-                stake * ev["net_margin"] / max(ev["eff_cost"], 1e-9), "simulated equal-payout fill",
+                stake * ev["net_margin"] / max(ev["eff_cost"], 1e-9),
+                "simulated equal-payout fill" + "".join(f" | fee_model[{q.venue_id}]={q.fee_model}" for q in (qa, qb) if q.fee_model),
             ),
         )
 
@@ -404,6 +405,12 @@ class MultiVenueEngine:
 
     # ---------- loop ----------
     async def run(self, stop_event: asyncio.Event) -> None:
+        try:
+            await self._run_loop(stop_event)
+        finally:
+            await asyncio.gather(*(a.close() for a in self.adapters.values()), return_exceptions=True)
+
+    async def _run_loop(self, stop_event: asyncio.Event) -> None:
         # Let the live Poly<->SX scanner finish its startup resync burst first (fd / socket peak)
         if self.startup_delay_sec > 0:
             try:
@@ -431,7 +438,6 @@ class MultiVenueEngine:
                 await asyncio.wait_for(stop_event.wait(), timeout=self.quote_interval_sec)
             except asyncio.TimeoutError:
                 pass
-        await asyncio.gather(*(a.close() for a in self.adapters.values()), return_exceptions=True)
 
     # ---------- reporting ----------
     def summary(self) -> dict[str, Any]:
@@ -458,7 +464,7 @@ class MultiVenueEngine:
                     "quotes": len(self.quotes.get(v, {})),
                     "live_capable": bool(getattr(self.adapters[v], "supports_live_execution", False)),
                     "error": self.cycle_stats["venue_errors"].get(v, ""),
-                    **{k: val for k, val in (getattr(self.adapters[v], "stats", {}) or {}).items() if k in {"enabled", "fee_source", "last_error"}},
+                    **{k: val for k, val in (getattr(self.adapters[v], "stats", {}) or {}).items() if k in {"enabled", "fee_source", "last_error", "fee_models", "fee_error"}},
                 }
                 for v in self.adapters
             },

@@ -19,6 +19,31 @@ from venues.sxbet import SXBetClient
 _FULL_SCOPES = frozenset({"FULL_MATCH", "FULL_INCL_OT", "REGULATION", "FULL_REGULATION"})
 
 
+async def _run_until_stopped(coros: list, stop_event: asyncio.Event, *, grace_sec: float = 15.0) -> None:
+    """Run worker coroutines; once ``stop_event`` is set give them ``grace_sec`` to exit, then cancel stragglers.
+
+    Workers blocked in non-cancel-aware awaits (an in-flight Gemini batch sleeping on 429/503 backoff, a long
+    discovery sweep) used to keep the process alive past systemd's 90s stop timeout -> SIGKILL, skipping
+    ``flush_open_arbs`` / client shutdown. Real worker exceptions still propagate.
+    """
+    tasks = [asyncio.ensure_future(c) for c in coros]
+
+    async def _reaper() -> None:
+        await stop_event.wait()
+        _done, pending = await asyncio.wait(tasks, timeout=grace_sec)
+        for t in pending:
+            t.cancel()
+
+    reaper = asyncio.ensure_future(_reaper())
+    try:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        reaper.cancel()
+    for r in results:
+        if isinstance(r, BaseException) and not isinstance(r, asyncio.CancelledError):
+            raise r
+
+
 def poly_sx_pair_counts(pairs: dict) -> dict[tuple[str, str], dict[str, int]]:
     """Poly<->SX active pair counts by market family (+ SUBPERIOD) from the live-capable scanner."""
     counts: dict[str, int] = {"total": 0}
@@ -307,7 +332,7 @@ async def run_engine(
                 logger.warning("Multi-venue engine disabled (init failed): %s", exc)
         if enable_dashboard:
             tasks.append(_dashboard_loop(settings, scanner, executor, stop_event, matcher=matcher, xvenue=xv_engine))
-        await asyncio.gather(*tasks)
+        await _run_until_stopped(tasks, stop_event, grace_sec=15.0)
     finally:
         scanner.flush_open_arbs()
         await asyncio.gather(executor.close(), poly_client.close(), sx_client.close(), return_exceptions=True)

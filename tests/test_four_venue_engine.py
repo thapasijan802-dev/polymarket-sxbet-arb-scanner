@@ -449,3 +449,145 @@ def test_limitless_fee_lookup_failure_falls_back_and_backs_off() -> None:
     assert calls["n"] == 1 and ad.stats["fee_source"] == "fallback_curve" and ad.stats["fee_error"] == "HTTP 401"
     assert ad.taker_fee_fn(0.5) > 0.5  # still never 0% fee
     asyncio.run(ad.http.aclose())
+
+
+# ---------------------------------------------------------------- pre-soak checks: SX pacing, shutdown, Limitless fees
+
+
+def test_sx_global_concurrency_cap_across_callers_and_connect_timeout_retry() -> None:
+    from venues.sxbet import SNAPSHOT_GLOBAL_CONCURRENCY, SXBetClient
+
+    state = {"live": 0, "peak": 0, "calls": 0}
+    body = {"data": {"version": "1", "outcomeOne": [], "outcomeTwo": []}}
+
+    async def _run() -> SXBetClient:
+        class _T(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                state["calls"] += 1
+                if state["calls"] % 25 == 0:  # sprinkle ConnectTimeouts: must be retried, not dropped
+                    raise httpx.ConnectTimeout("connect timed out", request=request)
+                state["live"] += 1
+                state["peak"] = max(state["peak"], state["live"])
+                await asyncio.sleep(0.01)
+                state["live"] -= 1
+                return httpx.Response(200, json=body)
+
+        c = SXBetClient(api_key="k", http_client=httpx.AsyncClient(transport=_T()))
+        c._snap_sem = asyncio.Semaphore(SNAPSHOT_GLOBAL_CONCURRENCY)
+        # three independent callers (periodic sweep, hot tier, multi-venue engine), each asking for 16-way concurrency
+        outs = await asyncio.gather(*(c.fetch_orderbooks_snapshots([f"0x{n}{i}" for i in range(80)], concurrency=16) for n in range(3)))
+        assert all(len(o) == 80 for o in outs)  # nothing lost to the injected ConnectTimeouts
+        await c.http.aclose()
+        return c
+
+    c = asyncio.run(_run())
+    assert state["peak"] <= SNAPSHOT_GLOBAL_CONCURRENCY < 3 * 16
+    assert c.snapshot_retries >= 1
+
+
+def test_sx_default_pool_sized_for_connection_reuse() -> None:
+    from venues.sxbet import SNAPSHOT_GLOBAL_CONCURRENCY, SXBetClient
+
+    async def _run() -> None:
+        client = SXBetClient(api_key="k")
+        pool = client.http._transport._pool
+        assert pool._http2 is False
+        assert pool._max_keepalive_connections >= SNAPSHOT_GLOBAL_CONCURRENCY  # every in-flight conn can be kept alive
+        assert pool._keepalive_expiry == pytest.approx(60.0)
+        await client.close()
+
+    asyncio.run(_run())
+
+
+def test_sx_adapter_ttl_cache_does_not_refetch_fresh_books() -> None:
+    from venues.poly_sx_adapters import SXBetAdapter
+
+    class _C:
+        def __init__(self) -> None:
+            self.n = 0
+
+        async def fetch_orderbooks_snapshots(self, hashes: list[str], *, concurrency: int = 16) -> dict:
+            self.n += len(hashes)
+            return {h: ((1.9, 50.0), (2.1, 40.0)) for h in hashes}
+
+    cli = _C()
+    ad = SXBetAdapter(cli, lambda: None)
+    mk = [_cvm("sxbet", f"h{i}", "MONEYLINE_2WAY", "A", "B") for i in range(5)]
+    q1 = asyncio.run(ad.fetch_quotes(mk))
+    q2 = asyncio.run(ad.fetch_quotes(mk))
+    assert cli.n == 5 and len(q1) == len(q2) == 10  # second pass served from the 25s cache
+
+
+def test_run_until_stopped_cancels_stragglers_and_propagates_errors() -> None:
+    from main import _run_until_stopped
+
+    async def _scenario() -> list[str]:
+        stop = asyncio.Event()
+        log: list[str] = []
+
+        async def quick() -> None:
+            await stop.wait()
+            log.append("quick-exit")
+
+        async def stuck() -> None:  # e.g. a Gemini batch sleeping through backoff, ignoring stop_event
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                log.append("stuck-cancelled")
+                raise
+
+        asyncio.get_running_loop().call_later(0.05, stop.set)
+        t0 = time.time()
+        await _run_until_stopped([quick(), stuck()], stop, grace_sec=0.2)
+        log.append("ok" if time.time() - t0 < 2.0 else "too-slow")
+        return log
+
+    assert asyncio.run(_scenario()) == ["quick-exit", "stuck-cancelled", "ok"]
+
+    async def _boom() -> None:
+        raise ValueError("worker failed")
+
+    with pytest.raises(ValueError):
+        asyncio.run(_run_until_stopped([_boom()], asyncio.Event(), grace_sec=0.1))
+
+
+def test_limitless_tottenham_1x2_net_margin_reconciles_exactly() -> None:
+    """Poly YES 0.55 / Limitless YES 0.566 are SAME-side asks (sum 1.116 is not a hedge). Real hedges:
+    Poly NO 0.46 + Limitless YES 0.566, or Poly YES 0.55 + Limitless NO (1 - bid 0.524 = 0.476)."""
+    from math_engine import compute_poly_effective_cost
+
+    poly_no = compute_poly_effective_cost(0.46, 0.05)[1]
+    lim_yes, model = __import__("math_engine").limitless_cost_for_module(0.566, "COLLATERAL")
+    assert model == "collateral_curve_assumed"
+    assert (1.0 - (0.46 + 0.566)) == pytest.approx(-0.026)  # gross -2.6%
+    assert (1.0 - (poly_no + lim_yes)) * 100 == pytest.approx(-5.68, abs=0.01)  # net matches the audit output
+    poly_yes = compute_poly_effective_cost(0.55, 0.05)[1]
+    lim_no = __import__("math_engine").limitless_cost_for_module(0.476, "COLLATERAL")[0]
+    assert (1.0 - (poly_yes + lim_no)) * 100 == pytest.approx(-5.71, abs=0.01)
+
+
+def test_limitless_fee_model_follows_public_fee_module_type() -> None:
+    from math_engine import limitless_cost_for_module
+
+    c_col, m_col = limitless_cost_for_module(0.5, "COLLATERAL")
+    c_leg, m_leg = limitless_cost_for_module(0.5, None)
+    c_bps, m_bps = limitless_cost_for_module(0.5, None, fee_bps=100)
+    assert (m_col, m_leg, m_bps) == ("collateral_curve_assumed", "legacy_flat_300bps_assumed", "venue_effectiveFeeBps")
+    assert c_col == pytest.approx(0.5 + 0.075 * 0.25) and c_leg == pytest.approx(0.5 * 1.03) and c_bps == pytest.approx(0.505)
+    assert min(c_col, c_leg, c_bps) > 0.5  # never a 0% fee
+
+    ad = LimitlessAdapter(http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500))))
+    ko = int(time.time()) + 7200
+    mk = lambda module: {  # noqa: E731
+        "slug": "s", "title": "A vs. B", "marketType": "single", "tokens": {"yes": "Y", "no": "N"},
+        "venue": {"feeModuleType": module},
+        "properties": [{"propertyKeySlug": "domain", "value": ["sport"]}, {"propertyKeySlug": "sport-type", "value": ["basketball"]}],
+        "metadata": f"{{'awayTeam': 'B', 'homeTeam': 'A', 'nbaMoneyline': True, 'outcomeLabels': {{'0': 'A', '1': 'B'}}, 'startMatchTimestampInUTC': {ko}}}",
+    }
+    [cm_col] = ad.parse_market(mk("COLLATERAL"), time.time())
+    [cm_leg] = ad.parse_market(mk(None), time.time())
+    assert cm_col.raw["fee_module_type"] == "COLLATERAL" and cm_leg.raw["fee_module_type"] is None
+    q_col = ad._mk_quote(cm_col, "a", 0.5, 10.0, None, time.time())
+    q_leg = ad._mk_quote(cm_leg, "a", 0.5, 10.0, None, time.time())
+    assert (q_col.fee_model, q_leg.fee_model) == ("collateral_curve_assumed", "legacy_flat_300bps_assumed")
+    asyncio.run(ad.http.aclose())

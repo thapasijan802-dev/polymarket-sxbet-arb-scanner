@@ -407,9 +407,12 @@ def test_sx_default_client_uses_http11_bounded_pool() -> None:
         client = SXBetClient(api_key="k")
         pool = client.http._transport._pool
         assert pool._http2 is False
-        assert pool._max_connections == 32
-        assert pool._max_keepalive_connections == 16
-        assert pool._keepalive_expiry == pytest.approx(30.0)
+        from venues.sxbet import SNAPSHOT_GLOBAL_CONCURRENCY
+
+        # Pool sized to the client-wide snapshot cap so every in-flight connection is kept alive and reused
+        assert pool._max_connections == SNAPSHOT_GLOBAL_CONCURRENCY + 6
+        assert pool._max_keepalive_connections == SNAPSHOT_GLOBAL_CONCURRENCY + 6
+        assert pool._keepalive_expiry == pytest.approx(60.0)
         await client.close()
 
     asyncio.run(_run())

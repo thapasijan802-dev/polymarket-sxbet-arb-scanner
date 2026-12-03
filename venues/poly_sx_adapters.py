@@ -22,6 +22,7 @@ from matcher import (
 from math_engine import compute_poly_effective_cost, compute_sx_effective_cost
 from venues.base import CanonicalVenueMarket, QuoteMap, VenueAdapter, VenueQuote
 
+SNAPSHOT_TTL_SEC = 25.0
 CatalogFn = Callable[[], tuple[float, list[Any], list[Any]] | None]
 
 # Polymarket resolves a tied 2-way game 50-50; SX Bet voids (NO_CONTEST refund)
@@ -120,6 +121,7 @@ class SXBetAdapter(VenueAdapter):
         self.client = sx_client
         self.catalog_fn = catalog_fn
         self.win_fee = win_fee
+        self._snap_cache: dict[str, tuple[float, Any, Any]] = {}
         self.stats: dict[str, Any] = {"markets": 0, "quotes": 0, "errors": 0}
 
     def taker_fee_fn(self, raw_price: float, *, price_kind: str = "back_decimal") -> float:
@@ -162,8 +164,19 @@ class SXBetAdapter(VenueAdapter):
         hashes = [cm.market_id for cm in markets]
         if not hashes:
             return {}
-        snaps = await self.client.fetch_orderbooks_snapshots(hashes, concurrency=4)
         now = time.time()
+        # TTL cache: never re-fetch a book fresher than SNAPSHOT_TTL_SEC (the live scanner already hammers the
+        # same REST endpoint; this engine must not double the load). Fetches also share the client-wide cap.
+        stale = [h for h in hashes if now - self._snap_cache.get(h, (0.0, None, None))[0] > SNAPSHOT_TTL_SEC]
+        if stale:
+            fresh = await self.client.fetch_orderbooks_snapshots(stale, concurrency=4)
+            now = time.time()
+            for h, (a, b) in fresh.items():
+                self._snap_cache[h] = (now, a, b)
+        live = set(hashes)
+        for h in [k for k in self._snap_cache if k not in live]:
+            del self._snap_cache[h]
+        snaps = {h: (v[1], v[2]) for h, v in self._snap_cache.items() if now - v[0] <= 2 * SNAPSHOT_TTL_SEC}
         out: QuoteMap = {}
         for cm in markets:
             s1, s2 = snaps.get(cm.market_id, (None, None))

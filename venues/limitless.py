@@ -28,7 +28,7 @@ from typing import Any
 import httpx
 import orjson
 
-from math_engine import LIMITLESS_FALLBACK_FEE_RATE, limitless_cost
+from math_engine import LIMITLESS_FALLBACK_FEE_RATE, limitless_cost, limitless_cost_for_module
 from venues.base import CanonicalVenueMarket, QuoteMap, VenueAdapter, VenueQuote
 
 logger = logging.getLogger(__name__)
@@ -141,8 +141,15 @@ class LimitlessAdapter(VenueAdapter):
         self.stats: dict[str, Any] = {"markets": 0, "quotes": 0, "errors": 0, "fee_source": "fallback_curve"}
 
     # ---------- fees ----------
-    def taker_fee_fn(self, raw_price: float, *, price_kind: str = "prob", fee_bps: float | None = None) -> float:
-        return limitless_cost(raw_price, self.fee_rate, fee_bps=fee_bps)
+    def taker_fee_fn(
+        self,
+        raw_price: float,
+        *,
+        price_kind: str = "prob",
+        fee_bps: float | None = None,
+        fee_module_type: str | None = "COLLATERAL",
+    ) -> float:
+        return limitless_cost_for_module(raw_price, fee_module_type, curve_rate=self.fee_rate, fee_bps=fee_bps)[0]
 
     def _hmac_headers(self, method: str, path_with_query: str, body: str = "", *, decode_secret: bool = True) -> dict[str, str]:
         """``lmts-*`` HMAC headers: sign ts, METHOD, path?query and body joined by newlines, with the base64-decoded secret."""
@@ -264,7 +271,8 @@ class LimitlessAdapter(VenueAdapter):
                     tie_rule="HALF" if sport in _TIE_POSSIBLE else "NA",
                     title=title,
                     quote_keys={"slug": str(m.get("slug"))},
-                    raw={"yes_token": m["tokens"].get("yes"), "no_token": m["tokens"].get("no")},
+                    raw={"yes_token": m["tokens"].get("yes"), "no_token": m["tokens"].get("no"),
+                         "fee_module_type": (m.get("venue") or {}).get("feeModuleType")},
                 )
             )
         elif mtype == "group" and str(md.get("marketType") or "") == "match_winner" and sport == "soccer":
@@ -293,7 +301,8 @@ class LimitlessAdapter(VenueAdapter):
                         subject=subject,
                         title=f"{title} | {leg}",
                         quote_keys={"slug": str(sm.get("slug"))},
-                        raw={"yes_token": sm["tokens"].get("yes"), "no_token": sm["tokens"].get("no")},
+                        raw={"yes_token": sm["tokens"].get("yes"), "no_token": sm["tokens"].get("no"),
+                             "fee_module_type": (sm.get("venue") or m.get("venue") or {}).get("feeModuleType")},
                     )
                 )
         return out
@@ -318,6 +327,14 @@ class LimitlessAdapter(VenueAdapter):
         return out
 
     # ---------- quotes ----------
+    def _mk_quote(self, cm: CanonicalVenueMarket, side: str, px: float, shares: float, fee_bps: float | None, now: float) -> VenueQuote:
+        cost, model = limitless_cost_for_module(
+            px, cm.raw.get("fee_module_type"), curve_rate=self.fee_rate, fee_bps=fee_bps
+        )
+        self.stats.setdefault("fee_models", {})
+        self.stats["fee_models"][model] = self.stats["fee_models"].get(model, 0) + 1
+        return VenueQuote(self.venue_id, cm.market_id, side, cost, px, "prob", shares, now, model)  # type: ignore[arg-type]
+
     async def _quote_one(self, cm: CanonicalVenueMarket, now: float) -> list[VenueQuote]:
         slug = cm.quote_keys.get("slug", cm.market_id)
         async with self._sem:
@@ -329,14 +346,14 @@ class LimitlessAdapter(VenueAdapter):
         if ask is not None:
             fee_bps = await self._venue_fee_bps(slug, ask[0])
             quotes.append(
-                VenueQuote(self.venue_id, cm.market_id, "a", self.taker_fee_fn(ask[0], fee_bps=fee_bps), ask[0], "prob", ask[1], now)
+                self._mk_quote(cm, "a", ask[0], ask[1], fee_bps, now)
             )
         if bid is not None and bid[0] < 1.0:
             no_px = round(1.0 - bid[0], 6)
             if 0.0 < no_px < 1.0:
                 fee_bps = await self._venue_fee_bps(slug, no_px)
                 quotes.append(
-                    VenueQuote(self.venue_id, cm.market_id, "b", self.taker_fee_fn(no_px, fee_bps=fee_bps), no_px, "prob", bid[1], now)
+                    self._mk_quote(cm, "b", no_px, bid[1], fee_bps, now)
                 )
         return quotes
 
