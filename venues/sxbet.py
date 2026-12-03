@@ -106,6 +106,22 @@ def extract_sx_taker_best_sides(book_payload: dict[str, Any]) -> tuple[tuple[flo
     return taker_side_1, taker_side_2
 
 
+_SNAPSHOT_RETRIES = 2
+_RETRYABLE_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.ConnectError,
+    httpx.ReadTimeout,
+    httpx.PoolTimeout,
+)
+try:  # h2 may surface ConnectionTerminated raw if a caller injects an HTTP/2 client
+    from h2.exceptions import ProtocolError as _H2ProtocolError
+
+    _RETRYABLE_TRANSPORT_ERRORS += (_H2ProtocolError,)
+except ImportError:  # pragma: no cover
+    pass
+
 # (market_hash, sx_side, taker_decimal_odds, taker_size_usd, now_ts)
 SXTickCallback = Callable[[str, int, float, float, float], None]
 SXResyncCallback = Callable[[list[str]], Awaitable[None]]
@@ -126,11 +142,13 @@ class SXBetClient:
         self.api_key = api_key
         self._owns_client = http_client is None
         headers = {"x-sx-api-key": api_key} if api_key else {}
+        # HTTP/1.1 on purpose: SX Bet sends HTTP/2 GOAWAY (last_stream_id=19999) after ~10k streams per
+        # connection, which killed every in-flight snapshot multiplexed on it (ConnectionTerminated bursts).
         self.http = http_client or httpx.AsyncClient(
-            http2=True,
+            http2=False,
             headers=headers,
             timeout=httpx.Timeout(10.0, connect=5.0),
-            limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0),
         )
         self._versions: dict[str, str] = {}
         # Global REST backoff after SX Bet returns 429 (shared by all snapshot callers)
@@ -300,11 +318,21 @@ class SXBetClient:
         """Fetch raw maker-frame orderbook snapshot for one marketHash via ``/orderbook-v3/snapshot/market``."""
         if time.time() < self.rate_limited_until:
             raise RuntimeError("SX Bet REST backoff active (429)")
-        resp = await self.http.get(
-            f"{self.api_url}/orderbook-v3/snapshot/market",
-            params={"marketHash": market_hash},
-            headers=self._headers(),
-        )
+        resp: httpx.Response | None = None
+        for attempt in range(_SNAPSHOT_RETRIES + 1):
+            try:
+                resp = await self.http.get(
+                    f"{self.api_url}/orderbook-v3/snapshot/market",
+                    params={"marketHash": market_hash},
+                    headers=self._headers(),
+                )
+                break
+            except _RETRYABLE_TRANSPORT_ERRORS:
+                # Idempotent GET: dropped/reset connection (incl. h2 ConnectionTerminated) -> fresh connection retry.
+                if attempt >= _SNAPSHOT_RETRIES:
+                    raise
+                await asyncio.sleep(0.05 * (attempt + 1))
+        assert resp is not None
         if resp.status_code == 429:
             self.rate_limit_hits += 1
             retry_after = resp.headers.get("retry-after")
@@ -348,7 +376,7 @@ class SXBetClient:
                     results[mh] = (s1, s2)
                 except Exception as exc:
                     if "429" not in str(exc):
-                        logger.warning("SX Bet snapshot failed for %s: %s", mh, exc)
+                        logger.warning("SX Bet snapshot failed for %s: %s: %s", mh, type(exc).__name__, exc)
 
         await asyncio.gather(*(_one(mh) for mh in unique_hashes))
         return results

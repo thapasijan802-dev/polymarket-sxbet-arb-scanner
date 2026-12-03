@@ -358,3 +358,58 @@ def test_sx_429_triggers_global_rest_backoff() -> None:
         await client.http.aclose()
 
     asyncio.run(_run())
+
+
+def test_sx_snapshot_retries_on_connection_terminated() -> None:
+    from venues.sxbet import SXBetClient
+
+    calls = {"n": 0}
+    book = {"data": {"version": "7", "outcomeOne": [], "outcomeTwo": []}}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise httpx.RemoteProtocolError("<ConnectionTerminated error_code:0, last_stream_id:19999>", request=req)
+        return httpx.Response(200, json=book)
+
+    async def _run() -> None:
+        client = SXBetClient(api_key="k", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        out = await client.fetch_orderbooks_snapshots(["0xabc"], concurrency=1)
+        assert "0xabc" in out
+        assert calls["n"] == 2
+        await client.http.aclose()
+
+    asyncio.run(_run())
+
+
+def test_sx_snapshot_gives_up_after_bounded_retries() -> None:
+    from venues import sxbet
+
+    calls = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        raise httpx.RemoteProtocolError("terminated", request=req)
+
+    async def _run() -> None:
+        client = sxbet.SXBetClient(api_key="k", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        assert await client.fetch_orderbooks_snapshots(["0xabc"], concurrency=1) == {}
+        assert calls["n"] == sxbet._SNAPSHOT_RETRIES + 1
+        await client.http.aclose()
+
+    asyncio.run(_run())
+
+
+def test_sx_default_client_uses_http11_bounded_pool() -> None:
+    from venues.sxbet import SXBetClient
+
+    async def _run() -> None:
+        client = SXBetClient(api_key="k")
+        pool = client.http._transport._pool
+        assert pool._http2 is False
+        assert pool._max_connections == 32
+        assert pool._max_keepalive_connections == 16
+        assert pool._keepalive_expiry == pytest.approx(30.0)
+        await client.close()
+
+    asyncio.run(_run())
