@@ -270,7 +270,14 @@ class ArbScanner:
         if not market_hashes:
             self._venue_ready["sxbet"] = True
             return
-        snapshots = await self.sx_client.fetch_orderbooks_snapshots(market_hashes)
+        # Chunked: each chunk is applied as soon as it lands, so a sweep cut off by its time budget keeps every
+        # quote it already fetched (previously a timeout discarded the whole 2.8k-hash sweep).
+        chunk = 200
+        for i in range(0, len(market_hashes), chunk):
+            await self._apply_sx_snapshots(await self.sx_client.fetch_orderbooks_snapshots(market_hashes[i : i + chunk]))
+        self._venue_ready["sxbet"] = True
+
+    async def _apply_sx_snapshots(self, snapshots: dict) -> None:
         now_ts = time.time()
         for mh, (side1, side2) in snapshots.items():
             if side1 is not None:
@@ -287,7 +294,6 @@ class ArbScanner:
                         entry["sx_odds"] = side2[0]
                         entry["sx_size"] = side2[1]
                         entry["sx_ts"] = now_ts
-        self._venue_ready["sxbet"] = True
         for idx, mh in enumerate(snapshots):
             for side in (1, 2):
                 for mk in self._sx_index.get((mh, side), ()):
@@ -1055,7 +1061,7 @@ class ArbScanner:
                 continue
             try:
                 t_sync = time.perf_counter()
-                budget = max(120.0, 4.0 * float(interval_sec))
+                budget = max(180.0, 6.0 * float(interval_sec))
                 jobs: dict[str, Any] = {}
                 if market_hashes and self._venue_ready.get("sxbet"):
                     jobs["sxbet"] = self.resync_sxbet(market_hashes)

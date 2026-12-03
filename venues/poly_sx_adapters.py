@@ -177,6 +177,7 @@ class SXBetAdapter(VenueAdapter):
         for h in [k for k in self._snap_cache if k not in live]:
             del self._snap_cache[h]
         snaps = {h: (v[1], v[2]) for h, v in self._snap_cache.items() if now - v[0] <= 2 * SNAPSHOT_TTL_SEC}
+        fetched_at = {h: v[0] for h, v in self._snap_cache.items()}
         out: QuoteMap = {}
         for cm in markets:
             s1, s2 = snaps.get(cm.market_id, (None, None))
@@ -184,7 +185,8 @@ class SXBetAdapter(VenueAdapter):
                 if not best or best[0] <= 1.0 or best[1] <= 0:
                     continue
                 out[(cm.market_id, side)] = VenueQuote(
-                    self.venue_id, cm.market_id, side, self.taker_fee_fn(best[0]), best[0], "back_decimal", best[1] * best[0], now  # type: ignore[arg-type]
+                    self.venue_id, cm.market_id, side, self.taker_fee_fn(best[0]), best[0], "back_decimal", best[1] * best[0],
+                    fetched_at.get(cm.market_id, now),  # type: ignore[arg-type]
                 )
         self.stats["quotes"] = len(out)
         return out

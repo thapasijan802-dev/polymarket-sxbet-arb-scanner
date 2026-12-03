@@ -654,6 +654,20 @@ class DashboardState:
         return ds
 
     def build_snapshot(self) -> dict[str, Any]:
+        """Shared snapshot: rebuilt at most once per second no matter how many WS clients / tabs are connected."""
+        now = time.time()
+        cached = getattr(self, "_snap_cache", None)
+        if cached is not None and now - cached[0] < 1.0:
+            snap = dict(cached[1])
+            snap["status"] = dict(snap["status"])  # callers mutate status (pin_unlocked)
+            return snap
+        snap = self._build_snapshot_uncached()
+        self._snap_cache = (now, snap)
+        out = dict(snap)
+        out["status"] = dict(snap["status"])
+        return out
+
+    def _build_snapshot_uncached(self) -> dict[str, Any]:
         """Return complete dashboard JSON snapshot without blocking the scanner."""
         geo_blocked = self.executor.geoblock_info.get("blocked")
         if geo_blocked is True:

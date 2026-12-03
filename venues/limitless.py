@@ -339,6 +339,7 @@ class LimitlessAdapter(VenueAdapter):
         slug = cm.quote_keys.get("slug", cm.market_id)
         async with self._sem:
             book = await self._get_json(f"/markets/{slug}/orderbook")
+        now = time.time()  # honest per-book timestamp (not the start of a 30s batch)
         if not isinstance(book, dict):
             return []
         ask, bid = limitless_book_best(book)

@@ -269,3 +269,52 @@ def test_discovery_running_state_never_shows_zero_countdown(tmp_path: Path) -> N
     state = DashboardState(settings, scanner, executor, matcher=_M())
     dl = state.discovery_live(time.time())
     assert dl["in_progress"] is True and dl["next_discovery_in_s"] is None and 36 <= dl["running_for_s"] <= 39
+
+
+def test_sx_sweep_cut_off_by_budget_keeps_already_fetched_chunks(tmp_path: Path) -> None:
+    _settings, scanner, _ex = _scanner(tmp_path)
+    calls = {"n": 0}
+
+    async def fake_fetch(hashes: list, **_kw: object) -> dict:
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            await asyncio.sleep(30)  # second chunk hangs -> budget cuts the sweep
+        return {h: ((2.0, 10.0), (2.0, 10.0)) for h in hashes}
+
+    applied: list[int] = []
+
+    async def spy_apply(snaps: dict) -> None:
+        applied.append(len(snaps))
+
+    scanner.sx_client.fetch_orderbooks_snapshots = fake_fetch  # type: ignore[method-assign]
+    scanner._apply_sx_snapshots = spy_apply  # type: ignore[method-assign]
+    out = asyncio.run(scanner._run_venue_jobs({"sxbet": scanner.resync_sxbet([f"0x{i}" for i in range(450)])}, budget_sec=0.3))
+    assert out["sxbet"] == "timeout"
+    assert applied == [200]  # the first 200-hash chunk landed and was kept despite the cut-off
+
+
+def test_engine_sync_uses_honest_timestamps_and_skew(tmp_path: Path) -> None:
+    eng = MultiVenueEngine([], tmp_path / "x.db", sync_max_age_sec=90.0, sync_max_skew_sec=60.0)
+    now = time.time()
+    q = lambda ts: VenueQuote("v", "m", "a", 0.5, 0.5, "prob", 10.0, ts)  # noqa: E731
+    assert eng._synced(q(now - 30), q(now - 5), now) is True
+    assert eng._synced(q(now - 95), q(now - 5), now) is False  # too old
+    assert eng._synced(q(now - 80), q(now - 5), now) is False  # legs 75s apart > 60s skew
+
+
+def test_snapshot_is_built_once_per_second_for_all_clients(tmp_path: Path) -> None:
+    settings, scanner, executor = _scanner(tmp_path)
+    state = DashboardState(settings, scanner, executor)
+    state._last_balance_refresh = time.time()
+    n = {"builds": 0}
+    real = state._build_snapshot_uncached
+
+    def counting() -> dict:
+        n["builds"] += 1
+        return real()
+
+    state._build_snapshot_uncached = counting  # type: ignore[method-assign]
+    a = state.build_snapshot()
+    b = state.build_snapshot()
+    a["status"]["pin_unlocked"] = True  # per-client mutation must not leak into the shared copy
+    assert n["builds"] == 1 and "pin_unlocked" not in b["status"]

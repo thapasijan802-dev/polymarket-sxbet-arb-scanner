@@ -151,8 +151,14 @@ class MultiVenueEngine:
         quote_interval_sec: float = 10.0,
         dry_run: bool = True,
         startup_delay_sec: float = 0.0,
+        sync_max_age_sec: float = 90.0,
+        sync_max_skew_sec: float = 60.0,
     ) -> None:
         self.startup_delay_sec = startup_delay_sec
+        # Same definition as the Poly<->SX scanner: both legs <= heartbeat age and leg timestamps <= skew apart
+        self.sync_max_age_sec = sync_max_age_sec
+        self.sync_max_skew_sec = sync_max_skew_sec
+        self._rows_cache: tuple[float, list[dict[str, Any]], dict[str, dict[str, Any]]] | None = None
         self.adapters = {a.venue_id: a for a in adapters}
         self.db_path = str(db_path)
         self.min_net_margin = min_net_margin
@@ -332,7 +338,7 @@ class MultiVenueEngine:
             for sa, sb in p.combos():
                 qa = self.quotes[p.venue_a].get((p.mkt_a.market_id, sa))  # type: ignore[arg-type]
                 qb = self.quotes[p.venue_b].get((p.mkt_b.market_id, sb))  # type: ignore[arg-type]
-                if not qa or not qb or now - qa.ts > QUOTE_MAX_AGE_SEC or now - qb.ts > QUOTE_MAX_AGE_SEC:
+                if not qa or not qb or not self._synced(qa, qb, now):
                     continue
                 ev = evaluate_combo(qa, qb)
                 if ev["net_margin"] < self.min_net_margin:
@@ -422,13 +428,28 @@ class MultiVenueEngine:
                 best = (qa, qb, sa, sb, ev)
         return best
 
-    @staticmethod
-    def _synced(qa: VenueQuote, qb: VenueQuote, now: float) -> bool:
-        return now - qa.ts <= QUOTE_MAX_AGE_SEC and now - qb.ts <= QUOTE_MAX_AGE_SEC
+    def _synced(self, qa: VenueQuote, qb: VenueQuote, now: float) -> bool:
+        return (
+            now - qa.ts <= self.sync_max_age_sec
+            and now - qb.ts <= self.sync_max_age_sec
+            and abs(qa.ts - qb.ts) <= self.sync_max_skew_sec
+        )
+
+    def _rows_and_stats(self, max_age_sec: float = 5.0) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Compute rows + per-pair stats ONCE per window (dashboard polls these every second per client)."""
+        now = time.time()
+        if self._rows_cache is None or now - self._rows_cache[0] > max_age_sec:
+            self._rows_cache = (now, self._compute_rows(now), self._compute_pair_stats(now))
+        return self._rows_cache[1], self._rows_cache[2]
 
     def market_rows(self, now: float | None = None) -> list[dict[str, Any]]:
+        return self._rows_and_stats()[0]
+
+    def venue_pair_stats(self, now: float | None = None) -> dict[str, dict[str, Any]]:
+        return self._rows_and_stats()[1]
+
+    def _compute_rows(self, now: float) -> list[dict[str, Any]]:
         """One row per cross-venue pair in the same unified shape as the Poly<->SX scanner rows."""
-        now = now or time.time()
         rows: list[dict[str, Any]] = []
         for p in self.pairs.values():
             label = pair_label(p.venue_a, p.venue_b)
@@ -489,9 +510,8 @@ class MultiVenueEngine:
             rows.append(row)
         return rows
 
-    def venue_pair_stats(self, now: float | None = None) -> dict[str, dict[str, Any]]:
+    def _compute_pair_stats(self, now: float) -> dict[str, dict[str, Any]]:
         """``{label: {active, synced, best_net_margin_pct}}`` for every engine-owned venue pair."""
-        now = now or time.time()
         out: dict[str, dict[str, Any]] = {}
         for va, vb in self._active_venue_pairs():
             out[pair_label(va, vb)] = {"active": 0, "synced": 0, "best_net_margin_pct": None}
@@ -556,6 +576,7 @@ class MultiVenueEngine:
                 if self.pairs:
                     await self.refresh_quotes()
                     self.evaluate_all()
+                    self._rows_cache = None
                 self.cycle_stats["quote_cycles"] += 1
             except Exception as exc:  # never let the dry-run engine take down the service
                 logger.warning("xvenue cycle error: %s: %s", type(exc).__name__, exc)
