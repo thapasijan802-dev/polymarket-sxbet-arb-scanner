@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 import logging
 import math
+import random
 import re
 import sys
 import time
@@ -250,7 +251,7 @@ def _is_half_or_binary_line(line: float | None) -> bool:
     return is_strict_half_line(line)
 
 
-_FIRST_HALF_RE = re.compile(r"\b(?:1st\s+half|first\s+half|1h)\b", re.IGNORECASE)
+_FIRST_HALF_RE = re.compile(r"\b(?:1st\s+half|first\s+half|1h|h1|half\s*time|halftime|ht\s+result)\b", re.IGNORECASE)
 _SECOND_HALF_RE = re.compile(r"\b(?:2nd\s+half|second\s+half|2h)\b", re.IGNORECASE)
 _Q_PERIOD_RE = re.compile(r"\b(?:([1-4])(?:st|nd|rd|th)?\s+quarter|([1-4])q|q([1-4]))\b", re.IGNORECASE)
 _P_PERIOD_RE = re.compile(r"\b(?:([1-3])(?:st|nd|rd)?\s+period|([1-3])p|p([1-3]))\b", re.IGNORECASE)
@@ -325,6 +326,13 @@ def classify_period_scope(
         return "INNING_1"
     if _F5_RE.search(low):
         return "F5"
+
+    # No period words in text: venue-native SX type allowlist decides (covers Q1-Q3 / HALF_1 spreads &
+    # totals whose outcome text has no period words, e.g. type 64 "Lakers -3.5" is Q1, not FULL_INCL_OT).
+    if market_type > 0:
+        row = SX_TYPE_ALLOWLIST.get(sport, {}).get(int(market_type))
+        if row is not None:
+            return row[1]
 
     # Never classify unverified SX Bet esports market types as FULL_MATCH/FULL_INCL_OT
     if sport == "esports" and market_type > 0 and market_type not in _SX_ESPORTS_FULL_TYPES:
@@ -482,6 +490,40 @@ _SUBPERIOD_TERMS = (
     "overtime only",
 )
 _SUBPERIOD_RE = re.compile(r"\b(1h|2h|1q|2q|3q|4q|q1|q2|q3|q4)\b", re.IGNORECASE)
+# Period words are compared via normalized period_scope (so "1st Half" == "1H", "Q1" == "1st quarter").
+# Only settlement-rule terms that are NOT a timeframe are still required to appear literally on both venues.
+_SETTLEMENT_RULE_TERMS = tuple(
+    t
+    for t in _SUBPERIOD_TERMS
+    if t in {"team total", "to advance", "qualify", "both teams to score", "btts", "clean sheet", "overtime only"}
+)
+_EURO_HANDICAP_RE = re.compile(
+    r"\b(?:european\s+handicap|euro\s+handicap|3[\s-]?way\s+handicap|handicap\s*\(?3[\s-]?way\)?|eh)\b",
+    re.IGNORECASE,
+)
+
+
+def is_european_3way_handicap(*texts: str) -> bool:
+    """True for 3-way (European) handicaps, which carry a draw/tie-on-handicap leg and are never 2-way hedgeable."""
+    joined = " ".join(t for t in texts if t)
+    if _EURO_HANDICAP_RE.search(joined):
+        return True
+    low = joined.lower()
+    return ("handicap" in low or "spread" in low) and bool(re.search(r"\b(?:draw|tie)\s*\(?[+-]?\d", low))
+
+
+def subperiod_scope_mismatch(poly_text: str, sx_text: str, poly_scope: str, sx_scope: str) -> str:
+    """Return a rejection reason when settlement-rule terms or normalized period scopes disagree, else ``""``."""
+    for term in _SETTLEMENT_RULE_TERMS:
+        if (term in poly_text) != (term in sx_text):
+            return f"Settlement scope mismatch on {term!r}"
+    if poly_scope == "UNKNOWN" or sx_scope == "UNKNOWN":
+        return f"Unverified or UNKNOWN period_scope ({poly_scope} vs {sx_scope})"
+    if (poly_scope in _FULL_MATCH_SCOPES) != (sx_scope in _FULL_MATCH_SCOPES):
+        return f"Hard reject: full-match vs sub-period scope mismatch ({poly_scope} vs {sx_scope})"
+    if poly_scope != sx_scope:
+        return f"Period scope mismatch ({poly_scope} vs {sx_scope})"
+    return ""
 _SERIES_LEN_RE = re.compile(r"\b(bo1|bo3|bo5)\b", re.IGNORECASE)
 _SUBGROUP_RE = re.compile(
     r"\b(women|women's|wnba|wncaa|u21|u20|u19|u18|u17|u23|ii|reserves?|b team|team b|esports)\b|\(\s*w\s*\)|(?<=[a-z0-9]{3})\s+(w)(?=\s|$)",
@@ -1699,16 +1741,13 @@ def validate_matched_pair_fast(
     if is_spread:
         if not allow_spreads:
             return False, "Spreads are disabled (restricted to 2-way Moneyline and Game Totals)"
+        if is_european_3way_handicap(pair.poly_question, pair.poly_outcome, pair.sx_outcome_one, pair.sx_outcome_two):
+            return False, "3-way European handicap rejected (not 2-way hedgeable)"
         if not is_strict_half_line(pair.sx_line):
             return False, f"Whole/quarter spread line rejected ({pair.sx_line})"
         if not validate_spread_complement(pair.poly_question, pair.poly_outcome, pair.sx_target_outcome_name):
             return False, "Spread sides do not form opposite-sign complement"
 
-    for term in _SUBPERIOD_TERMS:
-        if (term in q_low) != (term in sx_text_raw):
-            return False, f"Settlement scope mismatch on {term!r}"
-    if set(_SUBPERIOD_RE.findall(q_low)) != set(_SUBPERIOD_RE.findall(sx_text_raw)):
-        return False, "Quarter/half/series period mismatch"
     poly_series = set(_SERIES_LEN_RE.findall(q_low))
     sx_series = set(_SERIES_LEN_RE.findall(sx_text_raw))
     if poly_series and sx_series and poly_series != sx_series:
@@ -1720,12 +1759,11 @@ def validate_matched_pair_fast(
 
     p_scope = classify_period_scope(pair.poly_question, sport=pair.sport, is_1x2_binary=(o1_low.startswith("not ") or o2_low.startswith("not ") or bool(is_btts)))
     s_scope = classify_period_scope(sx_text_raw, sport=pair.sport, market_type=pair.sx_market_type, is_1x2_binary=(o1_low.startswith("not ") or o2_low.startswith("not ") or bool(is_btts)))
-    if p_scope == "UNKNOWN" or s_scope == "UNKNOWN" or pair.period_scope == "UNKNOWN":
+    if pair.period_scope == "UNKNOWN":
         return False, f"Unverified or UNKNOWN period_scope ({p_scope} vs {s_scope})"
-    if (p_scope in _FULL_MATCH_SCOPES) != (s_scope in _FULL_MATCH_SCOPES):
-        return False, f"Hard reject: full-match vs sub-period scope mismatch ({p_scope} vs {s_scope})"
-    if p_scope != s_scope:
-        return False, f"period_scope mismatch ({p_scope} vs {s_scope})"
+    scope_reason = subperiod_scope_mismatch(q_low, sx_text_raw, p_scope, s_scope)
+    if scope_reason:
+        return False, scope_reason
 
     if is_btts:
         p_yn = "YES" if p_out_low == "yes" else ("NO" if p_out_low == "no" else "")
@@ -1983,12 +2021,9 @@ def _deterministic_verify_pair_core(
     if poly_sub != sx_sub:
         return "REJECTED", None, 0.99, "Gender/youth/reserve subgroup mismatch"
 
-    # 2. Sub-period / map / quarter / props mismatch guard
-    for term in _SUBPERIOD_TERMS:
-        if (term in poly_text_raw) != (term in sx_text_raw):
-            return "REJECTED", None, 0.99, f"Settlement scope mismatch on '{term}'"
-    if set(_SUBPERIOD_RE.findall(poly_text_raw)) != set(_SUBPERIOD_RE.findall(sx_text_raw)):
-        return "REJECTED", None, 0.99, "Quarter/half/series period mismatch"
+    # 2. Sub-period / map / quarter / props mismatch guard (period words compared via normalized scope below)
+    if is_european_3way_handicap(poly_text_raw, sx_text_raw):
+        return "REJECTED", None, 0.99, "3-way European handicap rejected (not 2-way hedgeable)"
     poly_series = set(_SERIES_LEN_RE.findall(poly_text_raw))
     sx_series = set(_SERIES_LEN_RE.findall(sx_text_raw))
     if poly_series and sx_series and poly_series != sx_series:
@@ -2006,10 +2041,9 @@ def _deterministic_verify_pair_core(
         market_type=sx.market_type,
         group1=sx_group1,
     )
-    if poly_scope_chk == "UNKNOWN" or sx_scope_chk == "UNKNOWN":
-        return "REJECTED", None, 0.99, f"Unverified or UNKNOWN period_scope ({poly_scope_chk} vs {sx_scope_chk})"
-    if poly_scope_chk != sx_scope_chk and not ("3-way" in poly_text_raw or "3 way" in poly_text_raw):
-        return "REJECTED", None, 0.99, f"Period scope mismatch ({poly_scope_chk} vs {sx_scope_chk})"
+    scope_reason = subperiod_scope_mismatch(poly_text_raw, sx_text_raw, poly_scope_chk, sx_scope_chk)
+    if scope_reason:
+        return "REJECTED", None, 0.99, scope_reason
 
     # 3. Void/push outcome hard exclude (ignore SX standard NO_CONTEST / NO_GAME / NO_GAME_OR_EVEN cancel clauses)
     void_up = sx.outcome_void_name.strip().upper()
@@ -3150,6 +3184,18 @@ class HybridMatcher:
                         attempt += 1
                         continue
                     raise _GeminiRateLimitError(err_str) from exc
+                if "503" in err_str or "UNAVAILABLE" in err_str or "overloaded" in err_str.lower():
+                    if attempt < max_retries:
+                        delay = min(30.0, 2.0 * (2**attempt)) + random.uniform(0.0, 1.0)
+                        logger.warning(
+                            "Gemini 503 unavailable (%s vs %s); backoff %.1fs before retry %d/%d",
+                            poly.market_id, sx.market_hash, delay, attempt + 1, max_retries,
+                        )
+                        await self._sleeper(delay)
+                        attempt += 1
+                        continue
+                    # Defer via the same cooldown path as 429 so the candidate is retried later, never dropped
+                    raise _GeminiRateLimitError(err_str) from exc
                 if "404" in err_str or "NOT_FOUND" in err_str:
                     nxt = _next_fallback(self._active_gemini_model)
                     if nxt is not None:
@@ -3555,6 +3601,8 @@ class HybridMatcher:
             len(poly_markets),
             len(sx_markets),
         )
+        # Read-only snapshot shared with the multi-venue dry-run engine (avoids a duplicate catalog sweep).
+        self.last_catalog = (now_ts, list(poly_markets), list(sx_markets))
 
         decided_ids = await self._load_decided_pair_ids()
         candidates = self.find_candidate_pairs(poly_markets, sx_markets, now_ts=now_ts)

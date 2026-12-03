@@ -80,6 +80,11 @@ class Settings(BaseModel):
     gemini_verify_batch_size: int = Field(default=150, ge=1, le=1000)
     gemini_verify_concurrency: int = Field(default=8, ge=1, le=32)
     prune_started_pairs: bool = Field(default=True)
+    # Multi-venue (BetDEX / Limitless) simulate-only engine; never places orders
+    xvenue_enabled: bool = Field(default=True)
+    xvenue_venues: frozenset[str] = Field(default_factory=lambda: frozenset({"polymarket", "sxbet", "betdex", "limitless"}))
+    xvenue_quote_interval_sec: float = Field(default=10.0, ge=2.0)
+    xvenue_incremental_interval_sec: float = Field(default=30.0, ge=10.0)
     quote_hot_refresh_sec: float = Field(default=5.0, ge=1.0)
     quote_hot_tier_size: int = Field(default=50, ge=0, le=2000)
     quote_full_refresh_sec: float = Field(default=30.0, ge=5.0)
@@ -221,6 +226,14 @@ def get_settings() -> Settings:
         gemini_verify_batch_size=_parse_int(os.getenv("GEMINI_VERIFY_BATCH_SIZE"), 150),
         gemini_verify_concurrency=_parse_int(os.getenv("GEMINI_VERIFY_CONCURRENCY"), 8),
         prune_started_pairs=_parse_bool(os.getenv("PRUNE_STARTED_PAIRS"), True),
+        xvenue_enabled=_parse_bool(os.getenv("XVENUE_ENABLED"), True),
+        xvenue_venues=frozenset(
+            x.strip().lower()
+            for x in (os.getenv("XVENUE_VENUES") or "polymarket,sxbet,betdex,limitless").split(",")
+            if x.strip()
+        ),
+        xvenue_quote_interval_sec=_parse_float(os.getenv("XVENUE_QUOTE_INTERVAL_SEC"), 10.0),
+        xvenue_incremental_interval_sec=_parse_float(os.getenv("XVENUE_INCREMENTAL_INTERVAL_SEC"), 30.0),
         quote_hot_refresh_sec=_parse_float(os.getenv("QUOTE_HOT_REFRESH_SEC"), 5.0),
         quote_hot_tier_size=_parse_int(os.getenv("QUOTE_HOT_TIER_SIZE"), 50),
         quote_full_refresh_sec=_parse_float(os.getenv("QUOTE_FULL_REFRESH_SEC"), 30.0),

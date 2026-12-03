@@ -40,6 +40,18 @@ POLY_LIMIT_MIN_SHARES = 5.0
 SX_EXCHANGE_MIN_USD = 1.00
 SX_DEFAULT_LADDER_STEP = 125
 
+# Errors raised before any request bytes reach the server: safe to retry even a non-idempotent order POST.
+_PRE_SEND_ERRORS: tuple[type[BaseException], ...] = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+_ORDER_PRE_SEND_RETRIES = 1
+_GET_RETRIES = 2
+_GET_RETRYABLE_ERRORS: tuple[type[BaseException], ...] = (
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.ReadTimeout,
+    *_PRE_SEND_ERRORS,
+)
+
 TRADES_CSV_HEADERS = [
     "trade_id",
     "mode",
@@ -232,7 +244,12 @@ class ArbExecutor:
         self._poly_fee_fn = poly_fee_fn or (lambda _tid: self.settings.poly_fee_rate)
         self._clob_client = clob_client
         self._owns_http = http_client is None
-        self.http = http_client or httpx.AsyncClient(http2=True, timeout=httpx.Timeout(10.0, connect=5.0))
+        # HTTP/1.1: SX Bet sends HTTP/2 GOAWAY after ~10k streams, which would reset an in-flight leg-2 order.
+        self.http = http_client or httpx.AsyncClient(
+            http2=False,
+            timeout=httpx.Timeout(10.0, connect=5.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=30.0),
+        )
         self._owns_poly_http = http_client is None
         self.poly_http = http_client or httpx.AsyncClient(
             http2=True,
@@ -1020,7 +1037,7 @@ class ArbExecutor:
     async def _fetch_sx_metadata(self) -> dict[str, Any]:
         if self._sx_metadata is not None:
             return self._sx_metadata
-        resp = await self.http.get(f"{self.settings.sx_api_url}/metadata/obv3")
+        resp = await self._http_get_retry(f"{self.settings.sx_api_url}/metadata/obv3")
         resp.raise_for_status()
         body = resp.json()
         self._sx_metadata = body.get("data") or {}
@@ -1306,6 +1323,28 @@ class ArbExecutor:
 
         return await asyncio.to_thread(_post_sell)
 
+    async def _sx_post_order(self, url: str, payload: dict[str, Any], headers: dict[str, str]) -> httpx.Response:
+        """POST an order, retrying ONLY errors where the request provably never reached SX (no double-fill risk)."""
+        for attempt in range(_ORDER_PRE_SEND_RETRIES + 1):
+            try:
+                return await self.http.post(url, json=payload, headers=headers)
+            except _PRE_SEND_ERRORS:
+                if attempt >= _ORDER_PRE_SEND_RETRIES:
+                    raise
+                await asyncio.sleep(0.03)
+        raise RuntimeError("unreachable")
+
+    async def _http_get_retry(self, url: str, **kwargs: Any) -> httpx.Response:
+        """Idempotent GET with bounded retry on dropped/reset connections."""
+        for attempt in range(_GET_RETRIES + 1):
+            try:
+                return await self.http.get(url, **kwargs)
+            except _GET_RETRYABLE_ERRORS:
+                if attempt >= _GET_RETRIES:
+                    raise
+                await asyncio.sleep(0.05 * (attempt + 1))
+        raise RuntimeError("unreachable")
+
     async def _submit_sx_fok(self, pair: MatchedPair, min_taker_odds: float, stake_usd: float) -> dict[str, Any]:
         """Submit EIP-712 signed SX Bet V3 FOK order to ``POST /orders-v3``."""
         try:
@@ -1325,10 +1364,10 @@ class ArbExecutor:
             logger.warning("SX Bet order build error for %s: %s", pair.match_key, exc)
             return {"filled": False, "order_hash": "", "fill_odds": 0.0, "stake_usd": 0.0, "error": str(exc), "definitive_miss": True}
         try:
-            resp = await self.http.post(f"{self.settings.sx_api_url}/orders-v3", json=payload, headers=headers)
+            resp = await self._sx_post_order(f"{self.settings.sx_api_url}/orders-v3", payload, headers)
         except Exception as exc:
             # Connect failures never reached SX; anything after the request was sent is ambiguous
-            definitive = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+            definitive = isinstance(exc, _PRE_SEND_ERRORS)
             logger.warning("SX Bet FOK order error for %s: %s", pair.match_key, exc)
             return {"filled": False, "order_hash": "", "fill_odds": 0.0, "stake_usd": 0.0, "error": str(exc), "definitive_miss": definitive}
         if resp.status_code >= 400:
@@ -1384,7 +1423,7 @@ class ArbExecutor:
         if not filled and self.settings.sx_safe_address:
             try:
                 await asyncio.sleep(0.35)
-                tr_resp = await self.http.get(
+                tr_resp = await self._http_get_retry(
                     f"{self.settings.sx_api_url}/trades-v3",
                     params={"bettor": self.settings.sx_safe_address},
                     headers=headers,
@@ -1501,7 +1540,7 @@ class ArbExecutor:
             meta = await self._fetch_sx_metadata()
             sx_min_usd = self._get_sx_min_order_usd()
             if self.settings.sx_api_key:
-                r = await self.http.get(
+                r = await self._http_get_retry(
                     f"{self.settings.sx_api_url}/user/balance-v3",
                     headers={"x-sx-api-key": self.settings.sx_api_key},
                 )
@@ -1950,7 +1989,7 @@ class ArbExecutor:
 
     async def _fetch_poly_book_summary(self, token_id: str, max_ask_price: float | None = None) -> dict[str, Any]:
         """Fetch live Polymarket public CLOB orderbook summary directly (without burning paid proxy quota)."""
-        resp = await self.http.get(
+        resp = await self._http_get_retry(
             f"{self.settings.poly_clob_api_url}/book",
             params={"token_id": token_id},
         )
@@ -1999,7 +2038,7 @@ class ArbExecutor:
         from venues.sxbet import sx_maker_level_to_taker
 
         headers = {"x-sx-api-key": self.settings.sx_api_key} if self.settings.sx_api_key else {}
-        resp = await self.http.get(
+        resp = await self._http_get_retry(
             f"{self.settings.sx_api_url}/orderbook-v3/snapshot/market",
             params={"marketHash": market_hash},
             headers=headers,
@@ -2055,7 +2094,7 @@ class ArbExecutor:
         async def _get_sx() -> float | None:
             if not self.settings.sx_api_key:
                 return None
-            resp = await self.http.get(
+            resp = await self._http_get_retry(
                 f"{self.settings.sx_api_url}/user/balance-v3",
                 headers={"x-sx-api-key": self.settings.sx_api_key},
             )

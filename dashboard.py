@@ -259,6 +259,41 @@ def _load_recent_executions_from_storage(settings: Settings, limit: int = 50) ->
     return rows
 
 
+_VENUE_SHORT = {"polymarket": "Poly", "poly": "Poly", "sxbet": "SX", "sx": "SX", "betdex": "BetDEX", "limitless": "Limitless"}
+
+
+def venue_pair_label(v1: Any, v2: Any) -> str:
+    """``venue_a ↔ venue_b`` label for ledger rows (legacy rows without venues are Poly↔SX)."""
+    a = _VENUE_SHORT.get(str(v1 or "").strip().lower(), str(v1 or "").strip())
+    b = _VENUE_SHORT.get(str(v2 or "").strip().lower(), str(v2 or "").strip())
+    if not a and not b:
+        return "Poly↔SX"
+    return f"{a or '?'}↔{b or '?'}"
+
+
+def fetch_xvenue_fills(db_path: Any, limit: int = 50) -> list[dict[str, Any]]:
+    """Recent simulated cross-venue fills from ``xv_sim_fills`` (empty if the table does not exist yet)."""
+    import sqlite3 as _sq
+
+    try:
+        with _sq.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0) as c:
+            c.row_factory = _sq.Row
+            rows = c.execute(
+                "SELECT ts, venue_a, venue_b, event_title, leg_a, leg_b, net_margin, gross_margin, max_usd_size, "
+                "stake_usd, expected_profit_usd, sport, market_family FROM xv_sim_fills ORDER BY ts DESC LIMIT ?",
+                (max(1, min(int(limit), 500)),),
+            ).fetchall()
+    except _sq.Error:
+        return []
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["venue_pair"] = venue_pair_label(d["venue_a"], d["venue_b"])
+        d["time_utc"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(d["ts"]))
+        out.append(d)
+    return out
+
+
 class DashboardState:
     """Shared read-only state provider for the FastAPI dashboard off the hot tick path."""
 
@@ -273,6 +308,7 @@ class DashboardState:
         self.scanner = scanner
         self.executor = executor
         self.matcher = matcher
+        self.xvenue: Any | None = None  # MultiVenueEngine (dry-run), attached by main.py when enabled
         self.balances: dict[str, float | None] = {"poly_usdc": None, "sx_usdc": None}
         self._last_balance_refresh: float = 0.0
         self._balance_refresh_task: asyncio.Task[Any] | None = None
@@ -855,6 +891,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
 
   <div id="tab-trades" class="tab-pane">
+    <div class="panel">
+      <div class="panel-head"><h2>Multi-Venue Dry-Run (Poly · SX · BetDEX · Limitless)</h2></div>
+      <div id="xv-summary" style="overflow-x:auto;"><span style="color:#9ca3af;">Loading...</span></div>
+      <h3 style="font-size:13px;color:#e5e7eb;margin:12px 0 6px;">Open cross-venue windows (net ≥ min margin)</h3>
+      <div style="overflow-x:auto;"><table><thead><tr><th>Venue pair</th><th>Event</th><th>Leg A</th><th>Leg B</th><th>Gross</th><th>Net</th><th>Max $</th><th>Status</th></tr></thead>
+      <tbody id="xv-windows"></tbody></table></div>
+      <h3 style="font-size:13px;color:#e5e7eb;margin:12px 0 6px;">Simulated cross-venue fills (DRY_RUN)</h3>
+      <div style="overflow-x:auto;"><table><thead><tr><th>Time (UTC)</th><th>Venue pair</th><th>Event</th><th>Leg A</th><th>Leg B</th><th>Net</th><th>Stake</th><th>Exp. profit</th></tr></thead>
+      <tbody id="xv-fills"></tbody></table></div>
+    </div>
     <div class="panel">
       <div class="panel-head">
         <h2>Trade Ledger &amp; P&amp;L</h2>
@@ -1544,7 +1590,7 @@ function renderLedger(d) {
   const stColor = s => s==='HEDGED_SETTLED'||s==='HEDGED_OPEN' ? '#34d399' : (s==='DRY_RUN_SIMULATED' ? '#93c5fd' : '#f87171');
   body.innerHTML = rows.map(r => `<tr>
     <td class="mono">${esc((r.timestamp_utc||'').replace('T',' ').replace('Z',''))}</td>
-    <td><div style="color:#fff;">${esc(r.event_title||'')}</div><div style="font-size:11px;color:#9ca3af;">${esc([r.sport,r.league,r.market_family,r.period_scope,(r.line_value!==null&&r.line_value!==undefined&&r.line_value!=='')?('line '+r.line_value):''].filter(Boolean).join(' · '))}</div></td>
+    <td><div style="color:#fff;"><span class="mono" style="font-size:10px;color:#93c5fd;border:1px solid #1e3a8a;border-radius:4px;padding:0 4px;margin-right:6px;">${esc(r.venue_pair||'')}</span>${esc(r.event_title||'')}</div><div style="font-size:11px;color:#9ca3af;">${esc([r.sport,r.league,r.market_family,r.period_scope,(r.line_value!==null&&r.line_value!==undefined&&r.line_value!=='')?('line '+r.line_value):''].filter(Boolean).join(' · '))}</div></td>
     <td>${legCell(r.leg1_venue, r.leg1_selection_name, r.leg1_price_or_odds, r.leg1_stake_usd, r.leg1_expected_payout_usd, r.leg1_fill_status)}</td>
     <td>${legCell(r.leg2_venue, r.leg2_selection_name, r.leg2_price_or_odds, r.leg2_stake_usd, r.leg2_expected_payout_usd, r.leg2_fill_status)}</td>
     <td class="mono">${money(r.total_risked_usd)}</td>
@@ -1553,6 +1599,27 @@ function renderLedger(d) {
     <td><span style="font-size:11px;font-weight:700;color:${stColor(r.settlement_status)};">${esc(r.settlement_status||'')}</span></td>
     <td style="font-size:11px;color:#fca5a5;max-width:280px;">${esc(r.error_reason||'')}</td></tr>`).join('');
 }
+function renderXvenue(d) {
+  const sum = document.getElementById('xv-summary'), win = document.getElementById('xv-windows'), fills = document.getElementById('xv-fills');
+  if (!sum || !d) return;
+  if (!d.enabled) { sum.innerHTML = '<span style="color:#9ca3af;">Multi-venue engine disabled (XVENUE_ENABLED=False).</span>'; return; }
+  const v = d.summary.venues || {};
+  const venues = Object.entries(v).map(([k,x]) => `<span class="mono" style="margin-right:14px;">${esc(k)}: <b>${x.markets}</b> mkts · ${x.quotes} quotes ${x.live_capable?'<span style="color:#34d399;">live-capable</span>':'<span style="color:#fbbf24;">dry-run only</span>'}${x.error||x.last_error?` <span style="color:#f87171;">${esc(x.error||x.last_error)}</span>`:''}</span>`).join('');
+  const pc = d.summary.pair_counts || {};
+  const fams = ['MONEYLINE_2WAY','BINARY_1X2_LEG','TOTAL_HALF','SPREAD_HALF'];
+  const rows = Object.entries(pc).map(([k,x]) => `<tr><td class="mono">${esc(k)}</td><td class="mono"><b>${x.total||0}</b></td>${fams.map(f=>`<td class="mono">${x[f]||0}</td>`).join('')}<td class="mono">${x.SUBPERIOD||0}</td></tr>`).join('');
+  sum.innerHTML = `<div style="font-size:12px;color:#d1d5db;margin-bottom:8px;">${venues}</div>
+    <table><thead><tr><th>Venue pair</th><th>Active pairs</th><th>Moneyline</th><th>1X2 leg</th><th>Total</th><th>Spread</th><th>Sub-period</th></tr></thead><tbody>${rows}</tbody></table>`;
+  const ow = d.summary.open_windows || [];
+  win.innerHTML = ow.length ? ow.map(w => `<tr><td class="mono">${esc(w.venue_pair)}</td><td>${esc(w.event)}</td><td>${esc(w.leg_a)}</td><td>${esc(w.leg_b)}</td><td class="mono">${(w.gross_margin*100).toFixed(2)}%</td><td class="mono" style="color:#34d399;">${(w.net_margin*100).toFixed(2)}%</td><td class="mono">${money(w.max_usd_size)}</td><td>${esc(w.outcome)}</td></tr>`).join('') : '<tr><td colspan="8" style="color:#9ca3af;">No open cross-venue windows.</td></tr>';
+  const fl = d.fills || [];
+  fills.innerHTML = fl.length ? fl.map(f => `<tr><td class="mono">${esc(f.time_utc)}</td><td class="mono">${esc(f.venue_pair)}</td><td>${esc(f.event_title)}</td><td>${esc(f.leg_a)}</td><td>${esc(f.leg_b)}</td><td class="mono">${(f.net_margin*100).toFixed(2)}%</td><td class="mono">${money(f.stake_usd)}</td><td class="mono" style="color:#34d399;">${money(f.expected_profit_usd)}</td></tr>`).join('') : '<tr><td colspan="8" style="color:#9ca3af;">No simulated cross-venue fills yet.</td></tr>';
+}
+function loadXvenue() {
+  fetch('/api/xvenue', {credentials: 'same-origin'}).then(r => r.json()).then(renderXvenue).catch(() => {});
+}
+setInterval(loadXvenue, 10000);
+setTimeout(loadXvenue, 500);
 function loadLedger(refresh) {
   fetch(`/api/trades?mode=${ledgerMode}&limit=300${refresh?'&refresh=true':''}`, {credentials: 'same-origin'}).then(r => r.json()).then(renderLedger).catch(() => {});
 }
@@ -1684,10 +1751,19 @@ def create_dashboard_app(state: DashboardState) -> FastAPI:
         for t in trades:
             st = str(t.get("settlement_status") or "")
             totals["by_status"][st] = totals["by_status"].get(st, 0) + 1
+            t["venue_pair"] = venue_pair_label(t.get("leg1_venue"), t.get("leg2_venue"))
         return JSONResponse({
             "mode": mode, "count": len(trades), "trades": trades, "totals": totals,
             "last_venue_sync_ts": ledger_sync["ts"], "last_venue_sync": ledger_sync["last"],
         })
+
+    @app.get("/api/xvenue", dependencies=[Depends(_require_auth)])
+    async def api_xvenue(limit: int = 50) -> JSONResponse:
+        eng = state.xvenue
+        if eng is None:
+            return JSONResponse({"enabled": False})
+        fills = await asyncio.to_thread(fetch_xvenue_fills, state.settings.sqlite_db_path, limit)
+        return JSONResponse({"enabled": True, "summary": eng.summary(), "fills": fills})
 
     @app.get("/api/executions", dependencies=[Depends(_require_auth)])
     async def api_executions(mode: str = "all", limit: int = 200) -> JSONResponse:

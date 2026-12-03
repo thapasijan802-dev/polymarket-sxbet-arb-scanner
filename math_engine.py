@@ -65,6 +65,61 @@ def compute_sx_effective_cost(o_sx: float, sx_win_fee: float) -> tuple[float, fl
     return o_sx_eff, c_sx
 
 
+BETDEX_PROFIT_COMMISSION = 0.01
+LIMITLESS_FALLBACK_FEE_RATE = 0.075
+
+
+def back_decimal_cost(odds: float, profit_commission: float) -> float:
+    """Cost per $1 payout when BACKING at decimal ``odds`` with commission charged on net winning profit.
+
+    Stake s wins s * (1 + (1 - c) * (odds - 1)); cost per $1 = 1 / (1 + (1 - c) * (odds - 1)).
+    Identical in form to ``compute_sx_effective_cost`` (SX Bet also charges on winning profit).
+    """
+    if odds <= 1.0:
+        raise ValueError(f"odds must be > 1.0, got {odds}")
+    if not (0.0 <= profit_commission < 1.0):
+        raise ValueError(f"commission must be in [0, 1), got {profit_commission}")
+    return 1.0 / (1.0 + (1.0 - profit_commission) * (odds - 1.0))
+
+
+def lay_decimal_cost(odds: float, profit_commission: float) -> float:
+    """Cost per $1 payout when LAYING an outcome at decimal ``odds`` (i.e. buying "outcome does NOT happen").
+
+    Laying backer stake b risks liability L = b * (odds - 1). If the outcome fails we keep L and win b,
+    less commission on that profit: payout = L + b * (1 - c). Cost per $1 = L / payout
+    = (odds - 1) / ((odds - 1) + (1 - c)).
+    """
+    if odds <= 1.0:
+        raise ValueError(f"odds must be > 1.0, got {odds}")
+    if not (0.0 <= profit_commission < 1.0):
+        raise ValueError(f"commission must be in [0, 1), got {profit_commission}")
+    return (odds - 1.0) / ((odds - 1.0) + (1.0 - profit_commission))
+
+
+def betdex_back_cost(odds: float, commission: float = BETDEX_PROFIT_COMMISSION) -> float:
+    """BetDEX BACK (``For``) cost per $1 payout: resting ``Against`` liquidity at ``odds``, 1% profit commission."""
+    return back_decimal_cost(odds, commission)
+
+
+def betdex_lay_cost(odds: float, commission: float = BETDEX_PROFIT_COMMISSION) -> float:
+    """BetDEX LAY (``Against``) cost per $1 payout: resting ``For`` liquidity at ``odds``, 1% profit commission."""
+    return lay_decimal_cost(odds, commission)
+
+
+def limitless_cost(price: float, fee_rate: float = LIMITLESS_FALLBACK_FEE_RATE, *, fee_bps: float | None = None) -> float:
+    """Limitless taker cost per $1 payout for a share bought at ``price`` in ``(0, 1)``.
+
+    With a venue-reported ``fee_bps`` (``effectiveFeeBps`` from ``/orders/estimate-fees``) the fee is charged on
+    notional: ``price * (1 + bps / 1e4)``. Without it we use a conservative price curve
+    ``price + fee_rate * price * (1 - price)`` (1.5x Polymarket's sports taker rate) — never 0%.
+    """
+    if not (0.0 < price < 1.0):
+        raise ValueError(f"price must be strictly in (0, 1), got {price}")
+    if fee_bps is not None:
+        return price * (1.0 + max(0.0, fee_bps) / 1e4)
+    return price + max(0.0, fee_rate) * price * (1.0 - price)
+
+
 def sx_maker_level_to_taker(percentage_odds_raw: str | int, maker_size_raw: str | int) -> tuple[float, float] | None:
     """Convert an SX Bet maker-frame orderbook level into taker ``(decimal_odds, max_taker_stake_usd)``.
 

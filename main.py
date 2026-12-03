@@ -16,6 +16,54 @@ from scanner import ArbScanner
 from venues.polymarket import PolymarketClient
 from venues.sxbet import SXBetClient
 
+_FULL_SCOPES = frozenset({"FULL_MATCH", "FULL_INCL_OT", "REGULATION", "FULL_REGULATION"})
+
+
+def poly_sx_pair_counts(pairs: dict) -> dict[tuple[str, str], dict[str, int]]:
+    """Poly<->SX active pair counts by market family (+ SUBPERIOD) from the live-capable scanner."""
+    counts: dict[str, int] = {"total": 0}
+    for p in pairs.values():
+        fam = p.market_family or "UNKNOWN"
+        counts[fam] = counts.get(fam, 0) + 1
+        counts["total"] += 1
+        if p.period_scope and p.period_scope not in _FULL_SCOPES:
+            counts["SUBPERIOD"] = counts.get("SUBPERIOD", 0) + 1
+    return {("polymarket", "sxbet"): counts}
+
+
+def build_xvenue_engine(settings: Settings, matcher: HybridMatcher, poly_client, sx_client, scanner):
+    """Assemble the simulate-only 4-venue engine (BetDEX / Limitless are never live-capable)."""
+    from venues.betdex import BetDexAdapter
+    from venues.limitless import LimitlessAdapter
+    from venues.poly_sx_adapters import PolymarketAdapter, SXBetAdapter
+    from xvenue import MultiVenueEngine
+
+    catalog_fn = lambda: getattr(matcher, "last_catalog", None)  # noqa: E731
+    adapters = []
+    wanted = settings.xvenue_venues
+    if "polymarket" in wanted:
+        adapters.append(PolymarketAdapter(poly_client, catalog_fn, default_fee_rate=settings.poly_fee_rate))
+    if "sxbet" in wanted:
+        adapters.append(SXBetAdapter(sx_client, catalog_fn, win_fee=settings.sx_win_fee))
+    if "betdex" in wanted:
+        adapters.append(BetDexAdapter())
+    if "limitless" in wanted:
+        adapters.append(LimitlessAdapter())
+    eng = MultiVenueEngine(
+        adapters,
+        settings.sqlite_db_path,
+        min_net_margin=settings.min_net_margin,
+        max_net_margin=settings.max_net_margin,
+        blocked_sports=settings.blocked_sports,
+        sim_stake_cap_usd=settings.max_total_trade_usd,
+        discovery_interval_sec=settings.discovery_interval_sec,
+        incremental_interval_sec=settings.xvenue_incremental_interval_sec,
+        quote_interval_sec=settings.xvenue_quote_interval_sec,
+        dry_run=True,
+    )
+    eng.external_counts_fn = lambda: poly_sx_pair_counts(getattr(scanner, "_pairs", {}) or {})
+    return eng
+
 
 def _install_fast_event_loop() -> str:
     """Install uvloop on Linux; fall back cleanly to default asyncio on Windows."""
@@ -109,11 +157,13 @@ async def _dashboard_loop(
     executor: ArbExecutor,
     stop_event: asyncio.Event,
     matcher: HybridMatcher | None = None,
+    xvenue=None,
 ) -> None:
     """Run local FastAPI dashboard on 127.0.0.1:8000 off the scanner hot path."""
     import uvicorn
 
     state = DashboardState(settings, scanner, executor, matcher=matcher)
+    state.xvenue = xvenue
     app = create_dashboard_app(state)
     config = uvicorn.Config(
         app,
@@ -246,8 +296,16 @@ async def run_engine(
             _matcher_loop(matcher, scanner, settings.discovery_interval_sec, stop_event),
             _gemini_loop(matcher, scanner, stop_event),
         ]
+        xv_engine = None
+        if settings.xvenue_enabled:
+            try:
+                xv_engine = build_xvenue_engine(settings, matcher, poly_client, sx_client, scanner)
+                tasks.append(xv_engine.run(stop_event))
+                logger.info("Multi-venue DRY-RUN engine enabled: venues=%s", sorted(xv_engine.adapters))
+            except Exception as exc:
+                logger.warning("Multi-venue engine disabled (init failed): %s", exc)
         if enable_dashboard:
-            tasks.append(_dashboard_loop(settings, scanner, executor, stop_event, matcher=matcher))
+            tasks.append(_dashboard_loop(settings, scanner, executor, stop_event, matcher=matcher, xvenue=xv_engine))
         await asyncio.gather(*tasks)
     finally:
         scanner.flush_open_arbs()

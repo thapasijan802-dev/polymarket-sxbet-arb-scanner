@@ -496,7 +496,8 @@ def test_hockey_two_way_and_inplay_tracking_until_end(tmp_path) -> None:
     pm_khl_3way = dataclasses.replace(pm_khl, question="HC Spartak Moscow vs Torpedo (3-Way Regulation)")
     vk_3way, _, _, reason_3way = deterministic_verify_pair(pm_khl_3way, sx_khl, "hockey")
     assert vk_3way == "REJECTED"
-    assert "3-way" in reason_3way.lower()
+    # Rejected either by the explicit 3-way guard or (earlier) by strict REGULATION vs FULL_INCL_OT scope equality
+    assert "3-way" in reason_3way.lower() or "regulation vs full_incl_ot" in reason_3way.lower()
 
     settings = Settings(
         gemini_api_key="",
