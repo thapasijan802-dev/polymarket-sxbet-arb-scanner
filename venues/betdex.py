@@ -72,7 +72,8 @@ def _ts(raw: Any) -> float:
 def _ref_ids(doc: dict[str, Any], key: str) -> list[str]:
     ref = doc.get(key)
     if isinstance(ref, dict):
-        return [str(x) for x in (ref.get("ids") or [])]
+        # Live API uses underscore-prefixed keys (``_ref`` / ``_ids``); the client docs show plain ``ids``
+        return [str(x) for x in (ref.get("_ids") or ref.get("ids") or [])]
     return []
 
 

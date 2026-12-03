@@ -390,3 +390,62 @@ def test_alias_cache_batches_writes_and_persists(tmp_path) -> None:
     ac.flush()
     again = AliasCache(db)
     assert len(again) == 1200 and again.get("polymarket", "p7", "limitless", "l7") == "same:a"
+
+
+def test_betdex_live_underscore_reference_keys_parse() -> None:
+    """Live API wraps document references as {"_ref": ..., "_ids": [...]}; both spellings must parse."""
+    from venues.betdex import _ref_ids
+
+    assert _ref_ids({"event": {"_ref": "events.id", "_ids": ["80432"]}}, "event") == ["80432"]
+    assert _ref_ids({"event": {"ref": "events.id", "ids": ["7"]}}, "event") == ["7"]
+    assert _ref_ids({}, "event") == []
+    ad = BetDexAdapter(http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500))))
+    now = time.time()
+    ko = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 7200))
+    body = {
+        "markets": [{"id": "m1", "status": "Open", "suspended": False, "inPlayStatus": "PrePlay", "name": "Moneyline",
+                     "marketValue": None, "event": {"_ref": "events.id", "_ids": ["e1"]},
+                     "marketType": {"_ref": "marketTypes.id", "_ids": ["BBALL_MONEYLINE"]},
+                     "marketOutcomes": {"_ref": "marketOutcomes.id", "_ids": ["o1", "o2"]}}],
+        "marketOutcomes": [{"id": "o1", "title": "Knicks", "ordering": 0}, {"id": "o2", "title": "Bucks", "ordering": 1}],
+        "events": [{"id": "e1", "name": "Knicks v Bucks", "expectedStartTime": ko, "eventGroup": {"_ref": "eventGroups.id", "_ids": ["NBA"]}}],
+        "eventGroups": [{"id": "NBA", "name": "NBA", "subcategory": {"_ref": "subcategories.id", "_ids": ["BBALL"]}}],
+        "subcategories": [{"id": "BBALL", "name": "Basketball", "category": {"_ref": "categories.id", "_ids": ["SPORTS"]}}],
+        "categories": [{"id": "SPORTS", "name": "Sports"}],
+    }
+    [m] = ad.parse_markets_page(body, now)
+    assert (m.sport, m.market_family, m.side_a, m.side_b) == ("basketball", "MONEYLINE_2WAY", "Knicks", "Bucks")
+    asyncio.run(ad.http.aclose())
+
+
+def test_limitless_hmac_signature_matches_official_sdk_algorithm(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    import hashlib
+    import hmac as _hmac
+
+    secret = base64.b64encode(b"unit-test-secret-bytes").decode()
+    monkeypatch.setenv("LIMITLESS_API_KEY", "tok123")
+    monkeypatch.setenv("LIMITLESS_API_SECRET", secret)
+    ad = LimitlessAdapter(http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500))))
+    h = ad._hmac_headers("get", "/orders/estimate-fees?marketSlug=x&side=0")
+    assert h["lmts-api-key"] == "tok123" and h["lmts-timestamp"].endswith("Z") and "T" in h["lmts-timestamp"]
+    msg = f"{h['lmts-timestamp']}\nGET\n/orders/estimate-fees?marketSlug=x&side=0\n"
+    want = base64.b64encode(_hmac.new(base64.b64decode(secret), msg.encode(), hashlib.sha256).digest()).decode()
+    assert h["lmts-signature"] == want
+    asyncio.run(ad.http.aclose())
+
+
+def test_limitless_fee_lookup_failure_falls_back_and_backs_off() -> None:
+    calls = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(401, json={"message": "Invalid HMAC authentication"})
+
+    ad = LimitlessAdapter(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    ad._api_key, ad._api_secret = "k", "c2VjcmV0"
+    assert asyncio.run(ad._venue_fee_bps("slug-a", 0.5)) is None
+    assert asyncio.run(ad._venue_fee_bps("slug-b", 0.5)) is None  # within 10-min backoff: no second request
+    assert calls["n"] == 1 and ad.stats["fee_source"] == "fallback_curve" and ad.stats["fee_error"] == "HTTP 401"
+    assert ad.taker_fee_fn(0.5) > 0.5  # still never 0% fee
+    asyncio.run(ad.http.aclose())

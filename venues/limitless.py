@@ -21,6 +21,7 @@ import hmac
 import logging
 import os
 import re
+from datetime import datetime, timezone
 import time
 from typing import Any
 
@@ -133,6 +134,7 @@ class LimitlessAdapter(VenueAdapter):
         self._api_key = os.getenv("LIMITLESS_API_KEY", "").strip()
         self._api_secret = os.getenv("LIMITLESS_API_SECRET", "").strip()
         self._fee_bps_cache: dict[str, float] = {}
+        self._fee_retry_after = 0.0
         self._sem = asyncio.Semaphore(concurrency)
         self.backoff_until = 0.0
         self.rate_limit_hits = 0
@@ -142,28 +144,44 @@ class LimitlessAdapter(VenueAdapter):
     def taker_fee_fn(self, raw_price: float, *, price_kind: str = "prob", fee_bps: float | None = None) -> float:
         return limitless_cost(raw_price, self.fee_rate, fee_bps=fee_bps)
 
-    def _hmac_headers(self, method: str, path: str) -> dict[str, str]:
-        ts = str(int(time.time() * 1000))
-        msg = f"{ts}{method.upper()}{path}".encode()
-        sig = base64.b64encode(hmac.new(self._api_secret.encode(), msg, hashlib.sha256).digest()).decode()
+    def _hmac_headers(self, method: str, path_with_query: str, body: str = "", *, decode_secret: bool = True) -> dict[str, str]:
+        """``lmts-*`` HMAC headers: sign ts, METHOD, path?query and body joined by newlines, with the base64-decoded secret."""
+        ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        msg = "\n".join([ts, method.upper(), path_with_query, body]).encode()
+        try:
+            key = base64.b64decode(self._api_secret, validate=True) if decode_secret else self._api_secret.encode()
+        except Exception:
+            key = self._api_secret.encode()
+        sig = base64.b64encode(hmac.new(key, msg, hashlib.sha256).digest()).decode()
         return {"lmts-api-key": self._api_key, "lmts-timestamp": ts, "lmts-signature": sig}
 
     async def _venue_fee_bps(self, slug: str, price: float) -> float | None:
-        """Authenticated ``/orders/estimate-fees`` effectiveFeeBps (only when keys exist); None -> fallback curve."""
+        """Authenticated ``/orders/estimate-fees`` effectiveFeeBps (only when keys exist); None -> fallback curve.
+
+        Cached per market slug; a failed lookup is not retried for 10 minutes so auth problems never add latency.
+        """
         if not (self._api_key and self._api_secret):
             return None
         if slug in self._fee_bps_cache:
             return self._fee_bps_cache[slug]
-        path = f"/orders/estimate-fees?marketSlug={slug}&side=0&amount=10&price={price:.3f}"
+        if time.time() < self._fee_retry_after:
+            return None
+        # BUY (side=0), $10 collateral budget in 6-decimal base units, price as string
+        path = f"/orders/estimate-fees?marketSlug={slug}&side=0&amount=10000000&price={price:.3f}"
         try:
             r = await self.http.get(f"{self.api_url}{path}", headers=self._hmac_headers("GET", path))
             if r.status_code != 200:
+                self.stats["fee_error"] = f"HTTP {r.status_code}"
+                self._fee_retry_after = time.time() + 600.0
                 return None
             bps = float(orjson.loads(r.content).get("effectiveFeeBps"))
-        except Exception:
+        except Exception as exc:
+            self.stats["fee_error"] = type(exc).__name__
+            self._fee_retry_after = time.time() + 600.0
             return None
         self._fee_bps_cache[slug] = bps
         self.stats["fee_source"] = "venue_effectiveFeeBps"
+        self.stats.pop("fee_error", None)
         return bps
 
     # ---------- HTTP ----------
