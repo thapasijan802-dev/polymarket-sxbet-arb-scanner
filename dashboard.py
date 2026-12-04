@@ -2287,6 +2287,12 @@ def create_dashboard_app(state: DashboardState) -> FastAPI:
                 raise HTTPException(status_code=400, detail="Cannot arm LIVE: Polymarket geoblock is active")
             if state.executor.kill_switch_engaged:
                 raise HTTPException(status_code=400, detail="Cannot arm LIVE: Kill Switch is engaged (reset first)")
+            if state.executor.poly_signing_blocked():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Cannot arm LIVE: Polymarket rejected order signatures ({state.executor.poly_signing_error[:120]}); "
+                    "run a signing check after the venue issue is resolved",
+                )
             sample_tid = next(iter(state.scanner.get_poly_token_ids()), "")
             pf = await state.executor.run_live_preflight(sample_poly_token_id=sample_tid)
             if not pf.get("ready"):

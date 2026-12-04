@@ -1002,7 +1002,8 @@ def test_preflight_depth_balance_guard_and_leg2_recovery_and_bailout(tmp_path: P
         assert ex.kill_switch_engaged is True  # any Leg-2 failure persists the kill switch first
         assert "LEG2_REJECTED_OR_UNFILLED" in ex.kill_switch_reason
 
-        # 5. SX fills, Polymarket misses and the book runs away -> UNHEDGED_CRITICAL (SX bets cannot be unwound)
+        # 5. SX fills, Polymarket misses and the book runs away -> SX self-hedge on the opposite SX side neutralises
+        #    the position (Dec-4 incident fix); kill switch stays engaged because Polymarket is the failing venue.
         await ex.clear_dedup_locks()
         ex.set_kill_switch(False, reason="test_manual_reset")
         ex._cached_balances_ts = 0.0
@@ -1017,6 +1018,23 @@ def test_preflight_depth_balance_guard_and_leg2_recovery_and_bailout(tmp_path: P
             patch.object(ex, "prewarm_polymarket", AsyncMock(return_value=(True, "OK"))),
             patch.object(ex, "_submit_sx_fok", side_effect=_sx_fill),
             patch.object(ex, "_submit_poly_fok", side_effect=_poly_miss_runaway),
+        ):
+            rec_hedged = await ex.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
+        assert rec_hedged is not None and rec_hedged.status == "SX_SELF_HEDGED", rec_hedged and rec_hedged.notes
+        assert runaway["n"] == 1
+        assert ex.kill_switch_engaged is True
+
+        # 5b. Same failure but the SX self-hedge is impossible (no opposite liquidity) -> UNHEDGED_CRITICAL + kill switch
+        await ex.clear_dedup_locks()
+        ex.set_kill_switch(False, reason="test_manual_reset")
+        ex._cached_balances_ts = 0.0
+        runaway["n"] = 0
+        state["poly_ask_px"] = "0.45"
+        with (
+            patch.object(ex, "prewarm_polymarket", AsyncMock(return_value=(True, "OK"))),
+            patch.object(ex, "_submit_sx_fok", side_effect=_sx_fill),
+            patch.object(ex, "_submit_poly_fok", side_effect=_poly_miss_runaway),
+            patch.object(ex, "_sx_self_hedge", AsyncMock(return_value=None)),
         ):
             rec_unh = await ex.on_arb_signal(pair, res, p_poly=0.45, poly_size_shares=100.0, o_sx=2.10, sx_size_usd=25.0)
         assert rec_unh is not None and rec_unh.status == "UNHEDGED_CRITICAL", rec_unh and rec_unh.notes

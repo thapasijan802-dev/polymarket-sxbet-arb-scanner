@@ -179,6 +179,8 @@ class ExecutionRecord(BaseModel):
         "SKIP_ALREADY_EXPOSED",
         "SKIP_SIZE_INFEASIBLE_UNDER_5USD_CAP",
         "SKIP_THIN_LEG2_LIQUIDITY",
+        "SX_SELF_HEDGED",
+        "SKIP_POLY_SIGNING_BROKEN",
     ]
     trigger_ts_ms: int
     leg1_ack_ts_ms: int = 0

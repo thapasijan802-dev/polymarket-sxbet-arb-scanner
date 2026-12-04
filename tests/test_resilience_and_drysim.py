@@ -226,3 +226,78 @@ def test_maker_taker_sim_records_and_summarizes(tmp_path: Path) -> None:
     sc._pairs["mk"].sport = "esports"  # type: ignore[attr-defined]
     sc.settings.blocked_sports = frozenset({"esports"})
     assert sim.run_once(now + 9000)["synced_evaluated"] == 0  # blocked sports never simulated
+
+
+# ---------------------------------------------------------------- one-leg failure protection (Dec-4 incident)
+
+
+def test_plan_sx_self_hedge_matches_manual_hedge_a() -> None:
+    from executor import plan_sx_self_hedge
+
+    x, locked = plan_sx_self_hedge(2.97, 1.7021276094276094, 2.3880597014925375, 0.01)
+    assert x == pytest.approx(2.12, abs=0.01)  # the exact stake computed for hedge A
+    assert locked == pytest.approx(-0.06, abs=0.01)
+    assert plan_sx_self_hedge(0.0, 1.7, 2.3, 0.01) is None and plan_sx_self_hedge(2.0, 1.7, 1.0, 0.01) is None
+
+
+def test_poly_signature_rejection_detection() -> None:
+    from executor import is_poly_signature_rejection
+
+    assert is_poly_signature_rejection("PolyApiException[status_code=400, error_message={'error': 'invalid POLY_1271 signature: signature does not match order hash'}]")
+    assert is_poly_signature_rejection("signer address has to be the address of the API KEY")
+    assert not is_poly_signature_rejection("order couldn't be fully filled or killed")
+    assert not is_poly_signature_rejection("insufficient balance")
+
+
+def test_signing_breaker_persists_across_processes_and_blocks_live_leg1(tmp_path: Path) -> None:
+    s = Settings(dry_run=True, live_trading_enabled=False, sqlite_db_path=tmp_path / "b.db")
+    a, b = ArbExecutor(s), ArbExecutor(s)
+    assert not a.poly_signing_blocked() and not b.poly_signing_blocked()
+    a.trip_poly_signing_breaker("invalid POLY_1271 signature")
+    b._breaker_read_ts = 0.0  # force re-read (normally <=15s)
+    assert b.poly_signing_blocked() and "POLY_1271" in b.poly_signing_error  # second process sees it
+    a.clear_poly_signing_breaker()
+    b._breaker_read_ts = 0.0
+    assert not b.poly_signing_blocked()
+    for ex in (a, b):
+        asyncio.run(ex.http.aclose())
+
+
+def test_sx_self_hedge_neutralises_failed_poly_leg(tmp_path: Path) -> None:
+    from executor import MicroSizePlan
+    from models import MatchedPair
+
+    s = Settings(dry_run=True, live_trading_enabled=False, sqlite_db_path=tmp_path / "h.db")
+    ex = ArbExecutor(s)
+    pair = MatchedPair(
+        match_key="t:0xh:2", sport="esports", league="CS", event_title="Team Falcons vs NIP", kickoff_ts=time.time() + 3600,
+        poly_event_id="e", poly_market_id="m", poly_condition_id="c", poly_question="Map Handicap: FAL (-1.5) vs NIP (+1.5)",
+        poly_outcome="Team Falcons", poly_token_id="t", sx_event_id="s", sx_market_hash="0xh", sx_market_type=3,
+        sx_outcome_one="Team Falcons -1.5", sx_outcome_two="NIP +1.5", sx_side=2, sx_target_outcome_name="NIP +1.5",
+        sx_line=-1.5, settlement_rule="r", confidence=0.99, matched_at_ts=time.time(),
+    )
+    plan = MicroSizePlan(eligible=True, reason="", first_venue="sxbet", second_venue="polymarket", payout_shares=5.0,
+                         poly_limit_price=0.39, poly_usd_spend=1.95, sx_min_taker_odds=1.70, sx_stake_usd=2.97, expected_profit_usd=0.04)
+    sent: dict = {}
+
+    async def fake_book(h: str, side: int) -> dict:
+        assert side == 1  # the OPPOSITE outcome of the filled SX side
+        return {"best_odds": 2.388, "best_size_usd": 12.56}
+
+    async def fake_fok(p: MatchedPair, min_odds: float, stake: float) -> dict:
+        sent.update(side=p.sx_side, target=p.sx_target_outcome_name, stake=stake)
+        return {"filled": True, "fill_odds": 2.388, "stake_usd": stake, "order_hash": "0xhedge"}
+
+    ex._fetch_sx_book_summary = fake_book  # type: ignore[method-assign]
+    ex._submit_sx_fok = fake_fok  # type: ignore[method-assign]
+    out = asyncio.run(ex._sx_self_hedge(pair, plan, {"stake_usd": 2.97, "fill_odds": 1.7021}, 0.025))
+    assert out is not None and out[0] == "SX_SELF_HEDGED"
+    assert sent == {"side": 1, "target": "Team Falcons -1.5", "stake": pytest.approx(2.12, abs=0.01)}
+    assert out[2]["locked_pnl"] == pytest.approx(-0.06, abs=0.01)
+
+    async def bad_book(h: str, side: int) -> dict:  # hedge would lock a large loss -> refuse, stay CRITICAL
+        return {"best_odds": 1.30, "best_size_usd": 50.0}
+
+    ex._fetch_sx_book_summary = bad_book  # type: ignore[method-assign]
+    assert asyncio.run(ex._sx_self_hedge(pair, plan, {"stake_usd": 2.97, "fill_odds": 1.7021}, 0.025)) is None
+    asyncio.run(ex.http.aclose())

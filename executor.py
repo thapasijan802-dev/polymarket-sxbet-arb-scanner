@@ -84,6 +84,28 @@ TRADES_CSV_HEADERS = [
 ]
 
 
+def is_poly_signature_rejection(msg: str) -> bool:
+    """Server-side signature rejection (not a liquidity/FOK miss): e.g. 'invalid POLY_1271 signature'."""
+    low = str(msg).lower()
+    if "signer address" in low:
+        return True
+    return "signature" in low and ("invalid" in low or "does not match" in low or "signer" in low)
+
+
+def plan_sx_self_hedge(stake: float, odds: float, opp_odds: float, win_fee: float) -> tuple[float, float] | None:
+    """Equalising opposite-side SX stake ``x`` and the resulting locked P&L for an existing back bet.
+
+    Existing: back A for ``stake`` at ``odds``. Hedge: back not-A for ``x`` at ``opp_odds``.
+    A wins:     stake*(odds-1)*(1-fee) - x
+    not-A wins: x*(opp_odds-1)*(1-fee) - stake      -> equal when x = (W + stake) / (1 + (opp_odds-1)*(1-fee))
+    """
+    if stake <= 0.0 or odds <= 1.0 or opp_odds <= 1.0:
+        return None
+    w = stake * (odds - 1.0) * (1.0 - win_fee)
+    x = round((w + stake) / (1.0 + (opp_odds - 1.0) * (1.0 - win_fee)), 2)
+    return x, round(w - x, 4)
+
+
 @dataclass(slots=True, frozen=True)
 class MicroSizePlan:
     """Validated micro-bankroll execution sizing and leg order."""
@@ -280,6 +302,9 @@ class ArbExecutor:
         self._exposure_snapshot: dict[str, Any] | None = None
         self._exposure_snapshot_ts: float = 0.0
         self._recovery_bypass_trade_id: str = ""
+        # Polymarket signature circuit breaker (server rejecting valid-looking signed orders, e.g. POLY_1271 issue)
+        self.poly_signing_broken_until: float = 0.0
+        self.poly_signing_error: str = ""
         self._soccer_1x2_logged: set[str] = set()
         self._pair_cache: dict[str, MatchedPair] = {}
         self._hydrate_kill_switch_sync()
@@ -1189,6 +1214,8 @@ class ArbExecutor:
                         return {"filled": True, "order_id": "", "fill_price": rec[1], "shares_filled": rec[0],
                                 "usd_spent": rec[0] * rec[1], "reconciled": True}
                 logger.warning("Polymarket FOK order error for %s: %s", pair.match_key, exc)
+                if is_poly_signature_rejection(msg):
+                    self.trip_poly_signing_breaker(msg)
                 return {
                     "filled": False,
                     "order_id": "",
@@ -1231,6 +1258,8 @@ class ArbExecutor:
                     taking, making, success = rec[0], rec[0] * rec[1], True
             fill_price = (making / taking) if taking > 0.0 and making > 0.0 else limit_price
             filled = success and taking > 0.0
+            if filled and self.poly_signing_broken_until:
+                self.clear_poly_signing_breaker()  # a real accepted+filled order proves signing works again
             definitive = filled or status_str in {"CANCELED", "CANCELLED", "REJECTED", "UNMATCHED"} or (
                 not order_id and not bool((res or {}).get("success"))
             )
@@ -1626,6 +1655,11 @@ class ArbExecutor:
                 logger.info("SOCCER_1X2_DISABLED | %s | excluded from execution (ALLOW_SOCCER_1X2_BINARY=False)", pair.event_title)
             return None
         if self._in_flight >= self.settings.max_concurrent_live_trades:
+            return None
+        if self.is_live_active and self.poly_signing_blocked():
+            if pair.match_key not in self._soccer_1x2_logged:
+                self._soccer_1x2_logged.add(pair.match_key)
+                logger.warning("POLY_SIGNING_BROKEN | %s | live leg-1 suppressed (%s)", pair.event_title, self.poly_signing_error[:120])
             return None
 
         async with self._exec_lock:
@@ -2298,6 +2332,93 @@ class ArbExecutor:
 
         return True, "OK", live_plan, live_res, live_poly_px, live_sx_odds, balances
 
+    _BREAKER_KEY = "poly_signing_breaker"
+
+    def _sync_breaker_from_db(self) -> None:
+        """Shared across processes (service, one-off scripts) via SQLite engine_state; re-read at most every 15s."""
+        now = time.time()
+        if now - getattr(self, "_breaker_read_ts", 0.0) < 15.0:
+            return
+        self._breaker_read_ts = now
+        try:
+            with sqlite3.connect(f"file:{self.settings.sqlite_db_path}?mode=ro", uri=True, timeout=2.0) as c:
+                row = c.execute("SELECT value FROM engine_state WHERE key=?", (self._BREAKER_KEY,)).fetchone()
+            if row:
+                d = json.loads(row[0])
+                self.poly_signing_broken_until = float(d.get("until") or 0.0)
+                self.poly_signing_error = str(d.get("error") or "")
+        except (sqlite3.Error, ValueError, TypeError):
+            pass
+
+    def _persist_breaker(self) -> None:
+        try:
+            from dbutil import write_conn
+
+            with write_conn(self.settings.sqlite_db_path) as c:
+                c.execute("CREATE TABLE IF NOT EXISTS engine_state (key TEXT PRIMARY KEY, value TEXT, updated_at_ts REAL)")
+                c.execute(
+                    "INSERT OR REPLACE INTO engine_state VALUES (?,?,?)",
+                    (self._BREAKER_KEY, json.dumps({"until": self.poly_signing_broken_until, "error": self.poly_signing_error}), time.time()),
+                )
+        except Exception as exc:
+            logger.warning("poly signing breaker persist failed: %s", exc)
+        self._breaker_read_ts = time.time()
+
+    def poly_signing_blocked(self, now: float | None = None) -> bool:
+        self._sync_breaker_from_db()
+        return (now or time.time()) < self.poly_signing_broken_until
+
+    def trip_poly_signing_breaker(self, err: str, hold_sec: float = 6 * 3600.0) -> None:
+        """Polymarket rejected an order's SIGNATURE: halt live leg-1 sends (all processes) for ``hold_sec``."""
+        self.poly_signing_broken_until = time.time() + hold_sec
+        self.poly_signing_error = str(err)[:300]
+        self._persist_breaker()
+        logger.critical("POLYMARKET SIGNING BREAKER TRIPPED for %.0fh: %s", hold_sec / 3600.0, self.poly_signing_error)
+
+    def clear_poly_signing_breaker(self) -> None:
+        self.poly_signing_broken_until = 0.0
+        self.poly_signing_error = ""
+        self._persist_breaker()
+
+    async def _sx_self_hedge(
+        self, pair: MatchedPair, plan: MicroSizePlan, leg1_res: dict[str, Any], tol: float
+    ) -> tuple[str, dict[str, Any], dict[str, Any] | None, str] | None:
+        """Back the opposite outcome of the SAME SX market at an equalising stake (pre-match only)."""
+        stake = float(leg1_res.get("stake_usd") or 0.0)
+        odds = float(leg1_res.get("fill_odds") or plan.sx_min_taker_odds)
+        if stake <= 0.0 or odds <= 1.0 or time.time() >= pair.kickoff_ts:
+            return None
+        opp_side = 2 if pair.sx_side == 1 else 1
+        opp_name = pair.sx_outcome_one if opp_side == 1 else pair.sx_outcome_two
+        try:
+            book = await self._fetch_sx_book_summary(pair.sx_market_hash, opp_side)
+        except Exception as exc:
+            logger.warning("SX self-hedge book fetch failed: %s", exc)
+            return None
+        o2 = float(book.get("best_odds") or 0.0)
+        depth = float(book.get("best_size_usd") or 0.0)
+        hedge = plan_sx_self_hedge(stake, odds, o2, self.settings.sx_win_fee)
+        if hedge is None:
+            return None
+        x, locked = hedge
+        loss_cap = max(0.10, tol * (stake + x))
+        if x < SX_EXCHANGE_MIN_USD or x > HARD_MAX_TOTAL_TRADE_USD or depth < x or locked < -loss_cap:
+            logger.warning(
+                "SX self-hedge rejected: stake=$%.2f depth=$%.2f locked=%+.2f cap=-%.2f", x, depth, locked, loss_cap
+            )
+            return None
+        opp_pair = pair.model_copy(update={"sx_side": opp_side, "sx_target_outcome_name": opp_name})
+        res = await self._submit_sx_fok(opp_pair, max(1.001, o2 * 0.995), x)
+        if not res.get("filled"):
+            logger.warning("SX self-hedge FOK not filled: %s", res.get("error"))
+            return None
+        res = {**res, "self_hedge_stake": x, "self_hedge_side": opp_side, "locked_pnl": locked, "orig_stake": stake, "orig_odds": odds}
+        note = (
+            f"Polymarket leg failed; SX self-hedged: backed {opp_name!r} ${x:.2f} @ {res.get('fill_odds', o2):.4f} "
+            f"against {pair.sx_target_outcome_name!r} ${stake:.2f} @ {odds:.4f} -> locked {locked:+.2f}"
+        )
+        return "SX_SELF_HEDGED", {}, res, note
+
     async def _recover_or_bailout_leg2(
         self,
         pair: MatchedPair,
@@ -2376,6 +2497,13 @@ class ArbExecutor:
                             )
             except Exception as exc:
                 logger.warning("Poly Leg2 recovery attempt failed: %s", exc)
+
+        # Step C: Leg 1 filled on SX and Polymarket could not be completed -> back the OPPOSITE SX side so the
+        # position is neutral (bounded locked loss) instead of leaving a naked one-sided bet.
+        if plan.first_venue == "sxbet":
+            hedged = await self._sx_self_hedge(pair, plan, leg1_res, tol)
+            if hedged is not None:
+                return hedged
 
         # Step B: If Leg 1 filled on Polymarket and SX hedge failed, unwind Polymarket outcome via FAK SELL
         if plan.first_venue == "polymarket":
@@ -2834,6 +2962,33 @@ class ArbExecutor:
                     notes=f"thin-first={plan.first_venue}; {rec_note}",
                 )
                 await self.persist_record(rec)
+                return rec
+
+            if outcome_status == "SX_SELF_HEDGED" and rec_sx is not None:
+                self.set_kill_switch(True, reason=f"SX_SELF_HEDGED trade_id={trade_id} (Polymarket leg failed; position neutralised)")
+                rec = ExecutionRecord(
+                    trade_id=trade_id,
+                    mode="LIVE",
+                    match_key=pair.match_key,
+                    event_name=pair.event_title,
+                    status="SX_SELF_HEDGED",
+                    trigger_ts_ms=trigger_ms,
+                    leg1_ack_ts_ms=leg1_ack_ms,
+                    leg2_ack_ts_ms=leg2_ack_ms,
+                    total_exec_ms=total_ms,
+                    poly_side=pair.poly_outcome,
+                    sx_side=pair.sx_side,
+                    intended_sx_odds=o_sx,
+                    actual_sx_fill_odds=float(rec_sx.get("orig_odds") or 0.0),
+                    sx_stake_usd=float(rec_sx.get("orig_stake") or 0.0) + float(rec_sx.get("self_hedge_stake") or 0.0),
+                    sx_order_hash=str(rec_sx.get("order_hash") or ""),
+                    intended_eff_cost=res.p_total,
+                    intended_net_margin_pct=res.net_margin * 100.0,
+                    expected_locked_profit_usd=float(rec_sx.get("locked_pnl") or 0.0),
+                    notes=rec_note,
+                )
+                await self.persist_record(rec)
+                logger.critical("SX_SELF_HEDGED | %s | trade_id=%s | %s", pair.event_title, trade_id, rec_note)
                 return rec
 
             if outcome_status == "BAILOUT_UNWOUND":
