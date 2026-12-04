@@ -126,7 +126,7 @@ class LimitlessAdapter(VenueAdapter):
         self.http = http_client or httpx.AsyncClient(
             http2=False,
             timeout=httpx.Timeout(10.0, connect=5.0),
-            limits=httpx.Limits(max_connections=12, max_keepalive_connections=6, keepalive_expiry=30.0),
+            limits=httpx.Limits(max_connections=12, max_keepalive_connections=6, keepalive_expiry=15.0),
             headers={"User-Agent": "arb-scanner/1.0"},
         )
         env_rate = os.getenv("LIMITLESS_TAKER_FEE_RATE")

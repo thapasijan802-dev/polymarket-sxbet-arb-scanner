@@ -411,8 +411,8 @@ def test_sx_default_client_uses_http11_bounded_pool() -> None:
 
         # Pool sized to the client-wide snapshot cap so every in-flight connection is kept alive and reused
         assert pool._max_connections == SNAPSHOT_GLOBAL_CONCURRENCY + 4
-        assert pool._max_keepalive_connections == SNAPSHOT_GLOBAL_CONCURRENCY + 4
-        assert pool._keepalive_expiry == pytest.approx(60.0)
+        assert pool._max_keepalive_connections == SNAPSHOT_GLOBAL_CONCURRENCY
+        assert pool._keepalive_expiry == pytest.approx(15.0)
         await client.close()
 
     asyncio.run(_run())

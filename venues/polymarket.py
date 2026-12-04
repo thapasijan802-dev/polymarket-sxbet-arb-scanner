@@ -372,7 +372,7 @@ class PolymarketClient:
         self.http = http_client or httpx.AsyncClient(
             http2=True,
             timeout=httpx.Timeout(12.0, connect=6.0),
-            limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=50, keepalive_expiry=15.0),
         )
         self.proxy_http = (
             httpx.AsyncClient(

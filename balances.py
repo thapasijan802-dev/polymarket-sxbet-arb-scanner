@@ -50,7 +50,9 @@ class VenueBalanceStore:
             return
         payload = json.dumps({v: {"usd": d["usd"], "ts": d["ts"], "source": d["source"]} for v, d in self._b.items()})
         try:
-            with closing(sqlite3.connect(self.db_path, timeout=3.0)) as c, c:
+            from dbutil import write_conn
+
+            with write_conn(self.db_path) as c:
                 c.execute(
                     "CREATE TABLE IF NOT EXISTS engine_state (key TEXT PRIMARY KEY, value TEXT, updated_at_ts REAL)"
                 )

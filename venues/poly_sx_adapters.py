@@ -88,13 +88,10 @@ class PolymarketAdapter(VenueAdapter):
             return []
         if self._conv_cache is not None and self._conv_cache[0] == cat[0]:
             return list(self._conv_cache[1])  # same catalog sweep: zero CPU re-conversion
-        out: list[CanonicalVenueMarket] = []
-        for i, pm in enumerate(cat[1]):
-            cm = self.to_canonical(pm)
-            if cm is not None:
-                out.append(cm)
-            if i and i % 2000 == 0:
-                await asyncio.sleep(0)  # 50k-market conversion must never monopolise the event loop
+        # 50k-market conversion runs in a worker thread: the event loop must keep answering WS pings
+        out: list[CanonicalVenueMarket] = await asyncio.to_thread(
+            lambda: [cm for cm in (self.to_canonical(pm) for pm in cat[1]) if cm is not None]
+        )
         self._conv_cache = (cat[0], out)
         self.stats["markets"] = len(out)
         return list(out)
@@ -170,13 +167,9 @@ class SXBetAdapter(VenueAdapter):
             return []
         if self._conv_cache is not None and self._conv_cache[0] == cat[0]:
             return list(self._conv_cache[1])
-        out: list[CanonicalVenueMarket] = []
-        for i, sm in enumerate(cat[2]):
-            cm = self.to_canonical(sm)
-            if cm is not None:
-                out.append(cm)
-            if i and i % 2000 == 0:
-                await asyncio.sleep(0)
+        out: list[CanonicalVenueMarket] = await asyncio.to_thread(
+            lambda: [cm for cm in (self.to_canonical(sm) for sm in cat[2]) if cm is not None]
+        )
         self._conv_cache = (cat[0], out)
         self.stats["markets"] = len(out)
         return list(out)

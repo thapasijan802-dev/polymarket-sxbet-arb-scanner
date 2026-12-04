@@ -209,7 +209,7 @@ def test_limitless_six_decimal_size_scaling_and_sorting() -> None:
 
 def test_limitless_fee_never_zero_and_venue_bps_override() -> None:
     assert limitless_cost(0.5) > 0.5
-    assert limitless_cost(0.5) == pytest.approx(0.5 + 0.075 * 0.25)
+    assert limitless_cost(0.5) == pytest.approx(0.5 + 0.05 * 0.25)
     assert limitless_cost(0.4, fee_bps=150) == pytest.approx(0.4 * 1.015)
     assert limitless_cost(0.5, fee_rate=0.0) == 0.5  # only when explicitly configured to zero
     with pytest.raises(ValueError):
@@ -494,7 +494,7 @@ def test_sx_default_pool_sized_for_connection_reuse() -> None:
         assert pool._http2 is False
         assert client.http._transport._pool is not pool  # catalog sweeps can never starve quote snapshots
         assert pool._max_keepalive_connections >= SNAPSHOT_GLOBAL_CONCURRENCY  # every in-flight conn can be kept alive
-        assert pool._keepalive_expiry == pytest.approx(60.0)
+        assert pool._keepalive_expiry == pytest.approx(15.0)
         await client.close()
 
     asyncio.run(_run())
@@ -561,10 +561,11 @@ def test_limitless_tottenham_1x2_net_margin_reconciles_exactly() -> None:
     lim_yes, model = __import__("math_engine").limitless_cost_for_module(0.566, "COLLATERAL")
     assert model == "collateral_curve_assumed"
     assert (1.0 - (0.46 + 0.566)) == pytest.approx(-0.026)  # gross -2.6%
-    assert (1.0 - (poly_no + lim_yes)) * 100 == pytest.approx(-5.68, abs=0.01)  # net matches the audit output
+    # -5.68% in the Dec-3 audit used the old 0.075 assumed curve; Poly-equivalent 0.05 curve gives -5.07%
+    assert (1.0 - (poly_no + lim_yes)) * 100 == pytest.approx(-5.07, abs=0.01)
     poly_yes = compute_poly_effective_cost(0.55, 0.05)[1]
     lim_no = __import__("math_engine").limitless_cost_for_module(0.476, "COLLATERAL")[0]
-    assert (1.0 - (poly_yes + lim_no)) * 100 == pytest.approx(-5.71, abs=0.01)
+    assert (1.0 - (poly_yes + lim_no)) * 100 == pytest.approx(-5.08, abs=0.01)
 
 
 def test_limitless_fee_model_follows_public_fee_module_type() -> None:
@@ -574,7 +575,7 @@ def test_limitless_fee_model_follows_public_fee_module_type() -> None:
     c_leg, m_leg = limitless_cost_for_module(0.5, None)
     c_bps, m_bps = limitless_cost_for_module(0.5, None, fee_bps=100)
     assert (m_col, m_leg, m_bps) == ("collateral_curve_assumed", "legacy_flat_300bps_assumed", "venue_effectiveFeeBps")
-    assert c_col == pytest.approx(0.5 + 0.075 * 0.25) and c_leg == pytest.approx(0.5 * 1.03) and c_bps == pytest.approx(0.505)
+    assert c_col == pytest.approx(0.5 + 0.05 * 0.25) and c_leg == pytest.approx(0.5 * 1.03) and c_bps == pytest.approx(0.505)
     assert min(c_col, c_leg, c_bps) > 0.5  # never a 0% fee
 
     ad = LimitlessAdapter(http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500))))

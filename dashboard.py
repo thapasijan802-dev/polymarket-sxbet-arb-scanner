@@ -500,6 +500,12 @@ class DashboardState:
         except sqlite3.Error:
             pass
         total_pnl = sum(v["pnl_usd"] for v in by_pair.values())
+        try:
+            from simcompare import summary as _mt_summary
+
+            maker_taker = _mt_summary(self.settings.sqlite_db_path, since)
+        except Exception:
+            maker_taker = {}
         out = {
             "since_ts": since,
             "start_usd": float(self.settings.paper_bankroll_usd),
@@ -507,6 +513,7 @@ class DashboardState:
             "bankroll_usd": round(float(self.settings.paper_bankroll_usd) + total_pnl, 4),
             "sim_fills": int(sum(v["fills"] for v in by_pair.values())),
             "by_venue_pair": by_pair,
+            "maker_taker": maker_taker,
         }
         self._paper_cache = (now, out)
         return out
@@ -582,12 +589,36 @@ class DashboardState:
                     health[k].update(ok=v["ok"], live_capable=False)
         for lbl in ("Poly↔SX", "Poly↔BetDEX", "SX↔BetDEX", "Poly↔Limitless", "SX↔Limitless", "BetDEX↔Limitless"):
             pairs.setdefault(lbl, {"active": 0, "synced": 0, "best_net_margin_pct": None})
+        new24 = self.new_pairs_24h()
+        for lbl, v in pairs.items():
+            v["new_pairs_24h"] = int(new24.get(lbl, 0))
         return {
+            "new_pairs_24h_total": int(sum(new24.values())),
             "pairs": pairs,
             "total_active": int(sum(v["active"] for v in pairs.values())),
             "total_synced": int(sum(v["synced"] for v in pairs.values())),
             "health": health,
         }
+
+    def new_pairs_24h(self) -> dict[str, int]:
+        """Pairs first matched in the last 24h per venue pair (matched_pairs + xv_pairs), cached 60s."""
+        now = time.time()
+        cached = getattr(self, "_new24_cache", None)
+        if cached and now - cached[0] < 60.0:
+            return cached[1]
+        out: dict[str, int] = {}
+        try:
+            with sqlite3.connect(f"file:{self.settings.sqlite_db_path}?mode=ro", uri=True, timeout=3.0) as c:
+                out["Poly↔SX"] = int(c.execute("SELECT COUNT(*) FROM matched_pairs WHERE matched_at_ts >= ?", (now - 86400,)).fetchone()[0])
+                try:
+                    for va, vb, n in c.execute("SELECT venue_a, venue_b, COUNT(*) FROM xv_pairs WHERE matched_ts >= ? GROUP BY 1,2", (now - 86400,)):
+                        out[venue_pair_label(va, vb)] = int(n)
+                except sqlite3.Error:
+                    pass
+        except sqlite3.Error:
+            pass
+        self._new24_cache = (now, out)
+        return out
 
     def record_metrics(self, now: float | None = None) -> int:
         """Persist one time-series point per venue pair (charts). Returns rows written."""
@@ -597,7 +628,9 @@ class DashboardState:
         rows = [(round(now, 1), lbl, int(v["active"]), int(v["synced"]), v["best_net_margin_pct"]) for lbl, v in ov["pairs"].items()]
         rows.append((round(now, 1), "ALL", ov["total_active"], ov["total_synced"], None))
         try:
-            with closing(sqlite3.connect(self.settings.sqlite_db_path, timeout=5.0)) as c, c:
+            from dbutil import write_conn
+
+            with write_conn(self.settings.sqlite_db_path) as c:
                 c.execute(
                     "CREATE TABLE IF NOT EXISTS dash_metrics (ts REAL, venue_pair TEXT, active INTEGER, synced INTEGER, "
                     "best_net_margin_pct REAL, PRIMARY KEY (ts, venue_pair))"

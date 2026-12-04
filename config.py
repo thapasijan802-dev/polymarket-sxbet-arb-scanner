@@ -82,7 +82,12 @@ class Settings(BaseModel):
     prune_started_pairs: bool = Field(default=True)
     # Multi-venue (BetDEX / Limitless) simulate-only engine; never places orders
     xvenue_enabled: bool = Field(default=True)
-    paper_bankroll_usd: float = Field(default=1000.0, ge=0.0)
+    paper_bankroll_usd: float = Field(default=100.0, ge=0.0)
+    dry_run_min_stake_usd: float = Field(default=1.0, ge=1.0)
+    dry_run_max_stake_usd: float = Field(default=5.0, ge=1.0, le=50.0)
+    dry_run_maker_taker_sim: bool = Field(default=True)
+    # Field default False keeps direct Settings() on live-equivalent sizing; production env default is True
+    dry_run_paper_sizing: bool = Field(default=False)
     limitless_wallet_address: str = Field(default="")
     xvenue_venues: frozenset[str] = Field(default_factory=lambda: frozenset({"polymarket", "sxbet", "betdex", "limitless"}))
     xvenue_quote_interval_sec: float = Field(default=10.0, ge=2.0)
@@ -229,7 +234,11 @@ def get_settings() -> Settings:
         gemini_verify_concurrency=_parse_int(os.getenv("GEMINI_VERIFY_CONCURRENCY"), 8),
         prune_started_pairs=_parse_bool(os.getenv("PRUNE_STARTED_PAIRS"), True),
         xvenue_enabled=_parse_bool(os.getenv("XVENUE_ENABLED"), True),
-        paper_bankroll_usd=_parse_float(os.getenv("PAPER_BANKROLL_USD"), 1000.0),
+        paper_bankroll_usd=_parse_float(os.getenv("DRY_RUN_PAPER_BANKROLL_USD") or os.getenv("PAPER_BANKROLL_USD"), 100.0),
+        dry_run_min_stake_usd=max(1.0, _parse_float(os.getenv("DRY_RUN_MIN_STAKE_USD"), 1.0)),
+        dry_run_max_stake_usd=min(50.0, max(1.0, _parse_float(os.getenv("DRY_RUN_MAX_STAKE_USD"), 5.0))),
+        dry_run_maker_taker_sim=_parse_bool(os.getenv("DRY_RUN_MAKER_TAKER_SIM"), True),
+        dry_run_paper_sizing=_parse_bool(os.getenv("DRY_RUN_PAPER_SIZING"), True),
         limitless_wallet_address=os.getenv("LIMITLESS_WALLET_ADDRESS", "").strip(),
         xvenue_venues=frozenset(
             x.strip().lower()

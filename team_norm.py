@@ -193,8 +193,10 @@ class AliasCache:
         rows = [(*k, al, now) for k, al in self._pending.items()]
         self._pending.clear()
         try:
-            with self._lock, closing(sqlite3.connect(self.db_path, timeout=5.0)) as c, c:
-                c.executemany("INSERT OR REPLACE INTO xv_alias_cache VALUES (?,?,?,?,?,?)", rows)
+            from dbutil import write_many
+
+            with self._lock:
+                write_many(self.db_path, "INSERT OR REPLACE INTO xv_alias_cache VALUES (?,?,?,?,?,?)", rows)
         except sqlite3.Error as exc:
             logger.warning("alias cache flush failed (%d rows): %s", len(rows), exc)
 

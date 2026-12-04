@@ -122,6 +122,7 @@ _RETRYABLE_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
 # engine). Per-call semaphores multiplied (16 x callers) and exceeded the keep-alive pool, forcing a fresh TCP+TLS
 # handshake per burst request -> ConnectTimeout. Pool below is sized to this cap so connections are reused.
 SNAPSHOT_GLOBAL_CONCURRENCY = 20
+POOL_RECYCLE_FAILURES = 20
 try:  # h2 may surface ConnectionTerminated raw if a caller injects an HTTP/2 client
     from h2.exceptions import ProtocolError as _H2ProtocolError
 
@@ -156,20 +157,15 @@ class SXBetClient:
             http2=False,
             headers=headers,
             timeout=httpx.Timeout(10.0, connect=5.0),
-            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=8, keepalive_expiry=15.0),
         )
         # Dedicated orderbook-snapshot client: its own warm keep-alive pool sized to the global cap, so a catalog
         # burst can never starve quote refreshes (that contention stretched the full sweep from ~40s to 282s).
-        self._snap_http = http_client or httpx.AsyncClient(
-            http2=False,
-            headers=headers,
-            timeout=httpx.Timeout(10.0, connect=5.0),
-            limits=httpx.Limits(
-                max_connections=SNAPSHOT_GLOBAL_CONCURRENCY + 4,
-                max_keepalive_connections=SNAPSHOT_GLOBAL_CONCURRENCY + 4,
-                keepalive_expiry=60.0,
-            ),
-        )
+        self._snap_headers = headers
+        self._snap_http = http_client or self._make_snap_client()
+        self._snap_failures: list[float] = []
+        self._last_recycle_ts = 0.0
+        self.pool_recycles = 0
         self._snap_sem = asyncio.Semaphore(SNAPSHOT_GLOBAL_CONCURRENCY)
         self.snapshot_retries = 0
         self._versions: dict[str, str] = {}
@@ -179,6 +175,44 @@ class SXBetClient:
         self.active_leagues: list[dict[str, Any]] = []
         self.active_sports_count: int = 0
         self.active_leagues_count: int = 0
+
+    def _make_snap_client(self) -> httpx.AsyncClient:
+        # Short keep-alive: SX closes idle sockets server-side; long expiry left them in CLOSE-WAIT inside the pool.
+        return httpx.AsyncClient(
+            http2=False,
+            headers=self._snap_headers,
+            timeout=httpx.Timeout(10.0, connect=5.0, pool=10.0),
+            limits=httpx.Limits(
+                max_connections=SNAPSHOT_GLOBAL_CONCURRENCY + 4,
+                max_keepalive_connections=SNAPSHOT_GLOBAL_CONCURRENCY,
+                keepalive_expiry=15.0,
+            ),
+        )
+
+    def _note_pool_failure(self) -> None:
+        """Rebuild the snapshot pool when PoolTimeout/ConnectTimeout spike (dead sockets wedged in the pool)."""
+        now = time.time()
+        self._snap_failures = [t for t in self._snap_failures if now - t < 60.0]
+        self._snap_failures.append(now)
+        if not self._owns_client or len(self._snap_failures) < POOL_RECYCLE_FAILURES or now - self._last_recycle_ts < 60.0:
+            return
+        old = self._snap_http
+        self._snap_http = self._make_snap_client()
+        self._last_recycle_ts = now
+        self._snap_failures.clear()
+        self.pool_recycles += 1
+        logger.warning("SX snapshot pool recycled (#%d) after %d pool/connect timeouts in 60s", self.pool_recycles, POOL_RECYCLE_FAILURES)
+
+        async def _close_old() -> None:
+            try:
+                await old.aclose()
+            except Exception:
+                pass
+
+        try:
+            asyncio.get_running_loop().create_task(_close_old())
+        except RuntimeError:
+            pass
 
     async def close(self) -> None:
         if self._owns_client:
@@ -400,6 +434,8 @@ class SXBetClient:
                     s1, s2, _ = await self.fetch_orderbook_snapshot(mh)
                     results[mh] = (s1, s2)
                 except Exception as exc:
+                    if isinstance(exc, (httpx.PoolTimeout, httpx.ConnectTimeout)):
+                        self._note_pool_failure()
                     if "429" not in str(exc):
                         logger.warning("SX Bet snapshot failed for %s: %s: %s", mh, type(exc).__name__, exc)
 
@@ -661,7 +697,7 @@ class SXBetClient:
                 raise
             except Exception as exc:
                 logger.warning(
-                    "SX Bet WS disconnected (%s: %s); wiping quotes and backing off %.1fs",
+                    "SX Bet WS disconnected (%s: %s); quotes kept in 20s grace, reconnecting in %.1fs",
                     type(exc).__name__,
                     exc,
                     backoff,

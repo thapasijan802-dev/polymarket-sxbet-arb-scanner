@@ -149,6 +149,7 @@ def size_micro_bankroll_trade(
     min_net_margin: float = 0.0,
     max_net_margin: float = 0.0,
     depth_cushion_mult: float = 1.0,
+    dry_run_hard_cap_usd: float | None = None,
 ) -> MicroSizePlan:
     """Profit-maximizing equal-payout sizing under a HARD combined cap of ``min(max_total_stake_usd, $5.00)``.
 
@@ -185,13 +186,16 @@ def size_micro_bankroll_trade(
         poly_depth_payout = min(poly_depth_payout, max_stake_per_leg_usd / res.c_poly)
         sx_depth_payout = min(sx_depth_payout, max_stake_per_leg_usd / res.c_sx)
     poly_min_payout = max(POLY_LIMIT_MIN_SHARES, poly_min_order_size) if use_poly_limit_min_shares else 0.0
-    cap = HARD_MAX_TOTAL_TRADE_USD if max_total_stake_usd <= 0.0 else min(max_total_stake_usd, HARD_MAX_TOTAL_TRADE_USD)
+    # Live: HARD $5 ceiling, always. Dry-run only: the caller may pass a paper ceiling (2 x DRY_RUN_MAX_STAKE_USD).
+    hard_cap = HARD_MAX_TOTAL_TRADE_USD if dry_run_hard_cap_usd is None else float(dry_run_hard_cap_usd)
+    cap = hard_cap if max_total_stake_usd <= 0.0 else min(max_total_stake_usd, hard_cap)
 
     opt = compute_optimal_arb_stakes(
         c_poly=res.c_poly,
         c_sx=res.c_sx,
         min_leg_stake_usd=min_leg,
         max_total_trade_usd=cap,
+        hard_cap_usd=hard_cap,
         min_net_margin=min_net_margin,
         max_net_margin=max_net_margin,
         avail_poly_usd=max_poly_wallet_usd if (max_poly_wallet_usd is not None and max_poly_wallet_usd > 0.0) else None,
@@ -205,7 +209,7 @@ def size_micro_bankroll_trade(
 
     # Hard assertions immediately before any order can be built from this plan
     assert opt.stake_poly_usd + 1e-9 >= min_leg and opt.stake_sx_usd + 1e-9 >= min_leg
-    assert opt.stake_poly_usd + opt.stake_sx_usd <= cap + 1e-9 <= HARD_MAX_TOTAL_TRADE_USD + 2e-9
+    assert opt.stake_poly_usd + opt.stake_sx_usd <= cap + 1e-9 <= hard_cap + 2e-9
     assert opt.profit_if_poly_wins >= 0.01 - 1e-9 and opt.profit_if_sx_wins >= 0.01 - 1e-9
 
     poly_cap_px = round_price_to_tick(p_poly * (1.0 + max_slippage_bps / 10_000.0), poly_tick_size)
@@ -248,7 +252,7 @@ class ArbExecutor:
         self.http = http_client or httpx.AsyncClient(
             http2=False,
             timeout=httpx.Timeout(10.0, connect=5.0),
-            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=30.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=6, keepalive_expiry=15.0),
         )
         self._owns_poly_http = http_client is None
         self.poly_http = http_client or httpx.AsyncClient(
@@ -1827,15 +1831,18 @@ class ArbExecutor:
         )
 
         min_shares, tick_size = self._poly_constraints_fn(pair.poly_token_id)
+        # Paper sizing: dry-run only, explicitly enabled, and NEVER while live execution is active
+        paper = bool(self.settings.dry_run_paper_sizing) and self.settings.dry_run and not self.is_live_active
         plan = size_micro_bankroll_trade(
             p_poly=p_poly,
             poly_size_shares=poly_size_shares,
             o_sx=o_sx,
             sx_size_usd=sx_size_usd,
             res=res,
-            max_total_stake_usd=self.settings.max_total_stake_usd,
-            min_stake_per_leg_usd=self.settings.min_stake_per_leg_usd,
-            max_stake_per_leg_usd=self.settings.max_stake_per_leg_usd,
+            max_total_stake_usd=(2.0 * self.settings.dry_run_max_stake_usd) if paper else self.settings.max_total_stake_usd,
+            min_stake_per_leg_usd=self.settings.dry_run_min_stake_usd if paper else self.settings.min_stake_per_leg_usd,
+            max_stake_per_leg_usd=self.settings.dry_run_max_stake_usd if paper else self.settings.max_stake_per_leg_usd,
+            dry_run_hard_cap_usd=(2.0 * self.settings.dry_run_max_stake_usd) if paper else None,
             sx_min_order_usd=self._get_sx_min_order_usd(),
             poly_min_order_size=min_shares,
             poly_tick_size=tick_size,

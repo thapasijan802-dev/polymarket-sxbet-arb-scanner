@@ -221,11 +221,9 @@ class MultiVenueEngine:
         """One short-lived, explicitly closed connection per batch (never one fd per row)."""
         if not rows:
             return
-        try:
-            with closing(sqlite3.connect(self.db_path, timeout=5.0)) as c, c:
-                c.executemany(sql, rows)
-        except sqlite3.Error as exc:
-            logger.warning("xvenue sqlite write failed (%d rows): %s", len(rows), exc)
+        from dbutil import write_many
+
+        write_many(self.db_path, sql, rows)
 
     # ---------- discovery & matching ----------
     async def discover(self, now: float | None = None, *, incremental: bool = False) -> None:
@@ -254,7 +252,7 @@ class MultiVenueEngine:
         sig = tuple((vid, len(m), hash(frozenset(m))) for vid, m in sorted(self.markets.items()))
         if sig != self._match_sig:
             t_m = time.perf_counter()
-            self.match_all(now)
+            await asyncio.to_thread(self.match_all, now)
             self.cycle_stats["last_match_sec"] = round(time.perf_counter() - t_m, 2)
             self._match_sig = sig
         else:

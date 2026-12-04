@@ -123,6 +123,60 @@ def _configure_logging(level_name: str) -> None:
 DISCOVERY_MIN_GAP_SEC = 20.0
 
 
+def process_rss_mb() -> float:
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return 0.0
+
+
+def release_memory() -> float:
+    """gc + glibc malloc_trim: returns freed arenas to the OS (long-running asyncio + threads fragment the heap)."""
+    import ctypes
+    import gc
+    import sys as _sys
+
+    gc.collect()
+    if _sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except OSError:
+            pass
+    return process_rss_mb()
+
+
+async def _memory_hygiene_loop(stop_event: asyncio.Event, interval_sec: float = 300.0) -> None:
+    log = logging.getLogger("memory")
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
+            break
+        except asyncio.TimeoutError:
+            pass
+        before = process_rss_mb()
+        after = await asyncio.to_thread(release_memory)
+        log.info("memory hygiene | RSS %.0f MB -> %.0f MB", before, after)
+
+
+async def _maker_taker_loop(sim, stop_event: asyncio.Event, interval_sec: float = 30.0) -> None:
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval_sec)
+            break
+        except asyncio.TimeoutError:
+            pass
+        try:
+            st = await asyncio.to_thread(sim.run_once)
+            if st.get("new_rows"):
+                logging.getLogger("simcompare").info("maker/taker sim | %s", st)
+        except Exception as exc:
+            logging.getLogger("simcompare").warning("maker/taker sim error: %s", exc)
+
+
 def record_discovery_cycle(
     stats: dict, *, started: float, finished: float, before: set, after: set, ok: bool, interval_sec: float
 ) -> float:
@@ -341,6 +395,13 @@ async def run_engine(
 
     stop_event = asyncio.Event()
 
+    try:
+        from dbutil import configure_sqlite
+
+        logger.info("SQLite configured: %s", configure_sqlite(settings.sqlite_db_path))
+    except Exception as exc:
+        logger.warning("SQLite pragma setup failed: %s", exc)
+
     def _signal_handler() -> None:
         logger.info("Shutdown signal received; stopping scanner and flushing open arb windows...")
         stop_event.set()
@@ -382,6 +443,11 @@ async def run_engine(
             _matcher_loop(matcher, scanner, settings.discovery_interval_sec, stop_event),
             _gemini_loop(matcher, scanner, stop_event),
         ]
+        tasks.append(_memory_hygiene_loop(stop_event))
+        if settings.dry_run and settings.dry_run_maker_taker_sim:
+            from simcompare import MakerTakerSim
+
+            tasks.append(_maker_taker_loop(MakerTakerSim(settings, scanner), stop_event))
         xv_engine = None
         if settings.xvenue_enabled:
             try:

@@ -3605,7 +3605,9 @@ class HybridMatcher:
         self.last_catalog = (now_ts, list(poly_markets), list(sx_markets))
 
         decided_ids = await self._load_decided_pair_ids()
-        candidates = self.find_candidate_pairs(poly_markets, sx_markets, now_ts=now_ts)
+        # CPU-heavy O(n*m) scan over ~50k x ~9k markets: run in a worker thread so the event loop keeps answering
+        # WebSocket pings (event-loop starvation caused SX "no pong" disconnects every ~8 min).
+        candidates = await asyncio.to_thread(self.find_candidate_pairs, poly_markets, sx_markets, now_ts=now_ts)
         new_candidates = [
             (p, s, sp) for (p, s, sp) in candidates if f"{p.market_id}:{s.market_hash}" not in decided_ids
         ]

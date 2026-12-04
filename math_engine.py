@@ -66,7 +66,7 @@ def compute_sx_effective_cost(o_sx: float, sx_win_fee: float) -> tuple[float, fl
 
 
 BETDEX_PROFIT_COMMISSION = 0.01
-LIMITLESS_FALLBACK_FEE_RATE = 0.075
+LIMITLESS_FALLBACK_FEE_RATE = 0.05  # Polymarket sports-equivalent curve (Limitless mirrors Poly sports books)
 
 
 def back_decimal_cost(odds: float, profit_commission: float) -> float:
@@ -383,6 +383,7 @@ def compute_optimal_arb_stakes(
     c_sx: float,
     min_leg_stake_usd: float = 1.00,
     max_total_trade_usd: float = HARD_MAX_TOTAL_TRADE_USD,
+    hard_cap_usd: float = HARD_MAX_TOTAL_TRADE_USD,
     min_net_margin: float = 0.005,
     max_net_margin: float = 0.08,
     avail_poly_usd: float | None = None,
@@ -405,7 +406,7 @@ def compute_optimal_arb_stakes(
     if not (c_poly > 0.0 and c_sx > 0.0) or not (math.isfinite(c_poly) and math.isfinite(c_sx)):
         return _infeasible(f"{SKIP_SIZE_INFEASIBLE}: invalid effective costs (c_poly={c_poly}, c_sx={c_sx})", c_poly, c_sx)
 
-    cap = min(float(max_total_trade_usd), HARD_MAX_TOTAL_TRADE_USD)
+    cap = min(float(max_total_trade_usd), float(hard_cap_usd))
     if cap <= 0.0:
         return _infeasible(f"{SKIP_SIZE_INFEASIBLE}: non-positive total cap", c_poly, c_sx)
     min_leg = max(1.00, float(min_leg_stake_usd))
@@ -466,7 +467,7 @@ def compute_optimal_arb_stakes(
             and s_p <= poly_leg_ceiling + 1e-9
             and s_s <= sx_leg_ceiling + 1e-9
             and total <= cap + 1e-9
-            and total <= HARD_MAX_TOTAL_TRADE_USD + 1e-9
+            and total <= cap + 1e-9  # cap <= hard_cap_usd ($5 on every live path)
             and prof_p >= min_profit_usd - 1e-9
             and prof_s >= min_profit_usd - 1e-9
             and imbalance <= max_payout_imbalance + 1e-9

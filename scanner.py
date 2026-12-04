@@ -24,6 +24,8 @@ from venues.sxbet import SXBetClient
 
 logger = logging.getLogger(__name__)
 
+VENUE_GRACE_SEC = 20.0
+
 CSV_HEADERS = [
     "match_key",
     "sport",
@@ -134,6 +136,7 @@ class ArbScanner:
         self.last_full_refresh_ts: float = 0.0
         self.last_full_refresh_duration_sec: float = 0.0
         self.last_full_refresh_venue_sec: dict[str, float | str] = {}
+        self._venue_down_since: dict[str, float] = {}
         self.venue_refresh_timeouts: dict[str, int] = {}
 
     def update_pairs(self, pairs: list[MatchedPair]) -> None:
@@ -230,11 +233,27 @@ class ArbScanner:
         return list({mh for (mh, _) in self._sx_index.keys()})
 
     def wipe_venue(self, venue: str) -> None:
-        """Ghost-odds prevention: immediately zero out a venue's RAM quotes on disconnect."""
+        """Transient WS drop: mark the venue NOT ready (no execution) but keep quotes for a short grace period.
+
+        Arb windows close immediately and nothing can execute while ``ready=False``; quotes are only zeroed if the
+        venue is still down after ``VENUE_GRACE_SEC`` (ghost-odds prevention without blinding on every "no pong").
+        """
         self._venue_ready[venue] = False
         now_ts = time.time()
-        for mk, entry in self.LIVE_BOOK.items():
+        self._venue_down_since[venue] = now_ts
+        for mk in list(self.LIVE_BOOK):
             self._close_arb_window(mk, now_ts)
+        try:
+            asyncio.get_running_loop().call_later(VENUE_GRACE_SEC, self._expire_grace, venue, now_ts)
+        except RuntimeError:  # no loop (unit tests): zero immediately
+            self._zero_venue_quotes(venue)
+
+    def _expire_grace(self, venue: str, down_ts: float) -> None:
+        if not self._venue_ready.get(venue) and self._venue_down_since.get(venue) == down_ts:
+            self._zero_venue_quotes(venue)
+
+    def _zero_venue_quotes(self, venue: str) -> None:
+        for mk, entry in self.LIVE_BOOK.items():
             if venue == "polymarket":
                 entry["poly_ask"] = 0.0
                 entry["poly_size"] = 0.0
@@ -1063,9 +1082,9 @@ class ArbScanner:
                 t_sync = time.perf_counter()
                 budget = max(180.0, 6.0 * float(interval_sec))
                 jobs: dict[str, Any] = {}
-                if market_hashes and self._venue_ready.get("sxbet"):
+                if market_hashes:
                     jobs["sxbet"] = self.resync_sxbet(market_hashes)
-                if token_ids and self._venue_ready.get("polymarket"):
+                if token_ids:
                     jobs["polymarket"] = self.resync_polymarket(token_ids)
                 durations = await self._run_venue_jobs(jobs, budget)
                 elapsed = time.perf_counter() - t_sync
@@ -1147,9 +1166,9 @@ class ArbScanner:
                 continue
             try:
                 jobs: dict[str, Any] = {}
-                if hashes and self._venue_ready.get("sxbet"):
+                if hashes:
                     jobs["sxbet"] = self.resync_sxbet(hashes)
-                if toks and self._venue_ready.get("polymarket"):
+                if toks:
                     jobs["polymarket"] = self.resync_polymarket(toks)
                 await self._run_venue_jobs(jobs, budget_sec=25.0)
                 self.last_hot_refresh_ts = time.time()
@@ -1166,6 +1185,27 @@ class ArbScanner:
                 break
             except asyncio.TimeoutError:
                 self.prune_expired_pairs()
+                self.prune_memory()
+
+    def prune_memory(self) -> dict[str, int]:
+        """Drop per-token/per-hash caches for instruments no longer tracked (bounded RSS on 24/7 runs)."""
+        active_toks = set(self.get_poly_token_ids())
+        active_hashes = set(self.get_sx_market_hashes())
+        books = getattr(self.poly_client, "_books", None)
+        n_books = n_vers = n_hist = 0
+        if isinstance(books, dict):
+            for tid in [t for t in books if t not in active_toks]:
+                books.pop(tid, None)
+                n_books += 1
+        versions = getattr(self.sx_client, "_versions", None)
+        if isinstance(versions, dict):
+            for h in [h for h in versions if h not in active_hashes]:
+                versions.pop(h, None)
+                n_vers += 1
+        for mk in [m for m in self._price_history if m not in self._pairs]:
+            self._price_history.pop(mk, None)
+            n_hist += 1
+        return {"poly_books": n_books, "sx_versions": n_vers, "price_history": n_hist}
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """Run both venue WebSocket streams and background persistence workers concurrently."""

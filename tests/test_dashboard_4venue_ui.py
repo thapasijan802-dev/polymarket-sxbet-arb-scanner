@@ -245,14 +245,14 @@ def test_dashboard_api_exposes_4_venue_rows_balances_discovery_and_no_cache(tmp_
         assert {k: v["usd"] for k, v in st["venue_balances"].items()} == {"polymarket": 13.2, "sxbet": 13.7, "betdex": 0.0, "limitless": 0.0}
         vp = st["venue_pairs"]["pairs"]
         assert set(vp) == {"Poly↔SX", "Poly↔BetDEX", "SX↔BetDEX", "Poly↔Limitless", "SX↔Limitless", "BetDEX↔Limitless"}
-        assert vp["Poly↔BetDEX"] == {"active": 1, "synced": 1, "best_net_margin_pct": pytest.approx(3.0)}  # Poly Lakers 0.50 + BetDEX Celtics 0.47
+        assert {k: vp["Poly↔BetDEX"][k] for k in ("active", "synced", "best_net_margin_pct")} == {"active": 1, "synced": 1, "best_net_margin_pct": pytest.approx(3.0)}  # Poly Lakers 0.50 + BetDEX Celtics 0.47
         rows = snap["markets"]
         xv = [m for m in rows if m["venue_pair"] == "Poly↔BetDEX"]
         assert len(xv) == 1 and xv[0]["leg_a"]["venue"] == "Poly" and xv[0]["leg_b"]["venue"] == "BetDEX"
         assert xv[0]["dry_run_only"] is True and xv[0]["micro_eligible"] is False
         ps = [m for m in rows if m["venue_pair"] == "Poly↔SX"]
         assert ps and ps[0]["leg_a"]["venue"] == "Poly" and ps[0]["leg_b"]["venue"] == "SX"
-        assert st["paper"]["start_usd"] == pytest.approx(1000.0)
+        assert st["paper"]["start_usd"] == pytest.approx(100.0)
         assert state.record_metrics() == 7  # 6 venue pairs + ALL
         ch = client.get("/api/charts?hours=24").json()
         assert ch["threshold_pct"] == pytest.approx(0.5) and len(ch["series"]["ALL"]) == 1
