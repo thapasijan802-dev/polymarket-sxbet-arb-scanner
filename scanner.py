@@ -944,7 +944,12 @@ class ArbScanner:
             )
             is_suspect_margin = self.settings.max_net_margin > 0.0 and res.net_margin > self.settings.max_net_margin + 1e-9
             poly_book_usd = poly_size * p_poly
-            if is_suspect_margin:
+            if (pair.sport or "").strip().lower() in self.settings.blocked_sports:
+                # Display matches execution: the executor's BLOCKED_SPORTS gate rejects these, so never "qualifying"
+                eligible_badge = "BLOCKED_SPORT"
+                micro_eligible = False
+                micro_reason = f"Sport '{pair.sport}' is in BLOCKED_SPORTS: never executed"
+            elif is_suspect_margin:
                 eligible_badge = f"MARGIN >{self.settings.max_net_margin*100:.0f}% SUSPECT"
                 micro_eligible = False
                 micro_reason = f"SUSPECT MARGIN ({res.net_margin*100:.2f}% > {self.settings.max_net_margin*100:.0f}%): quarantined from execution"

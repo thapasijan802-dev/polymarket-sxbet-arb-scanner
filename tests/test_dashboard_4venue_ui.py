@@ -318,3 +318,18 @@ def test_snapshot_is_built_once_per_second_for_all_clients(tmp_path: Path) -> No
     b = state.build_snapshot()
     a["status"]["pin_unlocked"] = True  # per-client mutation must not leak into the shared copy
     assert n["builds"] == 1 and "pin_unlocked" not in b["status"]
+
+
+def test_blocked_sport_rows_never_count_as_qualifying(tmp_path: Path) -> None:
+    """Dashboard 'Qualifying Arbs Now' must match execution: BLOCKED_SPORTS rows are never micro_eligible."""
+    settings = Settings(dry_run=True, live_trading_enabled=False, sqlite_db_path=tmp_path / "q.db",
+                        trades_csv_path=tmp_path / "t.csv", arbs_csv_path=tmp_path / "a.csv",
+                        blocked_sports=frozenset({"basketball"}), min_net_margin=0.005)
+    scanner = ArbScanner(settings, PolymarketClient(), SXBetClient(), executor=ArbExecutor(settings))
+    scanner.update_pairs([_sample_pair()])  # basketball pair
+    t0 = time.time()
+    scanner.on_poly_tick("tok_yes", 0.45, 100.0, t0)
+    scanner.on_sx_tick("0xabc", 2, 2.10, 50.0, t0)  # a real arb: 0.45 + fee + 1/(1+0.99*1.10)
+    rows = scanner.get_dashboard_markets_snapshot()
+    assert rows and all(r["micro_eligible"] is False for r in rows)
+    assert rows[0]["eligible_badge"] == "BLOCKED_SPORT"

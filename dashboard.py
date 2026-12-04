@@ -1645,6 +1645,7 @@ function plainWhyNot(m, st, cfg) {
     return ['READY TO FIRE', 'b-ok'];
   }
   const b = String(m.eligible_badge || '');
+  if (b === 'BLOCKED_SPORT') return ['Blocked Sport', 'b-bad'];
   if (b.includes('SUSPECT')) return ['Suspect >8%', 'b-bad'];
   if (b === 'SKEW') return ['Stale Quote', 'b-warn'];
   if (b.startsWith('MARGIN')) return [`Margin < ${(Number(cfg.min_net_margin||0.005)*100).toFixed(2)}%`, 'b-muted'];
