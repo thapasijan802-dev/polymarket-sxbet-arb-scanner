@@ -70,7 +70,7 @@ def test_taker_fee_and_vwap_walks() -> None:
 
 
 def test_two_cent_slippage_rule_and_price_band() -> None:
-    cfg = CopyConfig()
+    cfg = CopyConfig(max_slippage=0.02)  # the strict setting; the default is 5c (copy the pick, not the price)
     ok, fill = decide_entry(leader_price=0.50, asks=[(0.52, 100.0)], stake_usd=2.0, cfg=cfg)  # exactly 2c worse -> allowed
     assert ok == "OPEN" and fill["slippage"] == pytest.approx(0.02) and fill["fee"] == pytest.approx(fill["shares"] * 0.05 * 0.52 * 0.48)
     assert fill["cost"] == pytest.approx(fill["spent"] + fill["fee"])
@@ -134,7 +134,7 @@ def test_directional_wallet_with_real_record_passes() -> None:
 )
 def test_wallet_filters_reject(closed: list[dict], trades: list[dict], expect: str) -> None:
     ok, reason, cats, _ = evaluate_wallet(compute_wallet_stats(closed, [], trades), CopyConfig())
-    assert not ok and reason.startswith(expect) and cats == []
+    assert not ok and (reason.startswith(expect) or reason.startswith("OVERALL_ROI_NEGATIVE")) and cats == []  # an unprofitable wallet is rejected either way
 
 
 def test_uncopyable_size_rejected() -> None:
@@ -265,7 +265,7 @@ def test_full_copy_lifecycle_entry_baseline_exit_and_pnl(tmp_path: Path) -> None
 
 def test_skip_when_fill_is_more_than_2c_worse_and_category_gate(tmp_path: Path) -> None:
     api = FakeApi()
-    eng = _engine(tmp_path, api)
+    eng = _engine(tmp_path, api, max_slippage=0.02)
 
     async def _run() -> None:
         await _track_wallet(eng, api)
@@ -435,29 +435,44 @@ def test_module_has_no_order_or_signing_capability() -> None:
     assert not re.search(r"\.post\(", code)  # GET-only client: nothing here can submit anything
 
 
-# ---------------------------------------------------------------- dashboard tab
-def test_dashboard_copy_tab_and_api(tmp_path: Path) -> None:
-    from dashboard import DashboardState, create_dashboard_app
-    from executor import ArbExecutor
-    from config import Settings
-    from scanner import ArbScanner
-    from venues.polymarket import PolymarketClient
-    from venues.sxbet import SXBetClient
+# ---------------------------------------------------------------- dashboard
+def test_standalone_copy_dashboard_and_auth(tmp_path: Path) -> None:
+    from copy_dashboard import create_app
 
-    settings = Settings(dry_run=True, live_trading_enabled=False, sqlite_db_path=tmp_path / "d.db", trades_csv_path=tmp_path / "t.csv", arbs_csv_path=tmp_path / "a.csv")
-    ex = ArbExecutor(settings)
-    state = DashboardState(settings, ArbScanner(settings, PolymarketClient(), SXBetClient(), executor=ex), ex)
-    state._last_balance_refresh = time.time()
-    app = create_dashboard_app(state)
+    db = tmp_path / "c.db"
+    app = create_app(db, "u", "pw")
     with TestClient(app) as client:
-        html = client.get("/").text
-        for marker in ("tab-copy", "Copy Paper", "loadCopy", "cp-chart", "NO ORDERS EVER"):
+        assert client.get("/").status_code == 401 and client.get("/api/copy").status_code == 401
+        import base64
+
+        h = {"Authorization": "Basic " + base64.b64encode(b"u:pw").decode()}
+        html = client.get("/", headers=h).text
+        for marker in ("Copy Trader", "NO ORDERS EVER", "/api/copy"):
             assert marker in html, marker
-        assert client.get("/api/copy").json() == {"enabled": False}  # no tables yet -> graceful
-        cp.init_db(settings.sqlite_db_path)
-        d = client.get("/api/copy").json()
+        assert client.get("/api/copy", headers=h).json() == {"enabled": False}  # no DB yet -> graceful
+        cp.init_db(db)
+        d = client.get("/api/copy", headers=h).json()
         assert d["enabled"] is True and d["summary"]["COPY"]["trades"] == 0 and d["wallets"] == []
-    asyncio.run(ex.http.aclose())
+
+
+def test_default_slippage_is_five_cents_and_dashboard_has_no_order_code() -> None:
+    assert CopyConfig().max_slippage == 0.05
+    src = (Path(__file__).resolve().parent.parent / "copy_dashboard.py").read_text(encoding="utf-8")
+    for banned in ("py_clob_client", "eth_account", "private_key", "create_order", "post_order"):
+        assert banned not in src
+
+
+def test_small_category_slice_and_negative_overall_roi_are_rejected() -> None:
+    cfg = CopyConfig()
+    # 40 resolved sports trades at +8% ROI: below the 60-trade-per-category floor -> not enough evidence
+    ok, reason, *_ = evaluate_wallet(compute_wallet_stats(_closed(n=40), [], _trades()), cfg)
+    assert not ok and reason == "NO_CATEGORY_TRACK_RECORD"
+    # strong 80-trade sports slice, but a big losing politics book makes the wallet unprofitable overall
+    losers = [{"condition_id": f"p{i}", "token_id": f"pt{i}", "avg_price": 0.5, "total_size": 400.0, "slug": "pres-x", "title": f"Will Trump win {i}", "realized_pnl": -200.0,
+               "current_price": 0.0, "last_event_at": 1_780_000_000 + i * 3600} for i in range(30)]
+    st = compute_wallet_stats(_closed(n=80) + losers, [], _trades())
+    ok, reason, *_ = evaluate_wallet(st, cfg)
+    assert st.overall_roi < 0 and not ok and reason.startswith("OVERALL_ROI_NEGATIVE")
 
 
 # ---------------------------------------------------------------- survivorship bias (the Dec-6 finding)
@@ -475,7 +490,7 @@ def test_hidden_losers_in_open_list_change_the_verdict() -> None:
     assert full.n_resolved == 200
     assert full.categories["sports"]["roi"] < 0 and full.categories["sports"]["win_rate"] < 0.5
     ok, reason, cats, _ = evaluate_wallet(full, cfg)
-    assert not ok and reason == "NO_CATEGORY_TRACK_RECORD" and cats == []
+    assert not ok and reason.startswith(("NO_CATEGORY_TRACK_RECORD", "OVERALL_ROI_NEGATIVE")) and cats == []
 
 
 def test_open_unresolved_positions_are_not_counted_as_resolved() -> None:
@@ -500,7 +515,7 @@ def test_positions_are_always_requested_time_ordered_and_scoring_migrates(tmp_pa
     asyncio.run(_run())
     assert set(api.position_sorts) == {"TIMESTAMP"}  # never the default REALIZED_PNL DESC (winners first)
     row = eng._q("SELECT status, reason, n_resolved FROM cp_wallets WHERE wallet=?", (W,))[0]
-    assert row["status"] == "rejected" and row["reason"] == "NO_CATEGORY_TRACK_RECORD" and row["n_resolved"] == 200
+    assert row["status"] == "rejected" and row["reason"].startswith(("NO_CATEGORY_TRACK_RECORD", "OVERALL_ROI_NEGATIVE")) and row["n_resolved"] == 200
     # migration: wallets scored under the old (biased) method are reset and their paper trades discarded
     with cp.write_conn(tmp_path / "cp.db") as c:
         c.execute("UPDATE cp_wallets SET status='tracked', score=0.9, evaluated_ts=1 WHERE wallet=?", (W,))

@@ -10,15 +10,16 @@ ExecStart=/home/ubuntu/polymarket-sxbet-arb-scanner/venv/bin/python -u copypaper
 Restart=on-failure
 RestartSec=15
 Nice=10
-# Hard memory ceiling: if this process ever misbehaves it is killed inside its own cgroup, never starving arb-scanner
-MemoryHigh=110M
-MemoryMax=170M
+MemoryHigh=220M
+MemoryMax=320M
 LimitNOFILE=4096
 TimeoutStopSec=20
 Environment=MALLOC_ARENA_MAX=2
 Environment=PYTHONUNBUFFERED=1
+Environment=COPY_DB_PATH=/home/ubuntu/polymarket-sxbet-arb-scanner/data/copytrader.db
 Environment=COPY_MAX_WALLETS=20
 Environment=COPY_STAKE_USD=2
+Environment=COPY_MAX_SLIPPAGE=0.05
 
 [Install]
 WantedBy=multi-user.target

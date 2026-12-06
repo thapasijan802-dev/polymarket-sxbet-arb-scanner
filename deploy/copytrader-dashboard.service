@@ -1,0 +1,18 @@
+[Unit]
+Description=Copy-trader dashboard (read-only view of the paper copy-trader)
+After=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/polymarket-sxbet-arb-scanner
+# dashboard.env holds ONLY DASHBOARD_* keys (no trading secrets)
+EnvironmentFile=/home/ubuntu/polymarket-sxbet-arb-scanner/dashboard.env
+Environment=COPY_DB_PATH=/home/ubuntu/polymarket-sxbet-arb-scanner/data/copytrader.db
+ExecStart=/home/ubuntu/polymarket-sxbet-arb-scanner/venv/bin/python -u copy_dashboard.py
+Restart=on-failure
+RestartSec=10
+MemoryMax=150M
+Environment=MALLOC_ARENA_MAX=2
+
+[Install]
+WantedBy=multi-user.target

@@ -44,7 +44,7 @@ CLOB_API = "https://clob.polymarket.com"
 
 STATUS_OPEN, STATUS_CLOSED_EXIT, STATUS_RESOLVED, STATUS_SKIPPED = "OPEN", "CLOSED_EXIT", "RESOLVED", "SKIPPED"
 KIND_COPY, KIND_BASELINE = "COPY", "BASELINE"
-EVAL_VERSION = 2  # 2 = time-ordered position slices + resolved-but-unredeemed losers included
+EVAL_VERSION = 3  # 3 = min 60 trades per copied category + positive overall ROI
 
 
 # ====================================================================== config
@@ -65,7 +65,7 @@ class CopyConfig:
     stake_usd: float = 2.0
     delay_min_s: int = 5
     delay_max_s: int = 30
-    max_slippage: float = 0.02
+    max_slippage: float = 0.05  # copy the PICK, not the exact price: skip only if our fill is >5c worse than the wallet's
     fee_rate: float = 0.05
     poll_sec: float = 15.0
     discover_sec: float = 30.0
@@ -75,6 +75,8 @@ class CopyConfig:
     max_open: int = 60
     min_trade_notional: float = 20.0
     min_resolved: int = 25
+    min_category_n: int = 60  # a category slice with fewer resolved trades is noise (frosique1: 26 crypto trades hid a -1% ROI wallet)
+    min_overall_roi: float = 0.0
     min_roi: float = 0.03
     min_win_rate: float = 0.50
     max_two_sided_pct: float = 0.10
@@ -99,7 +101,7 @@ class CopyConfig:
             stake_usd=min(5.0, max(1.0, _f("COPY_STAKE_USD", 2.0))),
             delay_min_s=max(1, _i("COPY_DELAY_MIN_S", 5)),
             delay_max_s=max(2, _i("COPY_DELAY_MAX_S", 30)),
-            max_slippage=_f("COPY_MAX_SLIPPAGE", 0.02),
+            max_slippage=_f("COPY_MAX_SLIPPAGE", 0.05),
             fee_rate=_f("COPY_FEE_RATE", 0.05),
             poll_sec=max(5.0, _f("COPY_POLL_SEC", 15.0)),
             max_open=_i("COPY_MAX_OPEN", 60),
@@ -257,6 +259,7 @@ class WalletStats:
     median_invested: float = 0.0
     hold_to_resolution: float = 0.0
     median_entry_price: float = 0.0
+    overall_roi: float = 0.0
     categories: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
@@ -292,6 +295,8 @@ def compute_wallet_stats(closed: list[dict], open_: list[dict], trades: list[dic
         if cp >= 0.99 or cp <= 0.01:
             extreme += 1
     st.n_resolved = len(invs)
+    _tot_inv = sum(x[1] for rows_ in cats.values() for x in rows_)
+    st.overall_roi = sum(x[2] for rows_ in cats.values() for x in rows_) / _tot_inv if _tot_inv > 0 else 0.0
     st.median_invested = statistics.median(invs) if invs else 0.0
     st.median_entry_price = statistics.median(entry_px) if entry_px else 0.0
     st.hold_to_resolution = extreme / len(invs) if invs else 0.0
@@ -336,12 +341,14 @@ def evaluate_wallet(st: WalletStats, cfg: CopyConfig) -> tuple[bool, str, list[s
         return False, f"FAVORITE_SCOOPER(median entry {st.median_entry_price:.2f})", [], 0.0
     if not (cfg.min_median_invested <= st.median_invested <= cfg.max_median_invested):
         return False, f"UNCOPYABLE_SIZE(median ${st.median_invested:.0f})", [], 0.0
+    if st.overall_roi < cfg.min_overall_roi:
+        return False, f"OVERALL_ROI_NEGATIVE({st.overall_roi:.1%})", [], 0.0
     allowed: list[str] = []
     score = 0.0
     for cat, c in st.categories.items():
         if cat in cfg.exclude_categories:
             continue
-        if c["n"] >= cfg.min_resolved and c["roi"] >= cfg.min_roi and c["win_rate"] >= cfg.min_win_rate and c["roi_h1"] > 0 and c["roi_h2"] > 0:
+        if c["n"] >= max(cfg.min_resolved, cfg.min_category_n) and c["roi"] >= cfg.min_roi and c["win_rate"] >= cfg.min_win_rate and c["roi_h1"] > 0 and c["roi_h2"] > 0:
             allowed.append(cat)
             score = max(score, c["roi"] * min(1.0, c["n"] / 100.0) * (1.0 - st.two_sided_pct))
     if not allowed:
@@ -1050,7 +1057,7 @@ async def _amain() -> None:
     base = Path(__file__).resolve().parent
     flags = read_env_flags(base / ".env")
     assert_dry_run(flags)
-    db = Path(flags.get("SQLITE_DB_PATH") or base / "data" / "arb_scanner.db")
+    db = Path(os.getenv("COPY_DB_PATH") or flags.get("SQLITE_DB_PATH") or base / "data" / "copytrader.db")
     if not db.is_absolute():
         db = base / db
     cfg = CopyConfig.from_env()
