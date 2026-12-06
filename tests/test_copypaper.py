@@ -511,3 +511,14 @@ def test_positions_are_always_requested_time_ordered_and_scoring_migrates(tmp_pa
     assert r2["status"] == "candidate" and r2["evaluated_ts"] is None
     assert eng2._q("SELECT COUNT(*) n FROM cp_paper")[0]["n"] == 0
     assert cp.get_state(tmp_path / "cp.db")["eval_version"] == cp.EVAL_VERSION
+
+
+def test_favorite_scooper_is_rejected_even_with_a_perfect_record() -> None:
+    rows = _closed()
+    for r in rows:
+        r["avg_price"], r["total_size"] = 0.96, 100.0 / 0.96  # buys 96c favourites: ~99% win rate, tiny margin per trade
+        r["realized_pnl"] = 4.0 if r["realized_pnl"] > 0 else -96.0
+    st = compute_wallet_stats(rows, [], _trades())
+    ok, reason, *_ = evaluate_wallet(st, CopyConfig())
+    assert not ok and reason.startswith("FAVORITE_SCOOPER") and st.median_entry_price == pytest.approx(0.96)
+    assert evaluate_wallet(compute_wallet_stats(_closed(), [], _trades()), CopyConfig())[0]  # 0.60 entries still pass

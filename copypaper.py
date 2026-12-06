@@ -78,6 +78,7 @@ class CopyConfig:
     min_roi: float = 0.03
     min_win_rate: float = 0.50
     max_two_sided_pct: float = 0.10
+    max_median_entry_price: float = 0.90  # favourite-scoopers (buy 0.95+ for pennies) lose to taker fees + slippage when copied
     max_trades_per_day: float = 60.0
     min_median_invested: float = 15.0
     max_median_invested: float = 10_000.0
@@ -255,6 +256,7 @@ class WalletStats:
     two_sided_pct: float = 0.0
     median_invested: float = 0.0
     hold_to_resolution: float = 0.0
+    median_entry_price: float = 0.0
     categories: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
@@ -268,6 +270,7 @@ def compute_wallet_stats(closed: list[dict], open_: list[dict], trades: list[dic
     st = WalletStats()
     cats: dict[str, list[tuple[float, float, float]]] = {}  # cat -> [(time, invested, pnl)]
     invs: list[float] = []
+    entry_px: list[float] = []
     extreme = 0
     resolved_rows: list[tuple[dict, float]] = [(r, _num(r.get("realized_pnl"))) for r in closed]
     # Resolved-but-unredeemed positions (status REDEEMABLE / price at 0 or 1) live in the OPEN list. Losers are almost
@@ -284,11 +287,13 @@ def compute_wallet_stats(closed: list[dict], open_: list[dict], trades: list[dic
         t = _num(r.get("last_event_at"))
         cats.setdefault(cat, []).append((t, inv, pnl))
         invs.append(inv)
+        entry_px.append(_num(r.get("avg_price")))
         cp = _num(r.get("current_price"), 0.5)
         if cp >= 0.99 or cp <= 0.01:
             extreme += 1
     st.n_resolved = len(invs)
     st.median_invested = statistics.median(invs) if invs else 0.0
+    st.median_entry_price = statistics.median(entry_px) if entry_px else 0.0
     st.hold_to_resolution = extreme / len(invs) if invs else 0.0
     for cat, rows in cats.items():
         rows.sort()
@@ -327,6 +332,8 @@ def evaluate_wallet(st: WalletStats, cfg: CopyConfig) -> tuple[bool, str, list[s
         return False, f"TOO_FEW_RESOLVED({st.n_resolved})", [], 0.0
     if st.hold_to_resolution < cfg.min_hold_to_resolution:
         return False, f"EXITS_EARLY({st.hold_to_resolution:.0%} held to resolution)", [], 0.0
+    if st.median_entry_price > cfg.max_median_entry_price:
+        return False, f"FAVORITE_SCOOPER(median entry {st.median_entry_price:.2f})", [], 0.0
     if not (cfg.min_median_invested <= st.median_invested <= cfg.max_median_invested):
         return False, f"UNCOPYABLE_SIZE(median ${st.median_invested:.0f})", [], 0.0
     allowed: list[str] = []
@@ -608,7 +615,8 @@ class CopyPaperEngine:
         trades = (await self.api.trades(user=wallet, limit=200)).get("data") or []
         st = compute_wallet_stats(closed, open_, trades)
         ok, reason, allowed, score = evaluate_wallet(st, self.cfg)
-        best = max(st.categories.items(), key=lambda kv: kv[1]["n"], default=(None, {}))[1]
+        pool = {k: v for k, v in st.categories.items() if k in allowed} or st.categories
+        best = max(pool.items(), key=lambda kv: kv[1]["n"], default=(None, {}))[1]
         status = "eligible" if ok else "rejected"
         prev = self._q("SELECT status FROM cp_wallets WHERE wallet=?", (wallet,))
         if prev and prev[0]["status"] == "tracked" and ok:
