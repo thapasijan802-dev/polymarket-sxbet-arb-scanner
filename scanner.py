@@ -25,6 +25,7 @@ from venues.sxbet import SXBetClient
 logger = logging.getLogger(__name__)
 
 VENUE_GRACE_SEC = 20.0
+PRICE_HISTORY_POINTS = 160
 
 CSV_HEADERS = [
     "match_key",
@@ -128,7 +129,8 @@ class ArbScanner:
         self._alert_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=1_000)
         self._http_alert_client: httpx.AsyncClient | None = None
         # In-memory live dual-venue price history per match_key for dashboard charting
-        self._price_history: dict[str, deque[dict[str, float]]] = {}
+        # Compact (ts, poly_ask, sx_odds, eff_cost) tuples: ~3,000 pairs x 240 dicts was ~250 MB (RSS crept to 1.5 GB)
+        self._price_history: dict[str, deque[tuple[float, float, float, float]]] = {}
         # Pre-verified O(1) pair identity cache so hot-path trigger adds ~0.1us overhead
         self._verified_pair_cache: dict[str, tuple[bool, str]] = {}
         self._quarantined_pairs: dict[str, dict[str, Any]] = {}
@@ -775,21 +777,13 @@ class ArbScanner:
             return
         hist = self._price_history.get(match_key)
         if hist is None:
-            hist = deque(maxlen=240)
+            hist = deque(maxlen=PRICE_HISTORY_POINTS)
             self._price_history[match_key] = hist
         if hist:
             last = hist[-1]
-            if (ts - last["ts"]) < 2.0 and abs(last["eff_cost"] - eff_cost) < 0.0005 and abs(last["poly_ask"] - p_poly) < 0.0005:
+            if (ts - last[0]) < 2.0 and abs(last[3] - eff_cost) < 0.0005 and abs(last[1] - p_poly) < 0.0005:
                 return
-        hist.append(
-            {
-                "ts": round(ts, 2),
-                "poly_ask": round(p_poly, 4),
-                "sx_odds": round(o_sx, 4),
-                "sx_prob": round(1.0 / o_sx, 4),
-                "eff_cost": round(eff_cost, 4),
-            }
-        )
+        hist.append((round(ts, 2), round(p_poly, 4), round(o_sx, 4), round(eff_cost, 4)))
 
     def get_price_history_snapshot(self, match_keys: list[str]) -> dict[str, list[dict[str, float]]]:
         """Return lightweight in-memory dual-venue price series for selected dashboard markets."""
@@ -797,7 +791,10 @@ class ArbScanner:
         for mk in match_keys:
             hist = self._price_history.get(mk)
             if hist:
-                out[mk] = list(hist)
+                out[mk] = [
+                    {"ts": t, "poly_ask": pa, "sx_odds": so, "sx_prob": round(1.0 / so, 4) if so > 0 else 0.0, "eff_cost": ec}
+                    for (t, pa, so, ec) in hist
+                ]
         return out
 
     def peek_counters(self) -> dict[str, int]:

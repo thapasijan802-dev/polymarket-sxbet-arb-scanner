@@ -1129,6 +1129,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <button class="tab-btn" data-tab="active-bets" onclick="switchTab('active-bets', this); loadActiveBets();">Active Bets (<span id="active-bets-badge">0</span>)</button>
     <button class="tab-btn" data-tab="trades" onclick="switchTab('trades', this); loadLedger(false);">Trades &amp; P&amp;L</button>
     <button class="tab-btn" data-tab="charts" onclick="switchTab('charts', this); loadCharts();">Charts</button>
+    <button class="tab-btn" data-tab="copy" onclick="switchTab('copy', this); loadCopy();">Copy Paper</button>
     <button class="tab-btn" data-tab="activity" onclick="switchTab('activity', this)">Activity Feed</button>
     <button class="tab-btn" data-tab="health" onclick="switchTab('health', this)">Health, Quarantine &amp; Cashflow</button>
     <button class="tab-btn" data-tab="glossary" onclick="switchTab('glossary', this)">Glossary</button>
@@ -1278,6 +1279,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="chart-card"><h3>Best Net Margin Over Time (per venue pair, synced quotes) — dashed line = min net margin</h3><div id="ch-margin"></div><div id="ch-margin-legend" class="chart-legend"></div></div>
       <div class="chart-card"><h3>Discovery &amp; Sync Health Over Time (all venue pairs)</h3><div id="ch-health"></div><div class="chart-legend"><span><i style="background:#60a5fa"></i>Active pairs</span><span><i style="background:#34d399"></i>Live-synced pairs</span></div></div>
       <div class="chart-card"><h3>Dry-Run Opportunities &amp; Simulated P&amp;L by Venue Pair</h3><div id="ch-breakdown"></div></div>
+    </div>
+  </div>
+
+  <div id="tab-copy" class="tab-pane">
+    <div class="panel">
+      <div class="panel-head"><h2>Copy Paper &mdash; simulated copy-trading of vetted Polymarket wallets</h2>
+        <div class="controls"><span class="badge b-warn">PAPER ONLY · NO ORDERS EVER</span><span id="cp-health" style="font-size:11px;color:var(--muted);"></span></div></div>
+      <div id="cp-disabled" style="display:none;color:var(--muted);padding:14px;">The copy-trader has not written any data yet (service <span class="mono">arb-copypaper</span> not running?).</div>
+      <div id="cp-body">
+        <div class="kpi-grid" id="cp-kpis"></div>
+        <div class="chart-card"><h3>Cumulative P&amp;L: Copy (vetted wallets) vs random same-category baseline <span style="color:var(--muted);font-weight:400;">(realized + unrealized, after fees &amp; slippage)</span></h3>
+          <div id="cp-chart"></div>
+          <div class="chart-legend"><span><i style="background:#34d399"></i>Copy</span><span><i style="background:#9ca3af"></i>Random baseline</span></div></div>
+        <h3 style="font-size:13px;color:#e5e7eb;margin:12px 0 6px;">Tracked wallets <span style="color:var(--muted);font-weight:400;">(filters: one-sided, holds to resolution, real category record, not HF / market maker / arb)</span></h3>
+        <div style="overflow-x:auto;"><table><thead><tr><th>Wallet</th><th>Status</th><th>Categories</th><th>Resolved</th><th>Win rate</th><th>ROI</th><th>Two-sided</th><th>Trades/day</th><th>Median $</th><th>Copies</th><th>Realized P&amp;L</th></tr></thead>
+        <tbody id="cp-wallets"></tbody></table></div>
+        <h3 style="font-size:13px;color:#e5e7eb;margin:12px 0 6px;">Recent simulated copies</h3>
+        <div style="overflow-x:auto;"><table><thead><tr><th>Detected (UTC)</th><th>Wallet</th><th>Market / outcome</th><th>Whale px</th><th>Our fill</th><th>Slip</th><th>Delay / lag</th><th>Cost</th><th>Status</th><th>P&amp;L</th></tr></thead>
+        <tbody id="cp-trades"></tbody></table></div>
+        <div style="display:flex;gap:24px;flex-wrap:wrap;margin-top:12px;">
+          <div><h3 style="font-size:13px;color:#e5e7eb;margin:0 0 6px;">Skipped copies</h3><div id="cp-skips" style="font-size:12px;color:#d1d5db;"></div></div>
+          <div><h3 style="font-size:13px;color:#e5e7eb;margin:0 0 6px;">Wallets rejected</h3><div id="cp-rejects" style="font-size:12px;color:#d1d5db;"></div></div>
+          <div><h3 style="font-size:13px;color:#e5e7eb;margin:0 0 6px;">Rules</h3><div id="cp-rules" style="font-size:12px;color:#9ca3af;max-width:520px;"></div></div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -1938,6 +1964,50 @@ function svgLineChart(lines, opts) {
   lines.forEach(l => { if (!l.points.length) return; const d = l.points.map((p, i) => `${i?'L':'M'}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join(''); g += `<path d="${d}" fill="none" stroke="${l.color}" stroke-width="1.8"/>`; });
   return `<svg viewBox="0 0 ${W} ${H}" width="100%" preserveAspectRatio="none" style="display:block;">${g}</svg>`;
 }
+function cpPnl(v) { if (v === null || v === undefined || isNaN(Number(v))) return '--'; const n = Number(v); return `<span style="color:${n>=0?'var(--green)':'var(--red)'}">${n>=0?'+':'-'}$${Math.abs(n).toFixed(2)}</span>`; }
+function loadCopy() {
+  fetch('/api/copy', {credentials: 'same-origin'}).then(r => r.json()).then(d => {
+    const off = document.getElementById('cp-disabled'), body = document.getElementById('cp-body');
+    if (!d.enabled) { off.style.display = 'block'; body.style.display = 'none'; return; }
+    off.style.display = 'none'; body.style.display = 'block';
+    const S = d.summary || {}, C = S.COPY || {}, B = S.BASELINE || {}, H = d.health || {}, W = d.wallet_counts || {};
+    const age = ts => ts ? Math.round(Date.now()/1000 - ts) + 's ago' : 'never';
+    document.getElementById('cp-health').textContent = `poll ${age(H.last_poll_ts)} · discover ${age(H.last_discover_ts)} · settle ${age(H.last_settle_ts)} · RSS ${H.rss_mb ?? '--'} MB · API errors ${H.api_errors ?? 0}`;
+    const edge = (C.total_pnl != null && B.total_pnl != null) ? (C.total_pnl - B.total_pnl) : null;
+    const card = (l, v, s) => `<div class="kpi"><div class="label">${l}</div><div class="val">${v}</div><div class="sub">${s||''}</div></div>`;
+    document.getElementById('cp-kpis').innerHTML =
+      card('Tracked wallets', `${W.tracked||0}`, `${W.eligible||0} eligible · ${W.candidate||0} queued · ${W.rejected||0} rejected`) +
+      card('Paper positions', `${C.open||0} open`, `${C.closed||0} closed · $${(C.deployed_usd||0).toFixed(0)} deployed`) +
+      card('Copy P&L', cpPnl(C.total_pnl), `realized ${cpPnl(C.realized_pnl)} · unrealized ${cpPnl(C.unrealized_pnl)}`) +
+      card('Baseline P&L', cpPnl(B.total_pnl), `${B.trades||0} random same-category bets`) +
+      card('Edge vs baseline', cpPnl(edge), C.win_rate != null ? `copy win rate ${(C.win_rate*100).toFixed(0)}% (${C.closed||0} closed)` : 'no closed copies yet') +
+      card('Fills vs whale', C.avg_slippage != null ? `${(C.avg_slippage*100).toFixed(2)}¢ slip` : '--', C.avg_latency_s != null ? `avg ${C.avg_latency_s}s behind the whale · fees $${(C.fees_usd||0).toFixed(2)}` : '');
+    const eq = d.equity || {};
+    document.getElementById('cp-chart').innerHTML = svgLineChart([
+      {color: '#34d399', points: (eq.COPY||[]).map(p => [p[0], Number(p[1])])},
+      {color: '#9ca3af', points: (eq.BASELINE||[]).map(p => [p[0], Number(p[1])])},
+    ], {unit: '$', decimals: 2});
+    const short = w => (w||'').slice(0,6) + '…' + (w||'').slice(-4);
+    document.getElementById('cp-wallets').innerHTML = (d.wallets||[]).map(w => `<tr><td class="mono" title="${esc(w.wallet)}">${esc(w.name||short(w.wallet))}<div class="ev-sub">${esc(short(w.wallet))}</div></td>
+      <td><span class="badge ${w.status==='tracked'?'b-ok':'b-muted'}">${esc(w.status)}</span></td><td>${esc((JSON.parse(w.categories||'[]')).join(', '))}</td>
+      <td class="mono">${w.n_resolved||0}</td><td class="mono">${((w.win_rate||0)*100).toFixed(0)}%</td><td class="mono">${((w.roi||0)*100).toFixed(1)}%</td>
+      <td class="mono">${((w.two_sided_pct||0)*100).toFixed(0)}%</td><td class="mono">${Number(w.trades_per_day||0).toFixed(0)}</td><td class="mono">$${Number(w.median_invested||0).toFixed(0)}</td>
+      <td class="mono">${w.copies||0}</td><td class="mono">${cpPnl(w.realized)}</td></tr>`).join('') || '<tr><td colspan="11" style="color:var(--muted);">No wallet has passed the filters yet — candidates are evaluated one every few seconds.</td></tr>';
+    const fmt = ts => ts ? new Date(ts*1000).toISOString().slice(5,19).replace('T',' ') : '--';
+    const stBadge = t => t.status==='OPEN' ? 'b-warn' : (t.status==='SKIPPED' ? 'b-muted' : (Number(t.pnl_usd)>=0 ? 'b-ok' : 'b-bad'));
+    document.getElementById('cp-trades').innerHTML = (d.trades||[]).map(t => {
+      const live = t.status==='OPEN' ? ((Number(t.proceeds_usd||0) + Number(t.shares_open||0)*Number(t.mark_price||t.vwap||0)) - Number(t.cost_usd||0)) : t.pnl_usd;
+      return `<tr><td class="mono">${fmt(t.detect_ts)}</td><td class="mono">${esc(t.name||short(t.wallet))}</td><td><div class="ev-title">${esc((t.title||'').slice(0,60))}</div><div class="ev-sub">${esc(t.outcome||'')} · ${esc(t.category||'')}</div></td>
+      <td class="mono">${Number(t.leader_price||0).toFixed(3)}</td><td class="mono">${t.vwap ? Number(t.vwap).toFixed(3) : '--'}</td><td class="mono">${t.slippage!=null ? (Number(t.slippage)*100).toFixed(1)+'¢' : '--'}</td>
+      <td class="mono">${t.delay_s!=null ? Math.round(t.delay_s)+'s / '+(t.latency_s!=null?Math.round(t.latency_s)+'s':'--') : '--'}</td><td class="mono">${t.cost_usd ? '$'+Number(t.cost_usd).toFixed(2) : '--'}</td>
+      <td><span class="badge ${stBadge(t)}">${esc(t.status==='SKIPPED' ? 'SKIP: '+t.skip_reason : t.status)}</span></td><td class="mono">${t.status==='SKIPPED' ? '--' : cpPnl(live)}</td></tr>`; }).join('') || '<tr><td colspan="10" style="color:var(--muted);">No copies yet — waiting for a tracked wallet to open a new position.</td></tr>';
+    document.getElementById('cp-skips').innerHTML = (d.skips||[]).map(x => `${esc(x.reason)}: <b>${x.n}</b>`).join('<br>') || 'none';
+    document.getElementById('cp-rejects').innerHTML = (d.reject_reasons||[]).map(x => `${esc(x.reason)}: <b>${x.n}</b>`).join('<br>') || 'none yet';
+    const cf = d.config || {};
+    document.getElementById('cp-rules').innerHTML = `Stake $${cf.stake_usd ?? '--'} per copy · wait ${cf.delay_min_s ?? '--'}–${cf.delay_max_s ?? '--'}s · skip if fill is > ${((cf.max_slippage||0)*100).toFixed(0)}¢ worse than the whale · taker fee ${(cf.fee_rate||0)*100}%·p·(1−p) · mirror exits · tracking ≤ ${cf.max_wallets ?? '--'} wallets · excluded: ${(cf.exclude_categories||[]).join(', ')}`;
+  }).catch(() => {});
+}
+setInterval(() => { const pane = document.getElementById('tab-copy'); if (pane && pane.classList.contains('active')) loadCopy(); }, 30000);
 function loadCharts() {
   const hrs = document.getElementById('ch-hours').value || 24;
   fetch(`/api/charts?hours=${hrs}`, {credentials: 'same-origin'}).then(r => r.json()).then(d => {
@@ -2132,6 +2202,12 @@ def create_dashboard_app(state: DashboardState) -> FastAPI:
             DASHBOARD_HTML.replace("__APP_VERSION__", APP_VERSION),
             headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0", "X-App-Version": APP_VERSION},
         )
+
+    @app.get("/api/copy", dependencies=[Depends(_require_auth)])
+    async def api_copy(hours: float = 168.0) -> JSONResponse:
+        from copypaper import copy_payload
+
+        return JSONResponse(await asyncio.to_thread(copy_payload, state.settings.sqlite_db_path, hours))
 
     @app.get("/api/charts", dependencies=[Depends(_require_auth)])
     async def api_charts(hours: float = 24.0) -> JSONResponse:
