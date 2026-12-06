@@ -156,12 +156,14 @@ class FakeApi:
         self.markets: dict[str, dict] = {}
         self.requests = 0
         self.errors = 0
+        self.position_sorts: list[str | None] = []
 
     async def trades(self, user: str | None = None, limit: int = 100, cursor: str | None = None) -> dict:
         rows = self.user_trades.get(user, []) if user else self.global_trades
         return {"data": rows[:limit], "pagination": {"has_more": False, "next_cursor": None}}
 
-    async def positions(self, user: str, status: str | None = None, limit: int = 500, max_pages: int = 2) -> list[dict]:
+    async def positions(self, user: str, status: str | None = None, limit: int = 500, max_pages: int = 4, sort_by: str | None = "TIMESTAMP") -> list[dict]:
+        self.position_sorts.append(sort_by)
         return list((self.closed if status == "closed" else self.opened).get(user, []))
 
     async def book(self, token_id: str) -> dict:
@@ -456,3 +458,56 @@ def test_dashboard_copy_tab_and_api(tmp_path: Path) -> None:
         d = client.get("/api/copy").json()
         assert d["enabled"] is True and d["summary"]["COPY"]["trades"] == 0 and d["wallets"] == []
     asyncio.run(ex.http.aclose())
+
+
+# ---------------------------------------------------------------- survivorship bias (the Dec-6 finding)
+def _lost_unredeemed(n: int, inv: float = 100.0) -> list[dict]:
+    """Resolved losers that were never redeemed: they sit in the OPEN list as REDEEMABLE at price 0, not in 'closed'."""
+    return [{"condition_id": f"L{i}", "token_id": f"lt{i}", "avg_price": 0.6, "total_size": inv / 0.6, "slug": "nba-a-b", "title": f"Lost{i} vs. X", "status": "REDEEMABLE",
+             "current_price": 0.0, "total_pnl": -inv, "realized_pnl": 0.0, "last_event_at": 1_780_000_000 + i * 3600} for i in range(n)]
+
+
+def test_hidden_losers_in_open_list_change_the_verdict() -> None:
+    cfg = CopyConfig()
+    winners_only = compute_wallet_stats(_closed(), [], _trades())  # what the biased view saw: a model trader
+    assert evaluate_wallet(winners_only, cfg)[0] is True
+    full = compute_wallet_stats(_closed(), _lost_unredeemed(120), _trades())  # same wallet + its 120 unredeemed losers
+    assert full.n_resolved == 200
+    assert full.categories["sports"]["roi"] < 0 and full.categories["sports"]["win_rate"] < 0.5
+    ok, reason, cats, _ = evaluate_wallet(full, cfg)
+    assert not ok and reason == "NO_CATEGORY_TRACK_RECORD" and cats == []
+
+
+def test_open_unresolved_positions_are_not_counted_as_resolved() -> None:
+    live = [{"condition_id": "o1", "token_id": "ot1", "avg_price": 0.5, "total_size": 100.0, "slug": "nba-a-b", "title": "Live game", "status": "OPEN",
+             "current_price": 0.55, "total_pnl": 5.0, "last_event_at": 1_790_000_000}]
+    st = compute_wallet_stats(_closed(), live, _trades())
+    assert st.n_resolved == 80  # the live position at 0.55 is neither a win nor a loss yet
+
+
+def test_positions_are_always_requested_time_ordered_and_scoring_migrates(tmp_path: Path) -> None:
+    api = FakeApi()
+    eng = _engine(tmp_path, api)
+    api.closed[W], api.opened[W], api.user_trades[W] = _closed(), _lost_unredeemed(120), _trades()
+
+    async def _run() -> None:
+        eng_row = eng._q("SELECT 1 FROM cp_wallets WHERE wallet=?", (W,))
+        assert not eng_row
+        with cp.write_conn(tmp_path / "cp.db") as c:
+            c.execute("INSERT INTO cp_wallets (wallet, name, status, volume_sample, first_seen_ts) VALUES (?, 'w', 'candidate', 99, 1)", (W,))
+        await eng.evaluate_wallet_once(W)
+
+    asyncio.run(_run())
+    assert set(api.position_sorts) == {"TIMESTAMP"}  # never the default REALIZED_PNL DESC (winners first)
+    row = eng._q("SELECT status, reason, n_resolved FROM cp_wallets WHERE wallet=?", (W,))[0]
+    assert row["status"] == "rejected" and row["reason"] == "NO_CATEGORY_TRACK_RECORD" and row["n_resolved"] == 200
+    # migration: wallets scored under the old (biased) method are reset and their paper trades discarded
+    with cp.write_conn(tmp_path / "cp.db") as c:
+        c.execute("UPDATE cp_wallets SET status='tracked', score=0.9, evaluated_ts=1 WHERE wallet=?", (W,))
+        c.execute("INSERT INTO cp_paper (kind, wallet, status) VALUES ('COPY', ?, 'OPEN')", (W,))
+    cp.set_state(tmp_path / "cp.db", eval_version=1)
+    eng2 = _engine(tmp_path, FakeApi())
+    r2 = eng2._q("SELECT status, evaluated_ts FROM cp_wallets WHERE wallet=?", (W,))[0]
+    assert r2["status"] == "candidate" and r2["evaluated_ts"] is None
+    assert eng2._q("SELECT COUNT(*) n FROM cp_paper")[0]["n"] == 0
+    assert cp.get_state(tmp_path / "cp.db")["eval_version"] == cp.EVAL_VERSION

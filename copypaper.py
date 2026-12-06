@@ -44,6 +44,7 @@ CLOB_API = "https://clob.polymarket.com"
 
 STATUS_OPEN, STATUS_CLOSED_EXIT, STATUS_RESOLVED, STATUS_SKIPPED = "OPEN", "CLOSED_EXIT", "RESOLVED", "SKIPPED"
 KIND_COPY, KIND_BASELINE = "COPY", "BASELINE"
+EVAL_VERSION = 2  # 2 = time-ordered position slices + resolved-but-unredeemed losers included
 
 
 # ====================================================================== config
@@ -268,13 +269,20 @@ def compute_wallet_stats(closed: list[dict], open_: list[dict], trades: list[dic
     cats: dict[str, list[tuple[float, float, float]]] = {}  # cat -> [(time, invested, pnl)]
     invs: list[float] = []
     extreme = 0
-    for r in closed:
+    resolved_rows: list[tuple[dict, float]] = [(r, _num(r.get("realized_pnl"))) for r in closed]
+    # Resolved-but-unredeemed positions (status REDEEMABLE / price at 0 or 1) live in the OPEN list. Losers are almost
+    # never redeemed, so ignoring them hides most of a wallet's losses; their P&L is the position's total_pnl.
+    for r in open_:
+        cp = _num(r.get("current_price"), 0.5)
+        if str(r.get("status", "")).upper() == "REDEEMABLE" or cp <= 0.01 or cp >= 0.99:
+            resolved_rows.append((r, _num(r.get("total_pnl"), _num(r.get("realized_pnl")))))
+    for r, pnl in resolved_rows:
         inv = _invested(r)
         if inv <= 0:
             continue
         cat = classify_category(r.get("slug", ""), r.get("title", ""), r.get("event_slug", ""))
         t = _num(r.get("last_event_at"))
-        cats.setdefault(cat, []).append((t, inv, _num(r.get("realized_pnl"))))
+        cats.setdefault(cat, []).append((t, inv, pnl))
         invs.append(inv)
         cp = _num(r.get("current_price"), 0.5)
         if cp >= 0.99 or cp <= 0.01:
@@ -458,11 +466,15 @@ class PolyPublicApi:
             p["cursor"] = cursor
         return await self._get(self.cfg.data_api, "/v2/trades", p)
 
-    async def positions(self, user: str, status: str | None = None, limit: int = 500, max_pages: int = 2) -> list[dict]:
+    async def positions(self, user: str, status: str | None = None, limit: int = 500, max_pages: int = 4, sort_by: str | None = "TIMESTAMP") -> list[dict]:
+        """Most recent positions first. NEVER rely on the default sort: ``status=closed`` defaults to REALIZED_PNL DESC
+        (the biggest winners first), which makes every wallet look like it never loses."""
         rows: list[dict] = []
         cursor: str | None = None
         for _ in range(max_pages):
             p: dict[str, Any] = {"user": user, "limit": limit}
+            if sort_by:
+                p["sort_by"] = sort_by
             if status:
                 p["status"] = status
             if cursor:
@@ -515,6 +527,7 @@ class CopyPaperEngine:
         self.api = api or PolyPublicApi(cfg)
         self.rng = rng or random.Random()
         init_db(db_path)
+        self._migrate_eval_version()
         self.pending: list[Pending] = []
         self.reservoir: deque[dict[str, Any]] = deque(maxlen=1200)
         self._seen: dict[str, deque[str]] = {}
@@ -524,6 +537,19 @@ class CopyPaperEngine:
         self.stop = asyncio.Event()
         self.counters = {"discover": 0, "evaluated": 0, "polls": 0, "entries": 0, "skips": 0, "exits": 0, "settled": 0, "errors": 0}
         self._load_tracked()
+
+    def _migrate_eval_version(self) -> None:
+        """Scoring v2 (time-ordered slices + unredeemed losers). Anything selected under v1 is re-evaluated from scratch and
+        v1 paper trades are discarded so the forward test only contains wallets that pass the corrected filter."""
+        if get_state(self.db_path).get("eval_version") == EVAL_VERSION:
+            return
+        with write_conn(self.db_path) as c:
+            c.execute("UPDATE cp_wallets SET status='candidate', evaluated_ts=NULL, reason='re-evaluation (scoring v2)', score=0 "
+                      "WHERE status IN ('tracked','eligible')")
+            for tbl in ("cp_paper", "cp_leader_pos", "cp_equity"):
+                c.execute(f"DELETE FROM {tbl}")
+        set_state(self.db_path, eval_version=EVAL_VERSION)
+        logger.warning("scoring v%d migration: tracked/eligible wallets reset for re-evaluation; v1 paper trades discarded", EVAL_VERSION)
 
     # ------------------------------------------------------------ persistence helpers
     def _q(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
@@ -577,8 +603,8 @@ class CopyPaperEngine:
         wallet = wallet or self._next_to_evaluate()
         if not wallet:
             return None
-        closed = await self.api.positions(wallet, status="closed", max_pages=2)
-        open_ = await self.api.positions(wallet, max_pages=1)
+        closed = await self.api.positions(wallet, status="closed", max_pages=4)
+        open_ = await self.api.positions(wallet, max_pages=4)
         trades = (await self.api.trades(user=wallet, limit=200)).get("data") or []
         st = compute_wallet_stats(closed, open_, trades)
         ok, reason, allowed, score = evaluate_wallet(st, self.cfg)
