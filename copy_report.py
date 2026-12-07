@@ -25,6 +25,10 @@ def main() -> None:
     if C.get("total_pnl") is not None and B.get("total_pnl") is not None:
         print(f"EDGE vs baseline: {C['total_pnl'] - B['total_pnl']:+.2f} USD")
     print("skips:", d["skips"])
+    g = d.get("gate", {})
+    print(f"GO-LIVE GATE: {'READY' if g.get('ready') else 'NOT READY'}")
+    for x in g.get("checks", []):
+        print(f"  [{'x' if x['ok'] else ' '}] {x['name']}: {x['detail']}")
     print("tracked wallets:")
     for w in d["wallets"]:
         if w["status"] == "tracked":

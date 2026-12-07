@@ -537,3 +537,72 @@ def test_favorite_scooper_is_rejected_even_with_a_perfect_record() -> None:
     ok, reason, *_ = evaluate_wallet(st, CopyConfig())
     assert not ok and reason.startswith("FAVORITE_SCOOPER") and st.median_entry_price == pytest.approx(0.96)
     assert evaluate_wallet(compute_wallet_stats(_closed(), [], _trades()), CopyConfig())[0]  # 0.60 entries still pass
+
+
+# ---------------------------------------------------------------- robustness / go-live gate
+def _entry(eng: CopyPaperEngine, wallet: str, token: str, cond: str, *, due_offset: float = 0.0, price: float = 0.5) -> cp.Pending:
+    now = time.time()
+    return cp.Pending(due=now + due_offset, type="ENTRY", wallet=wallet, token_id=token, condition_id=cond, leader_price=price, leader_ts=now,
+                      detect_ts=now, delay_s=5, title="t", slug="nba-a-b", outcome="o", category="sports", name="n")
+
+
+def test_longshots_stale_entries_and_cross_wallet_stacking_are_skipped(tmp_path: Path) -> None:
+    api = FakeApi()
+    eng = _engine(tmp_path, api)
+    eng._allowed = {W: {"sports"}, "0xbbb": {"sports"}}
+    for tok in ("tA", "tB", "tC", "tD"):
+        api.books[tok] = _book(asks=[(0.52, 500)], bids=[(0.50, 500)])
+    api.books["tL"] = _book(asks=[(0.10, 500)], bids=[(0.09, 500)])
+
+    async def _run() -> None:
+        await eng.execute_entry(_entry(eng, W, "tA", "c1"))
+        await eng.execute_entry(_entry(eng, "0xbbb", "tB", "c1"))  # same market, other wallet
+        await eng.execute_entry(_entry(eng, W, "tC", "c2", due_offset=-500))  # executed far too late
+        await eng.execute_entry(_entry(eng, W, "tL", "c3", price=0.10))  # longshot below the 20c floor
+        eng._allowed.pop("0xbbb")
+        await eng.execute_entry(_entry(eng, "0xbbb", "tD", "c4"))  # wallet dropped while queued
+
+    asyncio.run(_run())
+    skips = [r["skip_reason"] for r in eng._q("SELECT skip_reason FROM cp_paper WHERE kind='COPY' AND status='SKIPPED'")]
+    assert sorted(skips) == sorted(["CONDITION_ALREADY_COPIED", "STALE_PENDING", "PRICE_OUT_OF_RANGE", "WALLET_NO_LONGER_TRACKED"])
+    assert eng._open_count() == 1
+
+
+def test_drawdown_halt_and_wallet_stop(tmp_path: Path) -> None:
+    api = FakeApi()
+    eng = _engine(tmp_path, api, halt_drawdown_usd=3.0, wallet_stop_usd=3.0, wallet_stop_min_closed=2)
+    eng._allowed = {W: {"sports"}}
+    with cp.write_conn(eng.db_path) as c:
+        c.execute("INSERT INTO cp_wallets (wallet, status, categories, score) VALUES (?, 'tracked', '[\"sports\"]', 1)", (W,))
+        for i in range(2):
+            c.execute("INSERT INTO cp_paper (kind, wallet, token_id, condition_id, status, stake_usd, pnl_usd, cost_usd) VALUES ('COPY', ?, ?, ?, 'RESOLVED', 2, -2, 2)", (W, f"t{i}", f"c{i}"))
+    api.books["tZ"] = _book(asks=[(0.52, 500)])
+
+    async def _run() -> None:
+        await eng.execute_entry(_entry(eng, W, "tZ", "cz"))
+
+    asyncio.run(_run())
+    assert [r["skip_reason"] for r in eng._q("SELECT skip_reason FROM cp_paper WHERE status='SKIPPED'")] == ["DRAWDOWN_HALT"]
+    assert eng.enforce_wallet_stops() == 1 and W not in eng._allowed
+    assert eng._q("SELECT status FROM cp_wallets WHERE wallet=?", (W,))[0]["status"] == "rejected"
+
+
+def test_go_live_gate_blocks_thin_or_losing_and_passes_only_real_edge(tmp_path: Path) -> None:
+    eng = _engine(tmp_path, FakeApi())
+    assert cp.go_live_gate(eng.db_path)["ready"] is False
+
+    def fill(n: int, win: bool) -> None:
+        with cp.write_conn(eng.db_path) as c:
+            for i in range(n):
+                w = f"0xw{i % 6}"
+                pnl = 1.0 if (win and i % 3) else (-1.0 if win else -0.5)
+                cur = c.execute("INSERT INTO cp_paper (kind, wallet, status, stake_usd, cost_usd, pnl_usd, exec_ts) VALUES ('COPY', ?, 'RESOLVED', 2, 2, ?, ?)", (w, pnl, time.time() - 20 * 86400))
+                c.execute("INSERT INTO cp_paper (kind, wallet, status, stake_usd, cost_usd, pnl_usd, pair_id) VALUES ('BASELINE', 'baseline', 'RESOLVED', 2, 2, -0.2, ?)", (cur.lastrowid,))
+
+    fill(200, win=False)
+    assert cp.go_live_gate(eng.db_path)["ready"] is False  # losing book never passes
+    with cp.write_conn(eng.db_path) as c:
+        c.execute("DELETE FROM cp_paper")
+    fill(200, win=True)  # +1 on 2/3, -1 on 1/3 -> ROI ~ +16%
+    g = cp.go_live_gate(eng.db_path)
+    assert g["ready"] is True, g

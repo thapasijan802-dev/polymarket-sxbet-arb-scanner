@@ -85,8 +85,13 @@ class CopyConfig:
     min_median_invested: float = 15.0
     max_median_invested: float = 10_000.0
     min_hold_to_resolution: float = 0.50
-    price_lo: float = 0.03
+    price_lo: float = 0.20  # longshots (<20c) were 13% win-rate / -$11.9 over 8 paper copies and are fee-heavy; baseline lottery wins distorted the edge
     price_hi: float = 0.97
+    max_per_condition: int = 1  # never stack several tracked wallets onto the same market (correlated, same outcome risk)
+    stale_pending_s: float = 120.0  # an entry executed this long after it was due (stalled loop / restart) is no longer the copied price
+    wallet_stop_usd: float = 6.0  # demote a tracked wallet whose realized copy P&L falls to -this ...
+    wallet_stop_min_closed: int = 5  # ... after at least this many closed copies
+    halt_drawdown_usd: float = 25.0  # stop opening new copies once realized copy P&L is down this much
     exclude_categories: tuple[str, ...] = ("crypto_short", "esports")
     candidate_cap: int = 600
     reeval_hours: float = 24.0
@@ -105,6 +110,11 @@ class CopyConfig:
             fee_rate=_f("COPY_FEE_RATE", 0.05),
             poll_sec=max(5.0, _f("COPY_POLL_SEC", 15.0)),
             max_open=_i("COPY_MAX_OPEN", 60),
+            price_lo=min(0.9, max(0.01, _f("COPY_PRICE_LO", 0.20))),
+            max_per_condition=max(1, _i("COPY_MAX_PER_CONDITION", 1)),
+            stale_pending_s=max(10.0, _f("COPY_STALE_PENDING_S", 120.0)),
+            wallet_stop_usd=max(1.0, _f("COPY_WALLET_STOP_USD", 6.0)),
+            halt_drawdown_usd=max(1.0, _f("COPY_HALT_DRAWDOWN_USD", 25.0)),
             exclude_categories=tuple(x.strip() for x in ex.split(",") if x.strip()),
         )
         c.delay_max_s = max(c.delay_max_s, c.delay_min_s)
@@ -752,6 +762,23 @@ class CopyPaperEngine:
     def _open_count(self) -> int:
         return self._q("SELECT COUNT(*) AS n FROM cp_paper WHERE kind='COPY' AND status='OPEN'")[0]["n"]
 
+    def _realized_copy_pnl(self) -> float:
+        return float(self._q("SELECT COALESCE(SUM(pnl_usd),0) AS s FROM cp_paper WHERE kind='COPY' AND status IN ('RESOLVED','CLOSED_EXIT')")[0]["s"])
+
+    def enforce_wallet_stops(self) -> int:
+        """Demote tracked wallets whose own realized copy P&L breached the stop (their track record stopped transferring)."""
+        stopped = 0
+        for r in self._q("SELECT wallet, COUNT(*) AS n, SUM(pnl_usd) AS pnl FROM cp_paper WHERE kind='COPY' AND status IN ('RESOLVED','CLOSED_EXIT') "
+                         "GROUP BY wallet"):
+            if r["wallet"] in self._allowed and r["n"] >= self.cfg.wallet_stop_min_closed and (r["pnl"] or 0.0) <= -self.cfg.wallet_stop_usd:
+                with write_conn(self.db_path) as c:
+                    c.execute("UPDATE cp_wallets SET status='rejected', reason=? WHERE wallet=?", (f"COPY_DRAWDOWN_STOP({r['pnl']:.2f} over {r['n']})", r["wallet"]))
+                self._allowed.pop(r["wallet"], None)
+                stopped += 1
+        if stopped:
+            self.rebalance()
+        return stopped
+
     async def run_due(self, now: float | None = None) -> int:
         now = now or time.time()
         due = [p for p in self.pending if p.due <= now][:3]
@@ -771,6 +798,15 @@ class CopyPaperEngine:
     async def execute_entry(self, p: Pending) -> None:
         now = time.time()
         stub = {"token_id": p.token_id, "condition_id": p.condition_id, "title": p.title, "slug": p.slug, "outcome": p.outcome, "name": p.name}
+        skip = lambda why: self._record_skip(KIND_COPY, p.wallet, stub, p.category, p.leader_price, p.leader_ts, p.detect_ts, why)  # noqa: E731
+        if now - p.due > self.cfg.stale_pending_s:
+            return skip("STALE_PENDING")
+        if p.wallet not in self._allowed:  # demoted/rejected while the entry was queued
+            return skip("WALLET_NO_LONGER_TRACKED")
+        if self._realized_copy_pnl() <= -self.cfg.halt_drawdown_usd:
+            return skip("DRAWDOWN_HALT")
+        if self._q("SELECT COUNT(*) AS n FROM cp_paper WHERE kind='COPY' AND condition_id=? AND status='OPEN'", (p.condition_id,))[0]["n"] >= self.cfg.max_per_condition:
+            return skip("CONDITION_ALREADY_COPIED")
         if self._open_count() >= self.cfg.max_open:
             return self._record_skip(KIND_COPY, p.wallet, stub, p.category, p.leader_price, p.leader_ts, p.detect_ts, "MAX_OPEN_REACHED")
         if self._q("SELECT 1 FROM cp_paper WHERE kind='COPY' AND wallet=? AND token_id=? AND status='OPEN'", (p.wallet, p.token_id)):
@@ -865,6 +901,7 @@ class CopyPaperEngine:
                               (time.time(), r["shares_open"] * val, val, pnl, r["id"]))
                 settled += 1
         self.counters["settled"] += settled
+        self.enforce_wallet_stops()
         # mark-to-market the rest at the best bid (what an exit would realise)
         for r in self._q("SELECT id, token_id FROM cp_paper WHERE status='OPEN' ORDER BY id DESC LIMIT 120"):
             try:
@@ -960,7 +997,8 @@ class CopyPaperEngine:
 
 
 def config_view(cfg: CopyConfig) -> dict[str, Any]:
-    return {k: getattr(cfg, k) for k in ("max_wallets", "stake_usd", "delay_min_s", "delay_max_s", "max_slippage", "fee_rate", "poll_sec", "api_rps", "max_open", "min_resolved", "exclude_categories")}
+    return {k: getattr(cfg, k) for k in ("max_wallets", "stake_usd", "delay_min_s", "delay_max_s", "max_slippage", "fee_rate", "poll_sec", "api_rps", "max_open", "min_resolved", "exclude_categories",
+                                                  "price_lo", "max_per_condition", "stale_pending_s", "wallet_stop_usd", "halt_drawdown_usd")}
 
 
 def rss_mb() -> float:
@@ -975,6 +1013,53 @@ def rss_mb() -> float:
 
 
 # ====================================================================== read-only view for the dashboard
+def _bootstrap_lower(xs: list[float], q: float = 0.05, n: int = 2000, seed: int = 7) -> float:
+    """q-quantile of the bootstrapped mean (one-sided lower bound)."""
+    if not xs:
+        return float("-inf")
+    rng = random.Random(seed)
+    k = len(xs)
+    means = sorted(sum(xs[rng.randrange(k)] for _ in range(k)) / k for _ in range(n))
+    return means[int(q * n)]
+
+
+def go_live_gate(db_path: Any, *, min_closed: int = 150, min_days: float = 14.0, min_wallets: int = 5, max_top_wallet_share: float = 0.40) -> dict[str, Any]:
+    """Evidence gate for ever risking real money. Pure read; ``ready`` only when EVERY check passes on closed, fee-paid paper trades."""
+    checks: list[dict[str, Any]] = []
+
+    def add(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    try:
+        with _ro(db_path) as c:
+            copy = [dict(r) for r in c.execute(
+                "SELECT id, wallet, pnl_usd, cost_usd, exec_ts FROM cp_paper WHERE kind='COPY' AND status IN ('RESOLVED','CLOSED_EXIT') AND cost_usd>0")]
+            base = {r["pair_id"]: dict(r) for r in c.execute(
+                "SELECT pair_id, pnl_usd, cost_usd FROM cp_paper WHERE kind='BASELINE' AND status IN ('RESOLVED','CLOSED_EXIT') AND cost_usd>0")}
+            first = c.execute("SELECT MIN(exec_ts) AS t FROM cp_paper WHERE kind='COPY' AND exec_ts IS NOT NULL").fetchone()["t"]
+    except sqlite3.Error as exc:
+        return {"ready": False, "checks": [{"name": "db", "ok": False, "detail": str(exc)}]}
+    rois = [_num(r["pnl_usd"]) / _num(r["cost_usd"], 1.0) for r in copy]
+    add("closed copy trades", len(copy) >= min_closed, f"{len(copy)} / {min_closed}")
+    days = (time.time() - first) / 86400.0 if first else 0.0
+    add("forward-test duration", days >= min_days, f"{days:.1f} / {min_days:.0f} days")
+    mean = sum(rois) / len(rois) if rois else 0.0
+    lo = _bootstrap_lower(rois)
+    add("ROI after fees > 0 (95% one-sided bootstrap)", bool(rois) and lo > 0, f"mean {mean:+.1%}, lower bound {lo:+.1%}" if rois else "no data")
+    diffs = [_num(r["pnl_usd"]) / _num(r["cost_usd"], 1.0) - _num(base[r["id"]]["pnl_usd"]) / _num(base[r["id"]]["cost_usd"], 1.0) for r in copy if r["id"] in base]
+    add("beats paired random baseline (mean ROI diff > 0)", len(diffs) >= min_closed // 2 and sum(diffs) / len(diffs) > 0,
+        f"{len(diffs)} pairs, mean diff {(sum(diffs) / len(diffs)):+.1%}" if diffs else "no pairs")
+    per: dict[str, list[float]] = {}
+    for r in copy:
+        per.setdefault(r["wallet"], []).append(_num(r["pnl_usd"]))
+    active = [w for w, v in per.items() if len(v) >= 5]
+    add("diversified (wallets with >=5 closed copies)", len(active) >= min_wallets, f"{len(active)} / {min_wallets}")
+    gross = sum(x for v in per.values() for x in v if x > 0)
+    top = max((sum(x for x in v if x > 0) for v in per.values()), default=0.0)
+    add("profit not concentrated in one wallet", gross > 0 and top / gross <= max_top_wallet_share, f"top wallet {top / gross:.0%} of gross profit (max {max_top_wallet_share:.0%})" if gross > 0 else "no profit")
+    return {"ready": all(x["ok"] for x in checks), "checks": checks}
+
+
 def copy_payload(db_path: Any, hours: float = 168.0) -> dict[str, Any]:
     """Everything the 'Copy Paper' tab needs, read-only (safe to call from the dashboard process)."""
     out: dict[str, Any] = {"enabled": False}
@@ -1020,6 +1105,7 @@ def copy_payload(db_path: Any, hours: float = 168.0) -> dict[str, Any]:
                     "fees_usd": round(sum(_num(r["fee_usd"]) for r in rows), 4),
                 }
             out["summary"] = summ
+            out["gate"] = go_live_gate(db_path)
             out["skips"] = [{"reason": r["skip_reason"], "n": r["n"]} for r in c.execute(
                 "SELECT skip_reason, COUNT(*) n FROM cp_paper WHERE status='SKIPPED' AND kind='COPY' GROUP BY 1 ORDER BY n DESC")]
             out["trades"] = [dict(r) for r in c.execute(
